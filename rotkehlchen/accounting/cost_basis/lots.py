@@ -19,6 +19,7 @@ from rotkehlchen.accounting.cost_basis.base import (
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.fval import FVal
+from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.types import CostBasisMethod, Price, Timestamp
 
 if TYPE_CHECKING:
@@ -36,8 +37,9 @@ if TYPE_CHECKING:
 # A swap spend into fiat stores it on its first spend-list entry for capitalized fees
 # that changed its proceeds, even when it consumes no lots.
 BASIS_DEPENDENCY_EVENT_IDS: Final = 'basis_dependency_event_ids'
-# The first spend after a fork anchors the inherited receipts for the entire pool.
-ACB_FORK_RECEIPTS: Final = 'acb_fork_receipts'
+# A fork or the identification of an implicit aToken claim brings receipts into a pool
+# without a transfer row. Retain the original key for existing fork histories.
+ACB_INHERITED_RECEIPTS: Final = 'acb_fork_receipts'
 # Reconciliation has no history row. The next row starts a new average.
 ACB_POOL_RESET: Final = 'acb_pool_reset'
 # A spend or a transfer fee can empty the ACB pool. Receipts store metadata as an object.
@@ -99,6 +101,16 @@ SPEND_METADATA_KEYS: Final = frozenset({
     ETH2_CLEANUP_BASIS,
     ETH2_CLEANUP_LOT_IDS,
 })
+
+
+def is_undated_transfer(event_type: HistoryEventType, subtype: HistoryEventSubType) -> bool:
+    """Arrival establishes possession, but does not date the original purchase.
+
+    Resolving a standalone bridge withdrawal as external income changes its type to RECEIVE.
+    """
+    return event_type == HistoryEventType.EXCHANGE_TRANSFER or (
+        event_type == HistoryEventType.WITHDRAWAL and subtype == HistoryEventSubType.BRIDGE
+    )
 
 
 class Eth2TransferSlice(NamedTuple):
@@ -360,6 +372,36 @@ class SpendResult(NamedTuple):
         )
 
 
+@dataclass(slots=True)
+class SharedAverageCost:
+    """Cost shared by several custody buckets, independent of their individual lot heaps."""
+
+    amount: FVal = ZERO
+    basis: FVal = ZERO
+
+    def credit(self, amount: FVal, basis: FVal) -> None:
+        self.amount = sum_lot_quantities((self.amount.num, amount.num))
+        self.basis += basis
+
+    def debit(self, amount: FVal) -> None:
+        if amount == ZERO:
+            return
+        if amount == self.amount:
+            self.amount = self.basis = ZERO
+            return
+        remaining = remaining_after_consumption(self.amount, amount)
+        self.basis *= remaining / self.amount
+        self.amount = remaining
+
+    def debit_lots(self, lots: list[ConsumedLot]) -> None:
+        """Match AverageCostBasisMethod's rounding after each consumed slice."""
+        for entry in lots:
+            self.debit(entry.amount)
+
+    def share(self, amount: FVal) -> FVal:
+        return self.basis if amount == self.amount else self.basis * amount / self.amount
+
+
 class BucketLots[K: Hashable]:
     """The lots of each bucket, consumed in the order of the given cost basis method."""
 
@@ -371,6 +413,7 @@ class BucketLots[K: Hashable]:
         self.pool_key = pool_key
         self.settings = settings
         self._fifo = settings.cost_basis_method in (CostBasisMethod.FIFO, CostBasisMethod.FRANCE)
+        self.shared_acb: Callable[[K], SharedAverageCost | None] | None = None
         self._buckets: dict[K, BaseCostBasisMethod] = {}
         self._balance_candidates: OrderedDict[K, None] | None = (
             OrderedDict() if settings.cost_basis_method == CostBasisMethod.FRANCE else None
@@ -395,7 +438,12 @@ class BucketLots[K: Hashable]:
 
         return manager
 
-    def _add_lot(self, manager: BaseCostBasisMethod, lot: Lot) -> None:
+    def _add_lot(
+            self,
+            manager: BaseCostBasisMethod,
+            lot: Lot,
+            pool: SharedAverageCost | None = None,
+    ) -> None:
         if lot.basis_source == BasisSource.UNPRICED:
             self.has_unpriced_lots = True
         if self.has_unpriced_lots and isinstance(
@@ -415,6 +463,11 @@ class BucketLots[K: Hashable]:
         manager.add_in_event(lot, order=lot.index)
         if manager.lot_totals is not None:
             manager.lot_totals.adjust(lot.remaining_amount, lot.rate)
+        if pool is not None:
+            pool.credit(lot.remaining_amount, lot.remaining_amount * lot.rate)
+
+    def _pool(self, bucket: K) -> SharedAverageCost | None:
+        return None if self.shared_acb is None else self.shared_acb(bucket)
 
     def _release(self, manager: BaseCostBasisMethod) -> None:
         if (owners := self._shared[manager]) == 2:
@@ -460,7 +513,7 @@ class BucketLots[K: Hashable]:
                 for lot in manager.get_acquisitions()
             ],
             'acb': (
-                [_serialize_quantity(manager.current_amount), str(manager.current_total_acb)]
+                [_serialize_quantity(manager.current_amount), str(self.basis_remaining(bucket))]
                 if isinstance(manager, AverageCostBasisMethod) else None
             ),
             **(
@@ -520,11 +573,16 @@ class BucketLots[K: Hashable]:
         self._next_order = restored._next_order
 
     @staticmethod
-    def _average_basis(manager: BaseCostBasisMethod) -> FVal | None:
+    def _average_basis(
+            manager: BaseCostBasisMethod,
+            pool: SharedAverageCost | None,
+    ) -> FVal | None:
         """The basis of each unit in an ACB bucket. None for the other methods."""
         if not isinstance(manager, AverageCostBasisMethod) or manager.current_amount == ZERO:
             return None
 
+        if pool is not None:
+            return pool.basis / pool.amount
         return manager.current_total_acb / manager.current_amount
 
     def reserve_order(self, count: int = 1) -> int:
@@ -576,7 +634,7 @@ class BucketLots[K: Hashable]:
             acquisition_date_known=acquisition_date_known,
             receipt_id=receipt_id,
         )
-        self._add_lot(self._for_write(bucket), lot)
+        self._add_lot(self._for_write(bucket), lot, self._pool(bucket))
 
     def spend(
             self,
@@ -591,12 +649,14 @@ class BucketLots[K: Hashable]:
         Any part of the amount that no lot covers has no basis and counts as taxable.
         """
         bucket = self.pool_key(bucket)
-        average_basis = self._average_basis(manager := self._for_write(bucket))
+        pool = self._pool(bucket)
+        average_basis = self._average_basis(manager := self._for_write(bucket), pool)
         info = manager.calculate_spend_cost_basis(
             spending_amount=amount,
             spending_asset=asset,
             timestamp=timestamp,
             settings=self.settings,
+            average_cost_basis=average_basis,
             event=event,
         )
         consumed = [ConsumedLot(
@@ -606,6 +666,8 @@ class BucketLots[K: Hashable]:
             taxable=matched.taxable,
         ) for matched in info.matched_acquisitions if matched.amount > ZERO]
         covered = sum_lot_amounts(consumed)
+        if pool is not None:
+            pool.debit_lots(consumed)
         if isinstance(manager, AverageCostBasisMethod) and manager.current_amount == ZERO:
             self._acb_sources.pop(bucket, None)
         return SpendResult(
@@ -626,9 +688,14 @@ class BucketLots[K: Hashable]:
             lot.timestamp >= genesis for lot in acquisitions
         ):
             self._share(source, destination)
+            if (pool := self._pool(destination)) is not None:
+                pool.credit(
+                    sum_lot_quantities([lot.remaining_amount.num for lot in acquisitions]),
+                    self.basis_remaining(source),
+                )
             return True
 
-        average = self._average_basis(manager)
+        average = self._average_basis(manager, self._pool(source))
         inherited = [
             ConsumedLot(
                 lot=lot,
@@ -652,8 +719,9 @@ class BucketLots[K: Hashable]:
 
     def snapshot(self, bucket: K, *, use_average: bool = True) -> Iterator[ConsumedLot]:
         """Yield remaining quantities in heap order without consuming or reordering lots."""
-        manager = self._buckets[self.pool_key(bucket)]
-        average = self._average_basis(manager) if use_average else None
+        bucket = self.pool_key(bucket)
+        manager = self._buckets[bucket]
+        average = self._average_basis(manager, self._pool(bucket)) if use_average else None
         for lot in manager.get_acquisitions():
             assert isinstance(lot, Lot)
             yield ConsumedLot(
@@ -673,7 +741,8 @@ class BucketLots[K: Hashable]:
         Skip quantities still in transit and those already reserved by deferred receipts.
         Skip lots already credited by sibling receipts, including zero-cost shortfalls.
         """
-        if (manager := self._buckets.get(self.pool_key(source))) is None:
+        source = self.pool_key(source)
+        if (manager := self._buckets.get(source)) is None:
             return []
 
         remaining_reserved: dict[tuple[str, int], FVal] = {}
@@ -691,7 +760,7 @@ class BucketLots[K: Hashable]:
                     remaining_reserved.get(key, ZERO) + excluded_lot.remaining_amount
                 )
 
-        average = self._average_basis(manager)
+        average = self._average_basis(manager, self._pool(source))
         moved = []
         for lot in manager.peek_acquisitions():
             assert isinstance(lot, Lot)
@@ -724,6 +793,8 @@ class BucketLots[K: Hashable]:
             amount: FVal | None,
             event: HistoryBaseEntry | None = None,
             exclude: Callable[[AssetAcquisitionEvent], bool] | None = None,
+            *,
+            within_pool: bool = False,
     ) -> list[ConsumedLot]:
         """Remove lots for `amount` from `source`, or all lots when `amount` is None.
 
@@ -736,7 +807,8 @@ class BucketLots[K: Hashable]:
         if source not in self._buckets:
             return []
 
-        average_basis = self._average_basis(manager := self._for_write(source))
+        pool = self._pool(source)
+        average_basis = self._average_basis(manager := self._for_write(source), pool)
         remaining, moved = amount, []
         with (
             closing(manager.excluding_acquisitions(exclude)) if exclude is not None
@@ -760,6 +832,8 @@ class BucketLots[K: Hashable]:
                 if remaining == ZERO:
                     break  # Do not search the remaining heap for another eligible acquisition.
 
+        if pool is not None and not within_pool:
+            pool.debit_lots(moved)
         if isinstance(manager, AverageCostBasisMethod) and manager.current_amount == ZERO:
             self._acb_sources.pop(source, None)
 
@@ -778,6 +852,8 @@ class BucketLots[K: Hashable]:
         if fee <= ZERO:
             return False
 
+        pool = self._pool(self.pool_key(bucket))
+        prior_basis = pool.basis if pool is not None else ZERO
         origins = {(entry.lot.lot_id, entry.lot.index) for entry in moved}
         live = self.extract(
             bucket, event.asset, covered, event,
@@ -798,9 +874,13 @@ class BucketLots[K: Hashable]:
             converted, _ = scale_transferred_lots(live, available, available - fee)
             self.deposit_lots(bucket, converted, receipt_id=event.identifier)
 
+        # A capitalized fee removes units but keeps the pool's entire pre-fee cost.
+        # The wallet can be empty, with no lot to redeposit, while a custodian holds units.
+        if pool is not None and pool.amount > ZERO:
+            pool.basis = prior_basis
         return (
-            available > ZERO and self.settings.cost_basis_method == CostBasisMethod.ACB and
-            self.amount_remaining(bucket) == ZERO
+            available > ZERO and self.settings.cost_basis_method.uses_average_cost and
+            self.amount_remaining(bucket) == ZERO and (pool is None or pool.amount == ZERO)
         )
 
     def deposit_lots(
@@ -809,10 +889,13 @@ class BucketLots[K: Hashable]:
             moved: list[ConsumedLot],
             ratio: FVal = ONE,
             receipt_id: int | None = None,
+            *,
+            within_pool: bool = False,
     ) -> None:
         """Deposit previously extracted lots into `destination`, preserving identity and basis."""
         destination = self.pool_key(destination)
         destination_manager = self._for_write(destination)
+        pool = None if within_pool else self._pool(destination)
         # Within a batch the source heap already put the first slice to consume first.
         # Across batches FIFO prefers earlier arrivals and LIFO prefers later ones.
         first = self._reserve_arrivals(len(moved))
@@ -827,7 +910,7 @@ class BucketLots[K: Hashable]:
                 basis_source=entry.lot.basis_source,
                 acquisition_date_known=entry.lot.acquisition_date_known,
                 receipt_id=receipt_id,
-            ))
+            ), pool)
 
     def transfer(
             self,
@@ -849,18 +932,28 @@ class BucketLots[K: Hashable]:
         assets, e.g. a token and its wrapped version. The lots are scaled to it, so that their
         total basis stays the same.
         """
-        moved = self.extract(source=source, asset=asset, amount=amount, event=event)
+        # A change in custody alone leaves the shared total untouched, including any
+        # fraction of a unit's cost that would round on a debit followed by a credit.
+        within_pool = (
+            self.shared_acb is not None and
+            (destination_amount is None or destination_amount == amount) and
+            (pool := self.shared_acb(self.pool_key(source))) is not None and
+            pool is self.shared_acb(self.pool_key(destination))
+        )
+        moved = self.extract(
+            source=source, asset=asset, amount=amount, event=event, within_pool=within_pool,
+        )
         converted = moved
         if destination_amount is not None and destination_amount != amount:
             converted, _ = scale_transferred_lots(moved, amount, destination_amount)
 
-        self.deposit_lots(destination=destination, moved=converted)
+        self.deposit_lots(destination=destination, moved=converted, within_pool=within_pool)
         return moved
 
     def add_acb_sources(self, bucket: K, event_ids: Iterable[int]) -> None:
         """Record inputs to an internal ACB pool that cannot be reconstructed from rows."""
         bucket = self.pool_key(bucket)
-        if self.settings.cost_basis_method == CostBasisMethod.ACB:
+        if self.settings.cost_basis_method.uses_average_cost:
             self._acb_sources.setdefault(bucket, set()).update(event_ids)
 
     def acb_sources(self, bucket: K) -> tuple[int, ...]:
@@ -874,6 +967,8 @@ class BucketLots[K: Hashable]:
         if (manager := self._buckets.get(bucket)) is None:
             return ZERO
         if isinstance(manager, AverageCostBasisMethod):
+            if (pool := self._pool(bucket)) is not None:
+                return pool.share(manager.current_amount)
             return manager.current_total_acb
 
         assert manager.lot_totals is not None
@@ -926,6 +1021,11 @@ class BucketLots[K: Hashable]:
         bucket = self.pool_key(bucket)
         if self._balance_candidates is not None:
             self._balance_candidates.pop(bucket, None)
-        if (manager := self._buckets.pop(bucket, None)) is not None and manager in self._shared:
-            self._release(manager)
+        if (manager := self._buckets.pop(bucket, None)) is not None:
+            if (pool := self._pool(bucket)) is not None:
+                pool.debit(sum_lot_quantities([
+                    lot.remaining_amount.num for lot in manager.get_acquisitions()
+                ]))
+            if manager in self._shared:
+                self._release(manager)
         self._acb_sources.pop(bucket, None)

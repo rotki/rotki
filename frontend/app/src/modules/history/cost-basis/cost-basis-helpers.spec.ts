@@ -62,6 +62,11 @@ describe('summarizeCostBasis', () => {
     expect(summary?.pnl).toBeUndefined();
   });
 
+  it('should include a Canadian loss in the acquisition cost shown in the history row', () => {
+    const summary = summarizeCostBasis([{ ...receive, method: 'canada', superficialLoss: bigNumberify('40') }], bigNumberify('2'));
+    expect(summary?.basis?.toString()).toBe('140');
+  });
+
   it('should report a spend sold at cost as a disposal with a gain of zero', () => {
     const summary = summarizeCostBasis([spend], bigNumberify('1'));
     expect(summary?.kind).toBe(CostBasisSummaryKind.DISPOSAL);

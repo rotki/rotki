@@ -295,11 +295,13 @@ def test_extrafi_reserve_lots(
 @pytest.mark.parametrize('incremental', [False, True])
 @pytest.mark.parametrize('unpriced_reserve', [9, 10])
 @pytest.mark.parametrize('include_withdrawal', [False, True])
+@pytest.mark.parametrize('method', [CostBasisMethod.ACB, CostBasisMethod.CANADA])
 def test_extrafi_acb_price_impact(
         database: DBHandler,
         incremental: bool,
         unpriced_reserve: int,
         include_withdrawal: bool,
+        method: CostBasisMethod,
 ) -> None:
     """A missing quote in a separate reserve must not contaminate the sale's basis."""
     add_accounting_rule(database, HistoryEventType.RECEIVE)
@@ -319,11 +321,11 @@ def test_extrafi_acb_price_impact(
     prices = {(A_ETH, _at(1 if unpriced_reserve == 10 else 3)): 100, (A_WETH_OPT, _at(6)): 250}
     with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
         if incremental:
-            ids = run_cost_basis(database, deposits, price_map=prices, method=CostBasisMethod.ACB)
+            ids = run_cost_basis(database, deposits, price_map=prices, method=method)
             ids.extend(run_cost_basis(database, returns, price_map=prices))
         else:
             ids = run_cost_basis(
-                database, [*deposits, *returns], price_map=prices, method=CostBasisMethod.ACB,
+                database, [*deposits, *returns], price_map=prices, method=method,
             )
 
     filters = HistoryEventFilterQuery.make(from_ts=_at(5 if include_withdrawal else 6))

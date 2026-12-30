@@ -107,6 +107,7 @@ export enum CostBasisMethod {
   HIFO = 'hifo',
   ACB = 'acb',
   FRANCE = 'france',
+  CANADA = 'canada',
 }
 
 const CostBasisMethodEnum = z.enum(CostBasisMethod);

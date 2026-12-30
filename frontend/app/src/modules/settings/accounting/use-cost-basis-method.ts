@@ -28,12 +28,18 @@ export function useCostBasisMethod(): {
       label: t('account_settings.cost_basis_method_settings.labels.acb'),
     },
     {
+      identifier: CostBasisMethod.CANADA,
+      label: t('account_settings.cost_basis_method_settings.labels.canada'),
+    },
+    {
       identifier: CostBasisMethod.FRANCE,
       label: t('account_settings.cost_basis_method_settings.labels.france'),
     },
   ]);
 
   function formatMethod(method: string): string {
+    if (method === CostBasisMethod.CANADA)
+      return t('account_settings.cost_basis_method_settings.canada.name');
     return method === CostBasisMethod.FRANCE
       ? t('account_settings.cost_basis_method_settings.france')
       : method.toUpperCase();

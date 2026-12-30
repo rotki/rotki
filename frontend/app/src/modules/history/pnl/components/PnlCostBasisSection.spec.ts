@@ -10,8 +10,8 @@ import PnlCostBasisSection from '@/modules/history/pnl/components/PnlCostBasisSe
 import { CostBasisMethod } from '@/modules/settings/types/user-settings';
 import { createRuiPlugin } from '@/plugins/rui';
 
-function mountSection(wallet = true, count = 2): VueWrapper {
-  const summary = makePnlSummary({ settings: makePnlSettings({ walletBasedCostTracking: wallet }) });
+function mountSection(wallet = true, count = 2, method: CostBasisMethod = CostBasisMethod.FIFO): VueWrapper {
+  const summary = makePnlSummary({ method, settings: makePnlSettings({ walletBasedCostTracking: wallet }) });
   const assets = Array.from({ length: count }, (_, index) => ({
     amountDisposed: new BigNumber(index + 1),
     asset: index === 0 ? 'ETH' : `asset-${index}`,
@@ -48,6 +48,11 @@ function mountSection(wallet = true, count = 2): VueWrapper {
 describe('pnl cost basis details', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
+  });
+
+  it('should identify the Canadian pool in the report', () => {
+    const wrapper = mountSection(false, 2, CostBasisMethod.CANADA);
+    expect(wrapper.text()).toContain('account_settings.cost_basis_method_settings.canada.name · history.pnl.cost_basis.global');
   });
 
   it('should expand 10,000 events into two asset totals and scope each link to the wallet and report period', async () => {

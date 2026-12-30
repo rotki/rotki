@@ -35,7 +35,7 @@ const { getChainName } = useSupportedChains();
 const shouldShowAmount = useSetting('shouldShowAmount');
 
 const france = computed<boolean>(() => entry.method === CostBasisMethod.FRANCE);
-const isAverage = computed<boolean>(() => entry.method === AVERAGE_COST_BASIS_METHOD);
+const isAverage = computed<boolean>(() => entry.method === AVERAGE_COST_BASIS_METHOD || entry.method === CostBasisMethod.CANADA);
 
 /**
  * The cost of each unit spent.
@@ -153,6 +153,20 @@ const lots = computed<{ lot: CostBasisLot; route?: RouteLocationRaw }[]>(() => e
           :format="COST_BASIS_FIAT_FORMAT"
         />
       </dd>
+      <template v-if="entry.superficialLoss?.gt(0)">
+        <dt class="text-rui-text-secondary">
+          {{ t('cost_basis_overlay.superficial_loss') }}
+        </dt>
+        <dd
+          class="text-right"
+          data-testid="cost-basis-superficial-loss"
+        >
+          <FiatDisplay
+            :value="entry.superficialLoss"
+            :format="COST_BASIS_FIAT_FORMAT"
+          />
+        </dd>
+      </template>
       <template
         v-for="(gain, index) in gains"
         :key="gain.key"

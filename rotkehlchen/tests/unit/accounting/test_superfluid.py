@@ -686,27 +686,48 @@ def test_chained_streams(database: DBHandler) -> None:
 
 
 @pytest.mark.parametrize('arbitrum_one_accounts', [[TEST_ADDR2]])
-def test_unpriced_stream_average(database: DBHandler) -> None:
+@pytest.mark.parametrize(('method', 'sold'), [
+    (CostBasisMethod.ACB, 5), (CostBasisMethod.CANADA, 5), (CostBasisMethod.CANADA, 15),
+])
+def test_unpriced_stream_average(
+        database: DBHandler,
+        method: CostBasisMethod,
+        sold: int,
+) -> None:
     """A missing quote affects even the oldest priced units sharing the same average."""
     token = _setup(database, synthetic=True)
     start, opening = _flow(token, 1700000000, '1')
     stop, closing = _flow(token, 1700000010, '0')
     with database.user_write() as cursor:
-        database.set_settings(cursor, ModifiableDBSettings(cost_basis_method=CostBasisMethod.ACB))
+        database.set_settings(cursor, ModifiableDBSettings(cost_basis_method=method))
         DBHistoryEvents(database).add_history_events(cursor, [start, stop])
-        for at, kind in (
-            (1699999999, HistoryEventType.RECEIVE), (1700000011, HistoryEventType.SPEND),
+        for at, kind, amount in (
+            (1699999999, HistoryEventType.RECEIVE, 5), (1700000011, HistoryEventType.SPEND, sold),
         ):
             DBHistoryEvents(database).add_history_event(cursor, make_evm_event(
-                timestamp=Timestamp(at), event_type=kind, amount='5',
+                timestamp=Timestamp(at), event_type=kind, amount=str(amount),
                 location=LOCATION_ARBITRUM_ONE, location_label=TEST_ADDR2, asset=token,
             ))
     _index(database, TEST_ADDR2, [opening, closing])
-    _replay(database, prices={1699999999: 2, 1700000011: 5})
-    assert _lots(database)[TEST_ADDR2, token.identifier][0] == 10
+    prices = {1699999999: 15, 1700000011: 1}
+    _replay(database, prices=prices)
+    remaining = list(_lots(database).values())
+    assert remaining == ([(10, 50)] if sold == 5 else [])
     pnl = _pnl(database, 1700000011, 1700000011)
     assert pnl['num_unpriced_events'] == 1
     assert pnl['total_realized_pnl'] == '0'
+    assert not pnl['report_readiness']['ready']
+    with database.conn.read_ctx() as cursor:
+        realized, lots = cursor.execute(
+            'SELECT realized_pnl, lots_consumed_json FROM event_cost_basis WHERE timestamp=?',
+            (1700000011000,),
+        ).fetchone()
+    assert realized is None
+    assert 'superficial_loss' not in lots and 'loss_price_link' not in lots
+    with database.user_write() as cursor:
+        mark_stale_from_ts(cursor, 1700000011000)
+    assert _replay(database, prices=prices)
+    assert _pnl(database, 1700000011, 1700000011) == pnl
 
 
 @pytest.mark.parametrize('arbitrum_one_accounts', [[TEST_ADDR2]])

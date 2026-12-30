@@ -5292,9 +5292,10 @@ def test_upgrade_db_53_to_54(
         assert table_exists(cursor=cursor, name='user_liquidity_pools')
         assert table_exists(cursor=cursor, name='event_cost_basis')
         assert column_exists(cursor, 'event_cost_basis', 'is_taxable')
-        assert "'france'" in cursor.execute(
+        method_sql = cursor.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='event_cost_basis'",
         ).fetchone()[0]
+        assert "'france'" in method_sql and "'canada'" in method_sql
         assert table_exists(cursor=cursor, name='cost_basis_checkpoints')
         for index_name in (
             'idx_event_cost_basis_bucket',

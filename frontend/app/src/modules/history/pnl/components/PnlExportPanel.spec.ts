@@ -115,6 +115,11 @@ describe('pnlExportPanel', () => {
     expect(wrapper.get('[data-testid=pnl-export-period-summary]').text()).toContain('account_settings.cost_basis_method_settings.france · EUR');
   });
 
+  it('should name Canada in the export summary', () => {
+    const wrapper = mountPanel({ method: CostBasisMethod.CANADA });
+    expect(wrapper.get('[data-testid="pnl-export-period-summary"]').text()).toContain('account_settings.cost_basis_method_settings.canada.name · USD');
+  });
+
   it('should export the same protocol and account selection on web and desktop', async () => {
     const filter = { counterparties: ['gas'], locationLabels: ['alice'] };
     await mountPanel({ filter }).get('[data-testid="pnl-export-submit"]').trigger('click');

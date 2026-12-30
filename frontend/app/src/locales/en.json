@@ -223,6 +223,14 @@
   },
   "account_settings": {
     "cost_basis_method_settings": {
+      "canada": {
+        "description": "Buying replacement units from 30 days before through 30 days after selling at a loss can defer some or all of the loss. You must still own units at the end of day 30.",
+        "holding_period": "How long you hold an asset does not make the sale tax-free in Canada.",
+        "inactive": "Off for Canada. Your saved preference applies again when you switch methods.",
+        "name": "Canada",
+        "scope": "Sync through day 30 after the sale, using Toronto calendar days. This covers one taxpayer’s taxable accounts. Review affiliated persons and registered accounts separately.",
+        "wallets": "Canada averages each asset’s cost across wallets and exchanges. Deferred losses increase this cost."
+      },
       "description": "Each taxable sale uses the share of the whole portfolio sold, valued in EUR before fees. Include every household account. Your other settings apply again when you switch methods.",
       "fixed": {
         "fees": "France includes fiat purchase fees and deducts sale fees from proceeds.",
@@ -233,6 +241,7 @@
       "france": "France",
       "labels": {
         "acb": "Average Cost Basis",
+        "canada": "Adjusted cost base with superficial losses",
         "fifo": "First In, First Out",
         "france": "Portfolio cost basis in EUR",
         "hifo": "Highest In, First Out",
@@ -2687,10 +2696,13 @@
       "event_amount": "The basis is what was paid for it according to the events of the trade.",
       "free_acquisition": "This event is marked as not counting as an acquisition.",
       "price_oracle": "The basis is the market price at the time of the event.",
+      "superficial_loss": "The cost includes a superficial loss carried over from an earlier sale of this asset.",
       "transfer_in": "The basis was carried over with the asset from another of your accounts.",
       "zero_cost": "No price was found at the time of the event, so the basis is zero."
     },
     "stale": "The cost basis of this event is waiting to be calculated.",
+    "superficial_loss": "Deferred superficial loss",
+    "superficial_loss_added": "Loss added to cost",
     "taxfree": "Tax free",
     "taxfree_gain": "Tax free gain or loss",
     "taxfree_hint": "{amount} of the gain or loss is tax free and not included here.",

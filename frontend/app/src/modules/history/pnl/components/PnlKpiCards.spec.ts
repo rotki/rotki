@@ -73,6 +73,16 @@ describe('pnl kpi cards', () => {
       expect(span.classes()).toContain('whitespace-nowrap');
   });
 
+  it('should reconcile the deferred loss in the report currency only when positive', () => {
+    const wrapper = mountCards(makeCardTotals({ superficialLoss: BigNumber(60) }), null);
+    const loss = wrapper.get('[data-testid="pnl-kpi-superficial-loss"]');
+    expect(loss.text()).toContain('cost_basis_overlay.superficial_loss');
+    expect(loss.text()).toContain('60');
+    expect(loss.get('[data-currency]').attributes('data-currency')).toBe('EUR');
+    expect(mountCards(makeCardTotals({ superficialLoss: Zero })).find('[data-testid="pnl-kpi-superficial-loss"]').exists()).toBe(false);
+    expect(mountCards(makeCardTotals()).find('[data-testid="pnl-kpi-superficial-loss"]').exists()).toBe(false);
+  });
+
   it('should group the digits of large event counts', () => {
     const wrapper = mountCards(makeCardTotals({ numEvents: 76743 }));
 

@@ -16,7 +16,7 @@ from rotkehlchen.chain.ethereum.constants import SHAPPELA_TIMESTAMP
 from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2, MIN_EFFECTIVE_BALANCE
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorDetails, ValidatorType
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
-from rotkehlchen.constants import ZERO
+from rotkehlchen.constants import DAY_IN_SECONDS, ZERO
 from rotkehlchen.constants.assets import A_DAI, A_ETH, A_ETH2, A_EUR, A_KFEE, A_USD, A_WETH
 from rotkehlchen.db.accounting_rules import DBAccountingRules
 from rotkehlchen.db.cache import DBCacheStatic
@@ -41,6 +41,7 @@ from rotkehlchen.history.events.structures.swap import SwapEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import LOCATION_ETHEREUM, LOCATION_KRAKEN
 from rotkehlchen.tasks.cost_basis import process_cost_basis
+from rotkehlchen.tests.utils.cost_basis_report import run_cost_basis
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
 from rotkehlchen.types import (
@@ -478,6 +479,7 @@ def test_baseline_across_cost_basis_methods(
         CostBasisMethod.ACB: 6000,
         # 0.9 ETH and 4000 DAI together are worth as much as the WETH sold.
         CostBasisMethod.FRANCE: 3000,
+        CostBasisMethod.CANADA: 6000,
     }
     assert _totals(result) == (FVal(expected[method]), ZERO)
 
@@ -1744,6 +1746,113 @@ def test_eth2_exit_with_rewards_single_receive_row_and_incremental_replay(
         )
     replayed_result = _process_and_query_pnl(database, price_fn, start_ts, end_ts)
     assert replayed_result == result
+
+
+@pytest.mark.parametrize(('validator_type', 'principal', 'receipt', 'denied', 'basis'), [
+    (ValidatorType.DISTRIBUTING, 32, '32', 0, 320),
+    (ValidatorType.DISTRIBUTING, 32, '32.5', 2, 326),
+    (ValidatorType.ACCUMULATING, 64, '64.5', 2, 646),
+])
+def test_canada_validator_exit(
+        database: DBHandler,
+        validator_type: ValidatorType,
+        principal: int,
+        receipt: str,
+        denied: int,
+        basis: int,
+) -> None:
+    """Only newly acquired rewards qualify, while all returned units count at day 30."""
+    _setup_eth2_accounts_and_validators(
+        database, [TEST_ADDR1], [_validator(validator_type=validator_type)],
+    )
+    _add_rule(database, HistoryEventType.RECEIVE, taxable=False)
+    _add_rule(database, HistoryEventType.SPEND)
+    buy, deposit, sale, withdrawal, final = (_ts(d * DAY_IN_SECONDS) for d in (-90, -80, 0, 5, 60))
+    prices = {(A_ETH, buy): 10, (A_ETH, sale): 6, (A_ETH, withdrawal): 8, (A_ETH, final): 14}
+    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
+        run_cost_basis(
+            database=database,
+            events=[
+                _evm_event(buy, str(principal + 10), HistoryEventType.RECEIVE),
+                _eth_deposit(deposit, str(principal)),
+            ],
+            price_map=prices,
+            method=CostBasisMethod.CANADA,
+            eth_staking_taxable_after_withdrawal_enabled=True,
+        )
+        sale_id, exit_id = run_cost_basis(database, [
+            _evm_event(sale, '10', HistoryEventType.SPEND),
+            _eth_withdrawal(withdrawal, receipt, is_exit=True),
+        ], prices)
+        final_id, = run_cost_basis(database, [
+            _evm_event(final, receipt, HistoryEventType.SPEND),
+        ], prices)
+
+    result = query_events_cost_basis(database, [sale_id, exit_id, final_id])['entries']
+    assert result[str(sale_id)][0]['realized_pnl'] == str(denied - 40)
+    received, = [r for r in result[str(exit_id)] if r['direction'] == 'receive']
+    # The validator kept the principal, so its adjusted basis already carries the loss.
+    assert 'superficial_loss' not in received
+    assert FVal(received['basis_per_unit']).is_close(FVal(basis) / FVal(receipt), max_diff='1e-70')
+    reward = query_realized_pnl(database, _pnl_filter(withdrawal, withdrawal), group_by=None)
+    assert reward['total_realized_pnl'] == ('4' if denied else '0')
+    assert FVal(result[str(final_id)][0]['basis_removed']).is_close(basis, max_diff='1e-70')
+
+
+@pytest.mark.parametrize('requested', [True, False])
+def test_canada_validator_pre_sale_withdrawal(database: DBHandler, requested: bool) -> None:
+    """A requested principal withdrawal and a mixed exit keep their classification on replay."""
+    _setup_eth2_accounts_and_validators(
+        database, [TEST_ADDR1], [_validator(validator_type=ValidatorType.ACCUMULATING)],
+    )
+    _add_rule(database, HistoryEventType.RECEIVE, taxable=False)
+    _add_rule(database, HistoryEventType.SPEND)
+    buy, deposit, payout, sale = (_ts(d * DAY_IN_SECONDS) for d in (-90, -80, -5, 0))
+    prices = {(A_ETH, buy): 10, (A_ETH, payout): 10, (A_ETH, sale): 6}
+    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
+        run_cost_basis(database, [
+            _evm_event(buy, '74', HistoryEventType.RECEIVE),
+            _eth_deposit(deposit, '64'),
+            _eth_withdrawal(payout, '5' if requested else '64.5', is_exit=not requested),
+            *([_eth2_request(payout, '5')] if requested else []),
+            _evm_event(_ts(-DAY_IN_SECONDS), '1', HistoryEventType.RECEIVE, asset=A_DAI),
+        ], prices, method=CostBasisMethod.CANADA)
+        sale_id, = run_cost_basis(database, [
+            _evm_event(sale, '10', HistoryEventType.SPEND),
+        ], prices)
+    incremental = query_events_cost_basis(database, [sale_id])['entries']
+    assert incremental[str(sale_id)][0]['realized_pnl'] == ('-40' if requested else '-38')
+    with database.user_write() as cursor:
+        database.set_static_cache(cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS, '0')
+    run_cost_basis(database, price_map=prices)
+    assert query_events_cost_basis(database, [sale_id])['entries'] == incremental
+
+
+def test_canada_validator_ownership(database: DBHandler) -> None:
+    """Staked and liquid ETH retain a single average, including across saved checkpoints."""
+    _setup_eth2_accounts_and_validators(database, [TEST_ADDR1], [_validator()])
+    _add_rule(database, HistoryEventType.RECEIVE, taxable=False)
+    _add_rule(database, HistoryEventType.SPEND)
+    buy, deposit, buy2, sale, withdrawal, final = (
+        _ts(d * DAY_IN_SECONDS) for d in (0, 1, 80, 100, 160, 210)
+    )
+    prices = {(A_ETH, buy): 1000, (A_ETH, buy2): 2000, (A_ETH, sale): 2500, (A_ETH, final): 1400}
+    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
+        run_cost_basis(database, [
+            _evm_event(buy, '32', HistoryEventType.RECEIVE),
+            _eth_deposit(deposit),
+        ], prices, method=CostBasisMethod.CANADA, treat_eth2_as_eth=True)
+        _, sale_id, _, final_id = run_cost_basis(database, [
+            _evm_event(buy2, '8', HistoryEventType.RECEIVE),
+            _evm_event(sale, '1', HistoryEventType.SPEND),
+            _eth_withdrawal(withdrawal, '32', is_exit=True),
+            _evm_event(final, '39', HistoryEventType.SPEND),
+        ], prices)
+
+    result = query_events_cost_basis(database, [sale_id, final_id])['entries']
+    assert result[str(sale_id)][0]['basis_removed'] == '1200'
+    assert result[str(sale_id)][0]['realized_pnl'] == '1300'
+    assert result[str(final_id)][0]['basis_removed'] == '46800'
 
 
 def test_eth2_distributing_exit_overdeposited_drains_validator_before_spend_row(

@@ -125,6 +125,30 @@ fit a signed 64-bit integer. They reject validator filters combined with
 transaction references, addresses or protocols other than ETH2. Data Issues accepts
 ``pnl_event_filters`` with ``pnl_report_scope=true`` to trace issues for a filtered report.
 
+Canadian adjusted cost base
+---------------------------
+
+``PUT /api/1/settings`` accepts ``canada`` for ``cost_basis_method``. It averages identical
+assets across wallets, exchanges, validators and interchangeable protocol holdings.
+ExtraFi reserve claims and pending EigenLayer withdrawals keep their own bases.
+Canadian reports track Aave V2 principal per wallet and reserve. The protocol
+``aave-v2:claim`` identifies a supply without a corresponding aToken mint.
+Canadian ``missing_price`` issue payloads can include ``pool_receipts``, mapping
+each affected asset identifier to ``purchase`` or ``transfer``. The optional
+``pool_receipt_order`` distinguishes receipts at the same timestamp. Scoped reports
+and CSV exports trace these quotes across checkpoints and replacement windows,
+including fallback prices required to allocate carried pool deposits.
+Changes to history can affect superficial losses on sales up to 30 Toronto calendar
+days earlier, including sales with a missing price or capitalized fee. FIFO remains
+the default. Wallet separation, the holding-period split and the tax-free period are
+inactive under this method. Their saved settings remain available for other methods.
+
+``POST /api/1/history/events/cost_basis`` can return ``superficial_loss`` on a Canadian
+sale or replacement receipt. The PnL summary shows the amount deferred on disposals
+in its totals and breakdowns. PnL events, lot disposals and summary CSVs include
+``superficial_loss_<currency>`` for this method. The user database v54
+``event_cost_basis.method`` constraint accepts ``canada``.
+
 Lending balance reconciliation
 ------------------------------
 

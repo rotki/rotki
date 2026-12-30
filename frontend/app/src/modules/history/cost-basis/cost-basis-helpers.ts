@@ -37,6 +37,11 @@ function isReceive(entry: CostBasisEntry): entry is CostBasisReceive {
   return entry.direction === CostBasisDirection.RECEIVE;
 }
 
+/** The receipt price excludes any loss carried from an earlier sale. */
+export function acquisitionBasis(receive: CostBasisReceive, amount: BigNumber): BigNumber {
+  return receive.basisPerUnit.multipliedBy(amount).plus(receive.superficialLoss ?? Zero);
+}
+
 export function isUnpricedPortfolioReceipt(entry: CostBasisReceive): boolean {
   return entry.method === CostBasisMethod.FRANCE && entry.basisSource === 'zero_cost';
 }
@@ -68,7 +73,7 @@ function summarizeReceipt(receive: CostBasisReceive, amount: BigNumber): CostBas
   if (isDeferredPortfolioTransfer(receive))
     return { basis: null, kind: CostBasisSummaryKind.DEFERRED };
   return {
-    basis: isUnpricedPortfolioReceipt(receive) ? null : receive.basisPerUnit.multipliedBy(amount),
+    basis: isUnpricedPortfolioReceipt(receive) ? null : acquisitionBasis(receive, amount),
     kind: CostBasisSummaryKind.ACQUISITION,
   };
 }

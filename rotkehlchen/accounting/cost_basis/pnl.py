@@ -5,6 +5,7 @@ from dataclasses import replace
 from enum import StrEnum, auto
 from typing import TYPE_CHECKING, Any, Final
 
+from rotkehlchen.accounting.cost_basis.canada import SUPERFICIAL_LOSS, earliest_affected_sale
 from rotkehlchen.accounting.cost_basis.disposals import HoldingPeriod
 from rotkehlchen.accounting.cost_basis.france import GROSS_PROCEEDS, PORTFOLIO_VALUE
 from rotkehlchen.accounting.cost_basis.lots import (
@@ -226,6 +227,7 @@ def _query_open_issues_by_kind(
         cursor: DBCursor,
         filter_query: HistoryBaseEntryFilterQuery | None,
         evaluated_through_ts: int | None,
+        dependency_db: DBHandler | None = None,
 ) -> dict[str, int]:
     """Count unresolved issues through the report end, optionally by asset and location."""
     open_state_placeholders = ', '.join('?' * len(OPEN_ISSUE_STATES))
@@ -234,11 +236,27 @@ def _query_open_issues_by_kind(
     if evaluated_through_ts is not None:
         clauses.append('ts_start <= ?')
         bindings.append(evaluated_through_ts)
-    if filter_query is not None:
-        scope_clauses, scope_bindings = _open_issue_scope_clauses(filter_query)
-        clauses.extend(scope_clauses)
-        bindings.extend(scope_bindings)
-    query = f'SELECT kind, COUNT(*) FROM data_issues WHERE {" AND ".join(clauses)} GROUP BY kind ORDER BY kind'  # noqa: E501
+    scope_clauses, scope_bindings = (
+        _open_issue_scope_clauses(filter_query) if filter_query is not None else ([], [])
+    )
+    clauses.extend(scope_clauses)
+    bindings.extend(scope_bindings)
+    where = ' AND '.join(clauses)
+    if (
+        filter_query is not None and dependency_db is not None and
+        (scope_clauses or evaluated_through_ts is not None) and
+        cursor.execute(
+            'SELECT 1 FROM data_issues WHERE state IN (?, ?, ?) LIMIT 1', tuple(OPEN_ISSUE_STATES),
+        ).fetchone() is not None
+    ):
+        # A purchase outside the selected period or wallet can set a sale's basis.
+        # Count each issue once, including those also matching the ordinary filters.
+        from rotkehlchen.accounting.cost_basis.report import query_pnl_report_open_issue_ids
+
+        if ids := query_pnl_report_open_issue_ids(dependency_db, filter_query, cursor):
+            where = f'({where}) OR id IN (SELECT value FROM json_each(?))'
+            bindings.append(json.dumps(list(ids)))
+    query = f'SELECT kind, COUNT(*) FROM data_issues WHERE {where} GROUP BY kind ORDER BY kind'
     return {
         kind: count
         for kind, count in cursor.execute(query, bindings)
@@ -358,8 +376,8 @@ def query_realized_pnl(
     with database.conn.read_snapshot_ctx() as cursor:
         unprocessed_from_ts = get_unprocessed_from_ts(cursor=cursor, database=database)
         is_stale = unprocessed_from_ts is not None
-        method = database.get_settings(cursor).cost_basis_method.serialize()
-        portfolio = method == CostBasisMethod.FRANCE.serialize()
+        method = database.get_settings(cursor).cost_basis_method
+        portfolio = method == CostBasisMethod.FRANCE
         for (
             group_key, realized_pnl, taxfree_pnl, basis_removed, event_identifier, taxable,
         ) in cursor.execute(
@@ -402,6 +420,7 @@ def query_realized_pnl(
             cursor=cursor,
             filter_query=None if portfolio else filter_query,
             evaluated_through_ts=evaluated_through_ts,
+            dependency_db=database if method == CostBasisMethod.CANADA else None,
         )
         # An asset filter on a sale can exclude the missing price of an acquisition
         # carried through a conversion. Preserve readiness for unrelated dismissed issues.
@@ -441,7 +460,7 @@ def query_realized_pnl(
             key=lambda item: item[0] or '',
         )],
         'stale': is_stale,
-        'method': method,
+        'method': method.serialize(),
         'report_readiness': {
             'ready': not is_stale and open_issues_count == 0 and not unresolved_basis,
             'stale': is_stale,
@@ -486,12 +505,13 @@ def get_unprocessed_from_ts(
         else None if stale_from_ts is None
         else int(stale_from_ts)
     )
-    if (
-        unprocessed_from_ts is not None and
-        pass_processed_ts is not None and
-        pass_modification_ts == (modification_ts or '0')
-    ):
-        unprocessed_from_ts = max(unprocessed_from_ts, int(pass_processed_ts))
+    resume_ts = (
+        int(pass_processed_ts)
+        if pass_processed_ts is not None and pass_modification_ts == (modification_ts or '0')
+        else None
+    )
+    if unprocessed_from_ts is not None and resume_ts is not None:
+        unprocessed_from_ts = max(unprocessed_from_ts, resume_ts)
 
     if unprocessed_from_ts != 0 and (collections_stale_from_ts := get_collections_stale_from_ts(
         cursor=cursor,
@@ -505,6 +525,8 @@ def get_unprocessed_from_ts(
             else min(unprocessed_from_ts, int(collections_stale_from_ts))
         )
 
+    if unprocessed_from_ts and unprocessed_from_ts != resume_ts:
+        return earliest_affected_sale(cursor, unprocessed_from_ts)
     return None if unprocessed_from_ts is None else TimestampMS(unprocessed_from_ts)
 
 
@@ -601,6 +623,8 @@ def query_events_cost_basis(
                         'basis_per_unit': row[8],
                         'basis_source': row[9],
                     }
+                    if row[10] and SUPERFICIAL_LOSS in row[10]:
+                        entry[SUPERFICIAL_LOSS] = json.loads(row[10])[SUPERFICIAL_LOSS]
                     if (
                         settings.cost_basis_method == CostBasisMethod.FRANCE and
                         row[9] != BasisSource.TRANSFER_IN.value
@@ -613,6 +637,8 @@ def query_events_cost_basis(
                     if raw_lots and GROSS_PROCEEDS in raw_lots[0]:
                         entry[GROSS_PROCEEDS] = raw_lots[0][GROSS_PROCEEDS]
                         entry[PORTFOLIO_VALUE] = raw_lots[0].get(PORTFOLIO_VALUE)
+                    if raw_lots and (loss := raw_lots[0].get(SUPERFICIAL_LOSS)) is not None:
+                        entry[SUPERFICIAL_LOSS] = loss
                     classify = (
                         period is not None and row[17] and row[11] is not None and
                         row[12] is not None and len(raw_lots) > 0 and

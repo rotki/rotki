@@ -61,7 +61,7 @@ from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2, CPT_AAVE_
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.concurrency import TaskCancelledError
-from rotkehlchen.constants import ZERO
+from rotkehlchen.constants import DAY_IN_SECONDS, ZERO
 from rotkehlchen.constants.assets import (
     A_BTC,
     A_DAI,
@@ -464,7 +464,7 @@ def test_transfer_between_owned_accounts_keeps_the_lot(
         [(received, FVal(2))],
         FVal(0),  # moving the asset realizes nothing
         FVal(2000),
-        FVal(2000 if method == CostBasisMethod.FRANCE else 0),  # wallets share one pool
+        FVal(2000 if method in (CostBasisMethod.FRANCE, CostBasisMethod.CANADA) else 0),
     )
     assert _rows(
         database=database,
@@ -528,6 +528,46 @@ def test_global_sale_during_matched_transfer(
     assert (total + removed).is_close(FVal(4000))
     assert remaining == ZERO
     assert query_pnl_report_open_issue_ids(database, HistoryEventFilterQuery.make()) == set()
+
+
+@pytest.mark.parametrize(('replacement', 'denied'), [(False, '0'), (True, '12')])
+def test_canada_matched_transfer_at_window_end(
+        database: DBHandler,
+        replacement: bool,
+        denied: str,
+) -> None:
+    """A transfer between accounts neither buys a replacement nor reduces ownership in transit."""
+    events = _init_cost_basis_db(database, method=CostBasisMethod.CANADA)
+    with database.user_write() as cursor:
+        _add_exchange_event(
+            cursor, events, at=-60 * DAY_IN_SECONDS, event_type=HistoryEventType.RECEIVE,
+            amount='10',
+        )
+        sale = _add_evm_event(cursor, events, at=0, event_type=HistoryEventType.SPEND, amount='5')
+        if replacement:
+            _add_exchange_event(
+                cursor, events, at=1, event_type=HistoryEventType.RECEIVE, amount='3',
+            )
+        move = _add_asset_movement(
+            cursor, events, at=30 * DAY_IN_SECONDS, event_subtype=HistoryEventSubType.SPEND,
+            amount='8' if replacement else '5',
+        )
+        receipt = _add_evm_event(
+            cursor, events, at=31 * DAY_IN_SECONDS if replacement else 30 * DAY_IN_SECONDS + 1,
+            event_type=HistoryEventType.RECEIVE, amount='8' if replacement else '5',
+        )
+
+    update_asset_movement_matched_event(
+        events_db=events, asset_movement=move, fee_event=None, matched_event=receipt,
+        is_deposit=False,
+    )
+    run_cost_basis(database, price_map={
+        (A_ETH, _ts(-60 * DAY_IN_SECONDS)): 10, (A_ETH, _ts(0)): 6, (A_ETH, _ts(1)): 10,
+    })
+    assert sale.identifier is not None
+    row = query_events_cost_basis(database, [sale.identifier])['entries'][str(sale.identifier)][0]
+    assert row['superficial_loss'] == denied
+    assert row['realized_pnl'] == str(FVal(denied) - 20)
 
 
 @pytest.mark.usefixtures('queried_prices')
@@ -2260,7 +2300,10 @@ def test_pass_resumes_from_the_last_checkpoint_before_the_stale_events(
                 write_cursor=write_cursor,
                 event=_event(at=7, amount='0.25', event_type=HistoryEventType.SPEND),
             )
-        assert _process_counting_applied(database) == [_ts_ms(7)]
+        # The new spend changes the closing quantity of the Canadian loss at 6.
+        assert _process_counting_applied(database) == (
+            [_ts_ms(6), _ts_ms(7)] if method == CostBasisMethod.CANADA else [_ts_ms(7)]
+        )
 
         with database.user_write() as write_cursor:
             write_cursor.execute(
@@ -13212,6 +13255,165 @@ def _lp_exit_rule(database: DBHandler, treatment: TxAccountingTreatment) -> None
         database, HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED,
         accounting_treatment=treatment,
     )
+
+
+@pytest.mark.parametrize(('treatment', 'taxable', 'is_purchase'), [
+    (TxAccountingTreatment.SWAP, True, True),
+    (TxAccountingTreatment.LIQUIDITY_POOL, True, True),
+    (TxAccountingTreatment.LIQUIDITY_POOL, False, False),
+    (TxAccountingTreatment.BASIS_TRANSFER, True, False),
+])
+@pytest.mark.parametrize('before_sale', [True, False])
+def test_canada_liquidity_payout(
+        database: DBHandler,
+        treatment: TxAccountingTreatment,
+        taxable: bool,
+        is_purchase: bool,
+        before_sale: bool,
+) -> None:
+    """A taxable payout acquires fresh units. A basis transfer only moves existing units."""
+    _lp_exit_rule(database, treatment)
+    _add_rule(database, HistoryEventType.SPEND)
+    _add_rule(database, HistoryEventType.RECEIVE, taxable=False)
+    buy, mint, exit_at, sale, final = (
+        day * DAY_IN_SECONDS for day in (-90, -80, 5, 10 if before_sale else 0, 60)
+    )
+    prices = {
+        (A_DAI, _ts(buy)): 10, (A_ETH, _ts(mint)): 100, (A_ETH, _ts(exit_at)): 100,
+        (A_DAI, _ts(exit_at)): 8, (A_USDC, _ts(exit_at)): 20, (A_ETH, _ts(exit_at + 1)): 1,
+        (A_DAI, _ts(sale)): 6, (A_DAI, _ts(final)): 15,
+    }
+    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
+        run_cost_basis(database, [
+            _event(buy, '10', HistoryEventType.RECEIVE, asset=A_DAI),
+            _event(mint, '1', HistoryEventType.RECEIVE),
+            *_lp_exit(exit_at, payouts=((A_DAI, '10'), (A_USDC, '1'))),
+            _event(exit_at + 1, '1', HistoryEventType.RECEIVE),
+        ], price_map=prices, method=CostBasisMethod.CANADA, include_crypto2crypto=taxable)
+        sale_id, final_id = run_cost_basis(database, [
+            _event(sale, '10', HistoryEventType.SPEND, asset=A_DAI),
+            _event(final, '10', HistoryEventType.SPEND, asset=A_DAI),
+        ], price_map=prices)
+
+    incremental = query_events_cost_basis(database, [sale_id, final_id])['entries']
+    loss = 30 if before_sale else 40
+    assert incremental[str(sale_id)][0]['superficial_loss'] == (str(loss) if is_purchase else '0')
+    assert incremental[str(sale_id)][0]['realized_pnl'] == ('0' if is_purchase else str(-loss))
+    assert incremental[str(final_id)][0]['basis_removed'] == (
+        '120' if is_purchase else '90' if before_sale else '80'
+    )
+    with database.user_write() as cursor:
+        database.set_static_cache(cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS, '0')
+    run_cost_basis(database, price_map=prices)
+    assert query_events_cost_basis(database, [sale_id, final_id])['entries'] == incremental
+
+
+@pytest.mark.parametrize('checkpoint_interval', [1, 10_000, None])
+@pytest.mark.parametrize('exit_day', [-5, 5])
+@pytest.mark.parametrize('treatment', [
+    TxAccountingTreatment.BASIS_TRANSFER, TxAccountingTreatment.SWAP,
+])
+def test_canada_unpriced_pool_exit(
+        database: DBHandler,
+        checkpoint_interval: int | None,
+        exit_day: int,
+        treatment: TxAccountingTreatment,
+) -> None:
+    """A missing payout quote prevents both receipts from entering closing inventory."""
+    _lp_exit_rule(database, treatment)
+    _add_rule(database, HistoryEventType.SPEND)
+    _add_rule(database, HistoryEventType.RECEIVE, taxable=False)
+    buy, mint, recent, exit_at = (day * DAY_IN_SECONDS for day in (-90, -80, -15, exit_day))
+    prices = {
+        (A_DAI, _ts(buy)): 10, (A_ETH, _ts(mint)): 20, (A_ETH, _ts(exit_at)): 20,
+        (A_DAI, _ts(recent)): 10, (A_DAI, _ts(exit_at)): 10, (A_DAI, _ts(0)): 6,
+    }
+    with patch(
+        'rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', checkpoint_interval or 1,
+    ):
+        *_, dai, usdc = run_cost_basis(database, [
+            _event(buy, '1', HistoryEventType.RECEIVE, asset=A_DAI),
+            _event(mint, '1', HistoryEventType.RECEIVE),
+            _event(recent, '1', HistoryEventType.RECEIVE, asset=A_DAI),
+            *_lp_exit(exit_at, payouts=((A_DAI, '1'), (A_USDC, '1'))),
+        ], price_map=prices, method=CostBasisMethod.CANADA)
+        if checkpoint_interval is None:
+            # Replay retained rows without either repricing them or loading their closing lots.
+            with database.user_write() as cursor:
+                cursor.execute('DELETE FROM cost_basis_checkpoints')
+        sale, = run_cost_basis(database, [
+            _event(0, '2', HistoryEventType.SPEND, asset=A_DAI),
+        ], price_map=prices)
+        ids = [sale, dai, usdc]
+        incremental = query_events_cost_basis(database, ids)['entries']
+        with database.user_write() as cursor:
+            database.wipe_cost_basis(cursor)
+        run_cost_basis(database, price_map=prices)
+        rebuilt = query_events_cost_basis(database, ids)['entries']
+        assert rebuilt == incremental
+        assert set(rebuilt) == {str(sale)}
+        assert rebuilt[str(sale)][0]['superficial_loss'] == '0'
+        assert rebuilt[str(sale)][0]['realized_pnl'] == '-8'
+
+        # Once the missing price is supplied both units exist, but only one DAI remains.
+        prices[A_USDC, _ts(exit_at)] = 10
+        with database.user_write() as cursor:
+            database.set_static_cache(
+                cursor, DBCacheStatic.STALE_COST_BASIS_FROM_TS, str(_ts_ms(exit_at)),
+            )
+        run_cost_basis(database, price_map=prices)
+        resolved = query_events_cost_basis(database, ids)['entries']
+        assert set(resolved) == set(map(str, ids))
+        assert resolved[str(sale)][0]['superficial_loss'] == '4'
+        assert resolved[str(sale)][0]['realized_pnl'] == '-4'
+
+
+def test_canada_pool_exit_retries_before_recording_sale(database: DBHandler) -> None:
+    """A transient failure in the lookahead must leave the preceding loss unprocessed."""
+    _lp_exit_rule(database, TxAccountingTreatment.BASIS_TRANSFER)
+    _add_rule(database, HistoryEventType.SPEND)
+    _add_rule(database, HistoryEventType.RECEIVE, taxable=False)
+    events = [
+        _event(-90 * DAY_IN_SECONDS, '1', HistoryEventType.RECEIVE, asset=A_DAI),
+        _event(-80 * DAY_IN_SECONDS, '2', HistoryEventType.RECEIVE),
+        _event(-15 * DAY_IN_SECONDS, '1', HistoryEventType.RECEIVE, asset=A_DAI),
+        _event(0, '2', HistoryEventType.SPEND, asset=A_DAI),
+        *_lp_exit(5 * DAY_IN_SECONDS, '2', ((A_DAI, '1'), (A_USDC, '1'))),
+    ]
+    with database.user_write() as cursor:
+        database.set_settings(
+            cursor, ModifiableDBSettings(cost_basis_method=CostBasisMethod.CANADA),
+        )
+        DBHistoryEvents(database).add_history_events(write_cursor=cursor, history=events)
+
+    limited = True
+    requested = []
+
+    def price(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> Price:
+        requested.append((from_asset, timestamp))
+        if from_asset == A_USDC and limited:
+            raise NoPriceForGivenTimestamp(
+                from_asset=from_asset, to_asset=to_asset, time=timestamp, rate_limited=True,
+            )
+        return Price(FVal(6 if timestamp == _ts(0) else 10))
+
+    with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
+        historian.return_value.query_historical_price = price
+        assert process_cost_basis(database, database.msg_aggregator) is False
+        with database.conn.read_ctx() as cursor:
+            assert database.get_static_cache(
+                cursor, DBCacheStatic.COST_BASIS_STALLED_REASON,
+            ) == FailureCause.RATE_LIMITED.value
+            assert cursor.execute('SELECT COUNT(*) FROM event_cost_basis').fetchone()[0] == 0
+        limited = False
+        requested.clear()
+        assert process_cost_basis(database, database.msg_aggregator) is True
+        assert requested.count((A_USDC, _ts(5 * DAY_IN_SECONDS))) == 1
+        with database.conn.read_ctx() as cursor:
+            assert get_unprocessed_from_ts(cursor=cursor, database=database) is None
+            assert cursor.execute(
+                'SELECT realized_pnl FROM event_cost_basis WHERE timestamp = ?', (_ts_ms(0),),
+            ).fetchone() == ('-4',)
 
 
 def test_lp_group_identity_and_exclusions() -> None:

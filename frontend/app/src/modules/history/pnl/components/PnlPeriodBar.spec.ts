@@ -60,6 +60,11 @@ describe('pnl period bar', () => {
     expect(wrapper.get('[data-testid=pnl-period-summary]').text()).toContain('account_settings.cost_basis_method_settings.france · EUR');
   });
 
+  it('should name Canada in the period summary', () => {
+    const wrapper = mountBar({ method: CostBasisMethod.CANADA });
+    expect(wrapper.get('[data-testid="pnl-period-summary"]').text()).toContain('account_settings.cost_basis_method_settings.canada.name · USD');
+  });
+
   it('should render recent and older years and the period summary', () => {
     const wrapper = mountBar();
     for (const y of ['2025', '2024', '2023', '2022'])

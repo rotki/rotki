@@ -94,6 +94,7 @@ class UnmatchedBridgeIssuePayload(EventIssuePayload):
 
 
 type MissingPriceDirection = Literal['receive', 'spend', 'fee', 'swap']
+type PendingPoolReceipts = dict[str, Literal['purchase', 'transfer']]
 type IncompleteSwapReason = Literal['ignored_asset', 'ignored_action', 'missing_counterpart_leg']
 type ExchangeTransferSubtype = Literal['spend', 'receive']
 
@@ -104,6 +105,8 @@ class MissingPriceIssuePayload(EventIssuePayload):
     to_asset: str
     amount: str
     direction: MissingPriceDirection
+    pool_receipts: NotRequired[PendingPoolReceipts]
+    pool_receipt_order: NotRequired[dict[str, int]]
 
 
 class MissingCostBasisIssuePayload(EventIssuePayload):

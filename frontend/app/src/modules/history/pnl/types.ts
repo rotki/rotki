@@ -62,6 +62,7 @@ const PnlTotalsSchema = z.object({
   numEvents: z.number(),
   numUnpricedEvents: z.number(),
   proceeds: NumericString,
+  superficialLoss: NumericString.optional(),
   taxablePnl: NumericString,
   taxfreeLotsCount: z.number(),
   taxfreePnl: NumericString,
@@ -90,6 +91,7 @@ const PnlBreakdownRowSchema = z.object({
   numUnpricedEvents: z.number(),
   proceeds: NumericString,
   realizedPnl: NumericString,
+  superficialLoss: NumericString.optional(),
   taxfreePnl: NumericString,
   totalPnl: NumericString,
 });

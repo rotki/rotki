@@ -157,6 +157,17 @@ describe('accountingSettingsDisplay', () => {
     expect(wrapper.find('[data-testid="setting-include_gas_costs"]').exists()).toBe(true);
   });
 
+  it('should use the country name in the Canadian report summary and details', async () => {
+    const wrapper = mountDisplay({
+      accountingSettings: makeDisplaySettings({ costBasisMethod: CostBasisMethod.CANADA }),
+      collapsible: true,
+      testIdPrefix: 'setting',
+    });
+    expect(wrapper.get('[data-testid="accounting-settings-summary"]').text()).toContain('account_settings.cost_basis_method_settings.canada.name');
+    await wrapper.get('[data-testid="accounting-settings-toggle"]').trigger('click');
+    expect(wrapper.get('[data-testid="setting-cost_basis_method"]').text()).toContain('account_settings.cost_basis_method_settings.canada.name (account_settings.cost_basis_method_settings.labels.canada)');
+  });
+
   it('should start as a summary and open on click when collapsible', async () => {
     const wrapper = mountDisplay({ collapsible: true, testIdPrefix: 'setting' });
     const toggle = wrapper.get('[data-testid="accounting-settings-toggle"]');

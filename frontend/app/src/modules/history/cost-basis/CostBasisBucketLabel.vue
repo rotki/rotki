@@ -31,7 +31,7 @@ const holder = computed<string | undefined>(() => {
 
 /** The full name of the cost basis method, as the settings name it. */
 const methodName = computed<string>(() => get(costBasisMethodData).find(option => option.identifier === method)?.label ?? method);
-const france = computed<boolean>(() => method === CostBasisMethod.FRANCE);
+const country = computed<boolean>(() => method === CostBasisMethod.FRANCE || method === CostBasisMethod.CANADA);
 </script>
 
 <template>
@@ -71,10 +71,10 @@ const france = computed<boolean>(() => method === CostBasisMethod.FRANCE);
       <template #activator>
         <span
           class="shrink-0 rounded px-1.5 py-0.5 text-[0.625rem] font-semibold tracking-wider bg-rui-grey-100 dark:bg-rui-grey-800 text-rui-text-secondary dark:text-rui-text"
-          :class="{ uppercase: !france }"
+          :class="{ uppercase: !country }"
           data-testid="cost-basis-method"
         >
-          {{ france ? formatMethod(method) : method }}
+          {{ country ? formatMethod(method) : method }}
         </span>
       </template>
       {{ methodName }}

@@ -10,6 +10,7 @@ import pytest
 
 from rotkehlchen.accounting.cost_basis.export import export_pnl_report
 from rotkehlchen.accounting.cost_basis.liquidity_pools import group_liquidity_pool_operations
+from rotkehlchen.accounting.cost_basis.pnl import query_events_cost_basis
 from rotkehlchen.accounting.cost_basis.report import query_pnl_report_summary
 from rotkehlchen.accounting.cost_basis.uniswap import _nft_transfers
 from rotkehlchen.assets.utils import get_or_create_evm_token
@@ -52,7 +53,14 @@ from rotkehlchen.tests.unit.test_liquidity_pool_profit import (
 from rotkehlchen.tests.utils.cost_basis_report import add_accounting_rule, run_cost_basis
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_ethereum_transaction
-from rotkehlchen.types import ChainID, SupportedBlockchain, Timestamp, TimestampMS, TokenKind
+from rotkehlchen.types import (
+    ChainID,
+    CostBasisMethod,
+    SupportedBlockchain,
+    Timestamp,
+    TimestampMS,
+    TokenKind,
+)
 
 
 @pytest.fixture(name='historian')
@@ -1040,3 +1048,48 @@ def test_nft_transfers_query_plan_uses_asset_index(database):
 
     assert any('idx_history_events_asset' in line for line in plans), plans
     assert not any('idx_history_events_ignored' in line for line in plans), plans
+
+
+@pytest.mark.parametrize('protocol', [CPT_UNISWAP_V3, CPT_UNISWAP_V4])
+@pytest.mark.parametrize('treatment', [
+    TxAccountingTreatment.BASIS_TRANSFER, TxAccountingTreatment.LIQUIDITY_POOL,
+])
+def test_canada_fee_collection_replaces_loss(database, protocol, treatment):
+    """Fee-only collections add new units even when position principal carries its basis."""
+    join, _ = _legs(database, protocol)
+    fees = _update(protocol, JANUARY, '1')
+    _record_change(database, protocol, join[0], 1, 70)
+    _record_change(database, protocol, fees[0], 2, 0)
+    for etype, subtype in (
+        (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED),
+        (HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED),
+    ):
+        add_accounting_rule(
+            database, etype, subtype, protocol, taxable=False, accounting_treatment=treatment,
+        )
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    seeds = []
+    prices = {}
+    for asset, quantity in ((A_DAI, '60'), (A_USDC, '50')):
+        seed = _share_transfer(HistoryEventType.RECEIVE, quantity)
+        seed.timestamp, seed.asset = TimestampMS(DECEMBER - 90 * 86400000), asset
+        seeds.append(seed)
+        for timestamp in (seed.timestamp, DECEMBER, JANUARY):
+            prices[asset, Timestamp(timestamp // 1000)] = 10
+
+    sale = _share_transfer(HistoryEventType.SPEND, '5')
+    sale.timestamp, sale.asset = TimestampMS(JANUARY + 2 * 86400000), A_DAI
+    prices[A_DAI, Timestamp(sale.timestamp // 1000)] = 6
+    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
+        run_cost_basis(
+            database, [*seeds, *join, *fees], prices, method=CostBasisMethod.CANADA,
+            main_currency=A_EUR,
+        )
+        sale_id, = run_cost_basis(database, [sale], prices)
+    row = query_events_cost_basis(database, [sale_id])['entries'][str(sale_id)][0]
+    assert row['superficial_loss'] == '4'
+    assert row['realized_pnl'] == '-16'
+    with database.user_write() as cursor:
+        database.wipe_cost_basis(cursor)
+    run_cost_basis(database, price_map=prices)
+    assert query_events_cost_basis(database, [sale_id])['entries'][str(sale_id)][0] == row

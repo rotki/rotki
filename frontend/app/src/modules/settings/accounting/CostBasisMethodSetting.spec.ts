@@ -1,3 +1,4 @@
+import type { ActionStatus } from '@/modules/core/common/action';
 import type { useSettingsWriter } from '@/modules/settings/settings-writer';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { set } from '@vueuse/shared';
@@ -102,5 +103,50 @@ describe('cost basis method picker', () => {
     expect(write).toHaveBeenCalledWith('costBasisMethod', identifier);
     expect(wrapper.get('[data-testid=method-selection]').text()).toBe('FIFO');
     expect(wrapper.get('[data-testid=method-feedback]').text()).toBe(`account_settings.messages.cost_basis_method.error::Could not save settings, ${label}`);
+  });
+
+  it('should keep FIFO by default and save Canada through the accounting setting', async () => {
+    write.mockResolvedValue({ success: true });
+    const wrapper = mountSetting();
+    const selection = wrapper.get('[data-testid="method-selection"]');
+    expect(selection.text()).toBe('FIFO');
+    for (const method of [CostBasisMethod.FIFO, CostBasisMethod.LIFO, CostBasisMethod.HIFO, CostBasisMethod.ACB])
+      expect(wrapper.get(`[data-testid="method-option-${method}"]`).text()).toContain(method.toUpperCase());
+
+    const canada = wrapper.get('[data-testid="method-option-canada"]');
+    expect(canada.text()).toContain('account_settings.cost_basis_method_settings.canada.name');
+    expect(canada.text()).toContain('account_settings.cost_basis_method_settings.labels.canada');
+    await canada.trigger('click');
+    await flushPromises();
+
+    expect(write).toHaveBeenCalledExactlyOnceWith('costBasisMethod', 'canada');
+    expect(selection.text()).toBe('account_settings.cost_basis_method_settings.canada.name');
+    expect(wrapper.get('[data-testid="method-feedback"]').text()).toContain('account_settings.cost_basis_method_settings.canada.name');
+  });
+
+  it('should name the attempted method on failure, restore the saved value and allow a retry', async () => {
+    let finishWrite!: (result: ActionStatus) => void;
+    const pending = new Promise<ActionStatus>((resolve) => {
+      finishWrite = resolve;
+    });
+    write.mockReturnValueOnce(pending).mockResolvedValueOnce({ success: true });
+    const wrapper = mountSetting();
+    const canada = wrapper.get('[data-testid="method-option-canada"]');
+    await canada.trigger('click');
+    expect(canada.attributes('disabled')).toBeDefined();
+    finishWrite({ message: 'Could not save settings', success: false });
+    await flushPromises();
+    expect(write).toHaveBeenCalledExactlyOnceWith('costBasisMethod', 'canada');
+    expect(wrapper.get('[data-testid="method-selection"]').text()).toBe('FIFO');
+    expect(canada.attributes('disabled')).toBeUndefined();
+    expect(wrapper.get('[data-testid="method-feedback"]').text()).toBe(
+      'account_settings.messages.cost_basis_method.error::Could not save settings, account_settings.cost_basis_method_settings.canada.name',
+    );
+
+    await canada.trigger('click');
+    await flushPromises();
+    expect(write).toHaveBeenNthCalledWith(2, 'costBasisMethod', 'canada');
+    expect(wrapper.get('[data-testid="method-selection"]').text()).toBe('account_settings.cost_basis_method_settings.canada.name');
+    expect(wrapper.get('[data-testid="method-feedback"]').text()).toContain('account_settings.messages.cost_basis_method.success::account_settings.cost_basis_method_settings.canada.name');
   });
 });

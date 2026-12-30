@@ -266,6 +266,22 @@ def test_obsolete_report_settings_in_existing_profile(rotkehlchen_api_server: AP
     assert 'cost_basis_method' in result
 
 
+def test_canada_cost_basis_setting(rotkehlchen_api_server: APIServer) -> None:
+    """Selecting Canada leaves the preferences for other methods intact."""
+    url = api_url_for(rotkehlchen_api_server, 'settingsresource')
+    initial = assert_proper_sync_response_with_result(requests.get(url))
+    assert initial['cost_basis_method'] == 'fifo'
+    preferences = {'wallet_based_cost_tracking': True, 'taxfree_after_period': 86400}
+    for method in ('canada', 'acb'):
+        settings = {'cost_basis_method': method, **preferences}
+        saved = assert_proper_sync_response_with_result(requests.put(
+            url, json={'settings': settings},
+        ))
+        loaded = assert_proper_sync_response_with_result(requests.get(url))
+        for key, value in settings.items():
+            assert saved[key] == loaded[key] == value
+
+
 def test_set_settings(rotkehlchen_api_server: APIServer) -> None:
     """Happy case settings modification test"""
     # Get the starting settings

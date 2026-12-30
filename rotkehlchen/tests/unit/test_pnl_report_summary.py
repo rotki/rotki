@@ -1,5 +1,6 @@
 import json
 import threading
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Final, Literal
 from unittest.mock import patch
@@ -32,6 +33,7 @@ from rotkehlchen.accounting.cost_basis.report import (
     query_pnl_report_summary,
 )
 from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
+from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.accounts import BlockchainAccountData
 from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
@@ -56,6 +58,7 @@ from rotkehlchen.db.constants import (
     HistoryMappingState,
 )
 from rotkehlchen.db.filtering import (
+    DataIssuesFilterQuery,
     HistoryEventFilterQuery,
     HistoryEventWithCounterpartyFilterQuery,
 )
@@ -63,6 +66,7 @@ from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.errors.price import NoPriceForGivenTimestamp
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
+from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType, HistoryEvent
 from rotkehlchen.history.events.structures.eth2 import (
@@ -105,7 +109,6 @@ from rotkehlchen.types import (
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
@@ -3651,6 +3654,154 @@ def test_acb_price_impact_across_wallets(database: DBHandler, wallet_based: bool
     })
 
 
+def _canada_loss_chain(
+        database: DBHandler,
+        length: int,
+        final_amount: str = '1',
+) -> tuple[list[int], int]:
+    """Each unpriced sell-out can change the next purchase's basis through a deferred loss."""
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, _T.SPEND)
+    trades = [Timestamp(TS_2024_JUN + i) for i in range(length * 2 + 1)]
+    *ids, final = run_cost_basis(
+        database=database,
+        method=CostBasisMethod.CANADA,
+        events=[
+            *(make_evm_event(t, _T.SPEND if i % 2 else _T.RECEIVE) for i, t in enumerate(trades)),
+            make_evm_event(TS_2025_JAN, _T.SPEND, final_amount),
+        ],
+        price_map={(A_ETH, t): 10 for t in (*trades[::2], TS_2025_JAN)},
+    )
+    return ids[1::2], final
+
+
+def test_canada_loss_chain_batches_prior_sales(database: DBHandler) -> None:
+    """Tracing the final sale should read earlier sales in batches, not per repurchase."""
+    missing, final = _canada_loss_chain(database, 64)
+    dependencies = PnlPriceDependencies()
+    with (
+        database.conn.read_snapshot_ctx() as cursor,
+        patch.object(cursor, 'execute', wraps=cursor.execute) as execute,
+    ):
+        issue_ids = query_pnl_report_open_issue_ids(
+            database, HistoryEventFilterQuery.make(from_ts=TS_2025_JAN), cursor,
+            price_dependencies=dependencies,
+        )
+    assert len(issue_ids) == len(missing)
+    for event_id in missing:
+        assert dependencies.impact(event_id) == {
+            'direct': False, 'affected_events_count': 1, 'affected_event_ids': [final],
+        }
+    assert sum('FROM event_cost_basis' in call.args[0] for call in execute.call_args_list) <= 8
+
+
+def _canada_fee_chain(
+        database: DBHandler,
+        length: int,
+        final_amount: str = '1',
+) -> tuple[list[int], list[int], int]:
+    """Each priced sale has one USD fee with no CAD quote, followed by a buyback."""
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, _T.SPEND)
+    add_accounting_rule(
+        database, _T.TRADE, _S.SPEND, accounting_treatment=TxAccountingTreatment.SWAP,
+    )
+    cad = Asset('CAD').resolve_to_fiat_asset()
+    events = [make_evm_event(TS_2024_JUN, _T.RECEIVE)]
+    prices = {(A_ETH, TS_2024_JUN): 10, (A_ETH, TS_2025_JAN): 15}
+    for i in range(length):
+        events.extend(make_swap_events(
+            Timestamp(TS_2024_JUN + 2 * i + 1), spend=(A_ETH, '1'), receive=(cad, '6'),
+            fee=(A_USD, '1'),
+        ))
+        events.append(make_evm_event(buy := Timestamp(TS_2024_JUN + 2 * i + 2), _T.RECEIVE))
+        prices[A_ETH, buy] = 10
+    events.append(make_evm_event(TS_2025_JAN, _T.SPEND, final_amount))
+    _, *ids, final = run_cost_basis(
+        database, events, prices, method=CostBasisMethod.CANADA, main_currency=cad,
+        include_fees_in_cost_basis=True,
+    )
+    return ids[2::4], ids[::4], final
+
+
+@pytest.mark.parametrize('with_fee', [True, False])
+@pytest.mark.parametrize(('filtered', 'split'), [(True, False), (False, False), (True, True)])
+def test_canada_loss_chain_ranking_shares_downstream_spends(
+        database: DBHandler,
+        filtered: bool,
+        split: bool,
+        with_fee: bool,
+) -> None:
+    """Ranking before pagination should visit each link a bounded number of times."""
+    class CountingEdges(defaultdict[int, set[int]]):
+        lookups = 0
+
+        def get(self, key: int, default: Any = None, /) -> Any:
+            self.lookups += 1
+            return super().get(key, default)
+
+    amount = '0.5' if split else '1'
+    if with_fee:
+        missing, disposals, final = _canada_fee_chain(database, 128, amount)
+    else:
+        missing, final = _canada_loss_chain(database, 128, amount)
+        disposals = missing
+    sales = [final]
+    if split:
+        sales.extend(run_cost_basis(database, [
+            make_evm_event(TS_2025_FEB, _T.SPEND, '0.5'),
+        ], price_map={(A_ETH, TS_2025_FEB): 10}))
+    edges = CountingEdges(set)
+    dependencies = PnlPriceDependencies(lot_consumers=edges)
+    with database.conn.read_snapshot_ctx() as cursor:
+        issue_ids = query_pnl_report_open_issue_ids(
+            database, HistoryEventFilterQuery.make(from_ts=TS_2025_JAN if filtered else None),
+            cursor, price_dependencies=dependencies,
+        )
+        edges.lookups = 0
+        page, count, impacts = DataIssuesManager(database).list_report_issues(
+            dependencies, cursor, DataIssuesFilterQuery.make(
+                issue_ids=issue_ids, kinds=[IssueKind.MISSING_PRICE], limit=10, offset=0,
+            ),
+        )
+    assert len(impacts) == count == len(missing)
+    assert [issue.event_identifier for issue in page] == (
+        missing[:-11:-1] if filtered else missing[:10]
+    )
+    for index, issue in enumerate(page):
+        expected = sales if filtered else [*disposals[index:], *sales]
+        assert impacts[issue.id] == {
+            'direct': not filtered and not with_fee, 'affected_events_count': len(expected),
+            'affected_event_ids': expected[:100],
+        }
+    assert edges.lookups <= 10 * len(missing)
+
+
+def test_canada_fee_price_cycle() -> None:
+    """A fee that is itself a disposal must not be its own indirect consumer."""
+    dependencies = PnlPriceDependencies(deferred_sales={9}, basis_spend_ids={7, 9, 12})
+    dependencies.price_consumers[7].add(9)
+    dependencies.lot_consumers[9].update((7, 12))
+    assert dependencies.impact(7) == {
+        'direct': False, 'affected_events_count': 2, 'affected_event_ids': [9, 12],
+    }
+
+
+def test_canada_deferred_impact_cycle_across_report_boundary() -> None:
+    """A transfer back to an earlier sale must not cache that sale as its own consumer."""
+    dependencies = PnlPriceDependencies(deferred_sales={9, 11}, basis_spend_ids={9, 12})
+    dependencies.lot_consumers[9].add(10)
+    dependencies.lot_consumers[10].add(11)
+    dependencies.lot_consumers[11].add(-1)
+    dependencies.lot_consumers[-1].update((9, 12))
+    assert dependencies.impact(11) == {
+        'direct': False, 'affected_events_count': 2, 'affected_event_ids': [9, 12],
+    }
+    assert dependencies.impact(9) == {
+        'direct': False, 'affected_events_count': 1, 'affected_event_ids': [12],
+    }
+
+
 def test_price_impact_acb_preview_and_pool_drain(database: DBHandler) -> None:
     """Each ACB input affects only later spends through the drain, with a bounded ID preview."""
     add_accounting_rule(database, _T.RECEIVE)
@@ -6572,11 +6723,15 @@ def test_global_acb_pooled_receipt_does_not_reconnect_price_dependency_after_dra
         }
 
 
-def test_global_acb_lookup_uses_asset_method_index(database: DBHandler) -> None:
+@pytest.mark.parametrize('method', [CostBasisMethod.ACB, CostBasisMethod.CANADA])
+def test_global_acb_lookup_uses_asset_method_index(
+        database: DBHandler,
+        method: CostBasisMethod,
+) -> None:
     """Global ACB lineage walks must seek via the asset-leading index rather than scanning
     unrelated assets by method."""
     pool = pool_key_for(wallet_based=False)(Bucket(LOCATION_ETHEREUM, TEST_ADDR1, None, 'ETH'))
-    query, bindings = _acb_pool_query(pool, last_row_id=1000)
+    query, bindings = _acb_pool_query(pool, last_row_id=1000, method=method)
     with database.conn.read_ctx() as cursor:
         plan = ' '.join(
             row[3] for row in cursor.execute(f'EXPLAIN QUERY PLAN {query}', bindings)

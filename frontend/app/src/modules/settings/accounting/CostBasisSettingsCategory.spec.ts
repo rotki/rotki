@@ -45,4 +45,23 @@ describe('cost basis settings', () => {
     const settings = wrapper.findAllComponents(SettingSwitch).map(control => control.props('setting'));
     expect(settings).toEqual(['walletBasedCostTracking']);
   });
+
+  it('should explain Canada and suspend separate wallet tracking only while selected', async () => {
+    set(method, CostBasisMethod.CANADA);
+    const wrapper = shallowMount(CostBasisSettingsCategory, {
+      global: { renderStubDefaultSlot: true, stubs: { SettingsItem: false } },
+    });
+    expect(wrapper.text()).toContain('account_settings.cost_basis_method_settings.canada.description');
+    expect(wrapper.text()).toContain('account_settings.cost_basis_method_settings.canada.scope');
+    expect(wrapper.text()).toContain('account_settings.cost_basis_method_settings.canada.wallets');
+    expect(wrapper.text()).toContain('account_settings.cost_basis_method_settings.canada.inactive');
+    expect(wrapper.findComponent(SettingSwitch).exists()).toBe(false);
+
+    set(method, CostBasisMethod.ACB);
+    await nextTick();
+    expect(wrapper.text()).not.toContain('account_settings.cost_basis_method_settings.canada.');
+    expect(wrapper.text()).toContain('accounting_settings.trade.descriptions.cost_basis_method');
+    expect(wrapper.text()).toContain('accounting_settings.trade.descriptions.wallet_based_cost_tracking');
+    expect(wrapper.getComponent(SettingSwitch).props('setting')).toBe('walletBasedCostTracking');
+  });
 });

@@ -160,19 +160,10 @@ def validator_eth2_bucket(validator_index: int) -> Bucket:
     )
 
 
-class Eth2StakingCostBasis:
-    """Tracks per-validator ETH2 principal, consolidations, and EIP-7002 withdrawal requests.
+class ValidatorPrincipal:
+    """Track ETH2 principal separately from its price and lot provenance."""
 
-    Separates staked principal (whose basis carries across validator deposits, consolidations,
-    requested partial withdrawals, and exits) from consensus rewards and slashing losses.
-    """
-
-    def __init__(
-            self,
-            host: Eth2CostBasisHost,
-            validator_types: dict[int, ValidatorType] | None = None,
-    ) -> None:
-        self._host = host
+    def __init__(self, validator_types: dict[int, ValidatorType] | None) -> None:
         self.validator_types = validator_types
         self._validator_principal: dict[int, FVal] = {}
         self._consolidated_sources: set[int] = set()
@@ -203,6 +194,14 @@ class Eth2StakingCostBasis:
             if requests
         }
         self._prebuffered_request_ids.clear()
+
+    def prebuffer_requests(self, events: Sequence[HistoryBaseEntry], idx: int) -> None:
+        """A withdrawal may sort just before its own request at the same timestamp."""
+        timestamp = events[idx].timestamp
+        lookahead = idx + 1
+        while lookahead < len(events) and events[lookahead].timestamp == timestamp:
+            self.buffer_withdrawal_request(events[lookahead], prebuffered=True)
+            lookahead += 1
 
     def buffer_withdrawal_request(
             self,
@@ -318,6 +317,86 @@ class Eth2StakingCostBasis:
                 self._validator_principal.get(target_validator, ZERO) + source_principal
             )
 
+    def tracked_principal(self, validator_index: int) -> FVal:
+        """Only principal already seen in the history contributes to opening holdings."""
+        return self._validator_principal.get(validator_index, ZERO)
+
+    def record_deposit(self, event: EthDepositEvent) -> None:
+        self._validator_principal[event.validator_index] = (
+            self.tracked_principal(event.validator_index) + event.amount
+        )
+
+    def withdrawal_principal(
+            self,
+            event: EthWithdrawalEvent,
+            validator_type: ValidatorType,
+    ) -> tuple[FVal, bool]:
+        """Return the effective principal and whether to drain any leftover validator lots."""
+        is_exit = event.is_exit_or_blocknumber != 0
+        v_index = event.validator_index
+        if validator_type != ValidatorType.ACCUMULATING:
+            is_consolidated_source = v_index in self._consolidated_sources
+            if is_exit:
+                self._validator_principal.pop(v_index, None)
+                self._consolidated_sources.discard(v_index)
+                self._withdrawal_requests.pop(v_index, None)
+            if (
+                (not is_exit and event.amount < MIN_EFFECTIVE_BALANCE) or
+                (is_exit and is_consolidated_source)
+            ):
+                return ZERO, False
+
+            effective_principal = MIN_EFFECTIVE_BALANCE
+            drain_validator = is_exit
+        elif not is_exit:
+            if not self._consume_withdrawal_request(v_index, event.timestamp, event.amount):
+                return ZERO, False
+
+            if v_index in self._validator_principal:
+                self._validator_principal[v_index] = max(
+                    ZERO,
+                    self._validator_principal[v_index] - event.amount,
+                )
+            effective_principal = event.amount
+            drain_validator = False
+        else:
+            has_principal_history = (
+                v_index in self._validator_principal or v_index in self._consolidated_sources
+            )
+            principal_eth = self._validator_principal.pop(v_index, ZERO)
+            self._consolidated_sources.discard(v_index)
+            self._withdrawal_requests.pop(v_index, None)
+            effective_principal = (
+                principal_eth if has_principal_history
+                else min(event.amount, MAX_EFFECTIVE_BALANCE)
+            )
+            drain_validator = True
+
+        return effective_principal, drain_validator
+
+
+class Eth2StakingCostBasis(ValidatorPrincipal):
+    """Price validator rewards, carry principal between accounts and realize exit losses."""
+
+    def __init__(
+            self,
+            host: Eth2CostBasisHost,
+            validator_types: dict[int, ValidatorType] | None = None,
+    ) -> None:
+        super().__init__(validator_types)
+        self._host = host
+
+    def _consolidate_validator(
+            self,
+            event: HistoryBaseEntry,
+            source_validator: int,
+            target_validator: int,
+            *,
+            is_stale: bool,
+    ) -> None:
+        super()._consolidate_validator(
+            event, source_validator, target_validator, is_stale=is_stale,
+        )
         source_bucket = validator_eth2_bucket(source_validator)
         target_bucket = validator_eth2_bucket(target_validator)
         if (
@@ -386,9 +465,7 @@ class Eth2StakingCostBasis:
         ):
             return
 
-        self._validator_principal[event.validator_index] = (
-            self._validator_principal.get(event.validator_index, ZERO) + event.amount
-        )
+        self.record_deposit(event)
         self._host.transfer(
             event=event,
             source=source,
@@ -651,67 +728,17 @@ class Eth2StakingCostBasis:
             self._host.receive(event, wallet_bucket, timestamp, is_stale, rule, is_taxable=False)
             return
 
-        is_exit = event.is_exit_or_blocknumber != 0
-        v_index = event.validator_index
-        validator_bucket = validator_eth2_bucket(v_index)
+        validator_bucket = validator_eth2_bucket(event.validator_index)
         if validator_bucket in self._host.blocked_buckets:
             return
 
-        taxable_after_withdrawal = self._host.settings.eth_staking_taxable_after_withdrawal_enabled
-        if validator_type != ValidatorType.ACCUMULATING:
-            is_consolidated_source = v_index in self._consolidated_sources
-            if is_exit:
-                self._validator_principal.pop(v_index, None)
-                self._consolidated_sources.discard(v_index)
-                self._withdrawal_requests.pop(v_index, None)
-            if (
-                (not is_exit and event.amount < MIN_EFFECTIVE_BALANCE) or
-                (is_exit and is_consolidated_source)
-            ):
-                self._host.receive(
-                    event,
-                    wallet_bucket,
-                    timestamp,
-                    is_stale,
-                    rule,
-                    is_taxable=taxable_after_withdrawal,
-                )
-                return
-
-            effective_principal = MIN_EFFECTIVE_BALANCE
-            drain_validator = is_exit
-        elif not is_exit:
-            if not self._consume_withdrawal_request(v_index, event.timestamp, event.amount):
-                self._host.receive(
-                    event,
-                    wallet_bucket,
-                    timestamp,
-                    is_stale,
-                    rule,
-                    is_taxable=taxable_after_withdrawal,
-                )
-                return
-
-            if v_index in self._validator_principal:
-                self._validator_principal[v_index] = max(
-                    ZERO,
-                    self._validator_principal[v_index] - event.amount,
-                )
-            effective_principal = event.amount
-            drain_validator = False
-        else:
-            # Consolidation moves the principal to the target, leaving a known zero balance.
-            has_principal_history = (
-                v_index in self._validator_principal or v_index in self._consolidated_sources
+        effective_principal, drain_validator = self.withdrawal_principal(event, validator_type)
+        if effective_principal == ZERO and not drain_validator:
+            self._host.receive(
+                event, wallet_bucket, timestamp, is_stale, rule,
+                is_taxable=self._host.settings.eth_staking_taxable_after_withdrawal_enabled,
             )
-            principal_eth = self._validator_principal.pop(v_index, ZERO)
-            self._consolidated_sources.discard(v_index)
-            self._withdrawal_requests.pop(v_index, None)
-            effective_principal = (
-                principal_eth if has_principal_history
-                else min(event.amount, MAX_EFFECTIVE_BALANCE)
-            )
-            drain_validator = True
+            return
 
         net_pnl_eth = event.amount - effective_principal
         self._apply_principal_withdrawal(

@@ -845,6 +845,11 @@ class CostBasisMethod(SerializableEnumNameMixin):
     HIFO = auto()
     ACB = auto()
     FRANCE = auto()
+    CANADA = auto()
+
+    @property
+    def uses_average_cost(self) -> bool:
+        return self in (CostBasisMethod.ACB, CostBasisMethod.CANADA)
 
 
 ADDRESSBOOK_BLOCKCHAIN_GROUP_PREFIX: Final = 'TYPE_'  # prefix used along the address chain type to mark in the DB that the address entry is valid for any blockchain  # noqa: E501
