@@ -2,11 +2,12 @@
 from collections import defaultdict
 from typing import TYPE_CHECKING, Final
 
+from rotkehlchen.assets.receipt_tokens import BALANCE_ACCRUING_PROTOCOLS
 from rotkehlchen.assets.utils import CHAIN_TO_WRAPPED_TOKEN
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.ethereum.modules.compound.constants import CPT_COMPOUND
 from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
-from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2, CPT_AAVE_V3
+from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V3
 from rotkehlchen.chain.evm.decoding.compound.v3.constants import CPT_COMPOUND_V3
 from rotkehlchen.chain.evm.decoding.morpho.constants import CPT_MORPHO
 from rotkehlchen.chain.evm.decoding.pendle.constants import CPT_PENDLE
@@ -22,16 +23,21 @@ from rotkehlchen.locations.chains import location_to_chain
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from rotkehlchen.accounting.cost_basis.aave import AaveV2Claims
+    from rotkehlchen.accounting.cost_basis.receipt_matching import ReceiptTokenMatcher
     from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
     from rotkehlchen.fval import FVal
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
 
 
-# Aave V2 needs reserve and beneficiary matching in AaveV2Claims.
+# Balance-accruing tokens require separate reserve and beneficiary matching.
 SHARE_PROTOCOLS: Final = frozenset({
     CPT_AAVE_V3, CPT_SPARK, CPT_COMPOUND, CPT_COMPOUND_V3, CPT_MORPHO, CPT_WETH,
 })
+
+
+def is_one_to_one_wrapper(protocol: str | None) -> bool:
+    """Only these conversions require the same number of units on both legs."""
+    return protocol == CPT_WETH or protocol in BALANCE_ACCRUING_PROTOCOLS
 
 
 def allows_share_transfer(rules: CostBasisRules, event: EvmEvent) -> bool:
@@ -95,7 +101,7 @@ def is_share_pair(
 def is_redemption_pair(
         burn: HistoryBaseEntry,
         receipt: HistoryBaseEntry,
-        claims: AaveV2Claims,
+        tokens: ReceiptTokenMatcher,
 ) -> bool:
     """Identify both legs independently of how the user taxes the return."""
     return (
@@ -106,8 +112,8 @@ def is_redemption_pair(
         receipt.event_subtype == HistoryEventSubType.REDEEM_WRAPPED and
         bool(burn.counterparty) and burn.counterparty == receipt.counterparty and
         bool(burn.location_label) and bool(receipt.location_label) and (
-            claims.matches_redemption(burn, receipt)
-            if burn.counterparty == CPT_AAVE_V2 else
+            tokens.matches_redemption(burn, receipt)
+            if burn.counterparty in BALANCE_ACCRUING_PROTOCOLS else
             burn.location_label == receipt.location_label
         ) and
         burn.location == receipt.location and burn.tx_ref == receipt.tx_ref and
@@ -181,7 +187,7 @@ def carries_basis(
 def _conversion_indices(
         events: list[HistoryBaseEntry],
         indices: list[int],
-        claims: AaveV2Claims,
+        tokens: ReceiptTokenMatcher,
         group_events: Sequence[HistoryBaseEntry],
 ) -> tuple[list[list[int]], list[HistoryBaseEntry]]:
     """Recognize independent conversions before consulting any accounting rules."""
@@ -201,7 +207,7 @@ def _conversion_indices(
                 receipt.event_subtype == HistoryEventSubType.RECEIVE_WRAPPED and
                 is_share_pair(burn, receipt, require_reserve)
             )
-        if not is_redemption_pair(burn, receipt, claims):
+        if not is_redemption_pair(burn, receipt, tokens):
             return False
         if burn.counterparty in SHARE_PROTOCOLS:
             return is_share_pair(receipt, burn, require_reserve)
@@ -216,7 +222,7 @@ def _conversion_indices(
 
     gateways: defaultdict[tuple[str, FVal], list[int]] = defaultdict(list)
     for idx in indices:
-        if (gateway := claims.native_gateway(leg := events[idx])) is not None:
+        if (gateway := tokens.native_gateway(leg := events[idx])) is not None:
             gateways[gateway, leg.amount].append(idx)
 
     pairs: list[list[int]] = []
@@ -240,9 +246,8 @@ def _conversion_indices(
         if idx not in handled:
             leg = events[idx]
             # A lending share can redeem for a different quantity of the underlying.
-            amount = leg.amount if getattr(leg, 'counterparty', None) in (
-                CPT_AAVE_V2, CPT_WETH,
-            ) else None
+            protocol = getattr(leg, 'counterparty', None)
+            amount = leg.amount if is_one_to_one_wrapper(protocol) else None
             groups[leg.location_label, amount].append(idx)
 
     for group in groups.values():
@@ -263,11 +268,11 @@ def _conversion_indices(
 def split_conversions(
         events: list[HistoryBaseEntry],
         indices: list[int],
-        claims: AaveV2Claims,
+        tokens: ReceiptTokenMatcher,
         group_events: Sequence[HistoryBaseEntry],
 ) -> tuple[list[tuple[EvmEvent, EvmEvent]], list[HistoryBaseEntry]]:
     """Put verified adjacent receipt-first pairs in debit order for every replay pass."""
-    matched, unresolved = _conversion_indices(events, indices, claims, group_events)
+    matched, unresolved = _conversion_indices(events, indices, tokens, group_events)
     pairs = []
     for first, last in matched:
         outgoing, incoming = events[first], events[last]

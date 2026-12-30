@@ -12,7 +12,7 @@ from operator import attrgetter
 from typing import TYPE_CHECKING, Any, Final, Literal
 from zoneinfo import ZoneInfo
 
-from rotkehlchen.accounting.cost_basis.aave import AAVE_V2_CLAIM, AaveV2Claims
+from rotkehlchen.accounting.cost_basis.claims import CLAIM_PREFIX, ReceiptClaims
 from rotkehlchen.accounting.cost_basis.eth2 import ValidatorPrincipal, validator_eth2_bucket
 from rotkehlchen.accounting.cost_basis.lots import (
     ACB_POOL_DEPLETED,
@@ -76,7 +76,7 @@ _WINDOW: Final = 30
 _EPOCH_DAY: Final = date(1970, 1, 1).toordinal()
 _MS_PER_DAY: Final = DAY_IN_SECONDS * 1000
 _TIMEZONE: Final = 'America/Toronto'
-_CLAIM_PREFIXES: Final = (f'{CPT_EIGENLAYER}:delayed:', f'{CPT_EXTRAFI}:')
+_CLAIM_PREFIXES: Final = (CLAIM_PREFIX, f'{CPT_EIGENLAYER}:delayed:', f'{CPT_EXTRAFI}:')
 
 
 def _shared_property(bucket: Bucket) -> bool:
@@ -85,7 +85,7 @@ def _shared_property(bucket: Bucket) -> bool:
         bucket.location not in (
             ASSET_MOVEMENT_TRANSIT_LOCATION, BASIS_TRANSFER_TRANSIT_LOCATION,
         ) and
-        bucket.protocol not in (AAVE_V2_CLAIM, CPT_EIGENLAYER, CPT_EXTRAFI) and
+        bucket.protocol not in (CPT_EIGENLAYER, CPT_EXTRAFI) and
         (bucket.protocol is None or not bucket.protocol.startswith(_CLAIM_PREFIXES))
     )
 
@@ -101,8 +101,8 @@ def canada_pool_filter(pool: Bucket) -> tuple[str, tuple[str | None, ...]]:
         return pool_filter(pool)
 
     return (
-        'asset = ? AND (protocol IS NULL OR protocol NOT IN (?, ?, ?))',
-        (pool.asset, AAVE_V2_CLAIM, CPT_EIGENLAYER, CPT_EXTRAFI),
+        'asset = ? AND (protocol IS NULL OR (protocol NOT IN (?, ?) AND protocol NOT GLOB ?))',
+        (pool.asset, CPT_EIGENLAYER, CPT_EXTRAFI, f'{CLAIM_PREFIX}*'),
     )
 
 
@@ -404,7 +404,7 @@ class CanadianACB:
             destination: Bucket,
             amount: FVal,
     ) -> None:
-        """A newly identified aToken becomes available without a second purchase."""
+        """A newly identified receipt token becomes available without a second purchase."""
         day = _day(event.timestamp)
         if _shared_property(source):
             self._record(source.asset, day, -amount)
@@ -455,7 +455,7 @@ class CanadianACB:
             ignored_asset_ids: set[str],
             matched_transfers: MatchedTransferState,
             validators: ValidatorPrincipal,
-            claims: AaveV2Claims,
+            claims: ReceiptClaims,
             ignore_staking_receipt: Callable[[HistoryBaseEntry], bool],
             harvest_principals: Mapping[int, FVal],
             forks: list[AssetFork],
@@ -464,7 +464,7 @@ class CanadianACB:
         """Follow the pass's normalized buckets and reserved transfer legs, without pricing."""
         principal = ValidatorPrincipal(validators.validator_types)
         principal.restore_state(validators.serialize_state())
-        aave = claims.for_index(self._index_claim_move)
+        projection = claims.for_index(self._index_claim_move)
         rewards: dict[int, FVal] = {}
         stakes: dict[Bucket, FVal] = {}
         last_skip = None
@@ -560,7 +560,7 @@ class CanadianACB:
             if len(directions) == 1 and match is None:
                 bucket, direction = directions[0]
                 if event_id in claims.repriced_returns:
-                    move = aave.exchange(event, bucket)
+                    move = projection.exchange(event, bucket)
                     if _shared_property(move.source):
                         self._record(move.source.asset, day, -move.covered)
                 elif event_id in claims.exchanges:
@@ -569,7 +569,7 @@ class CanadianACB:
                         incoming = event_buckets(receipt, treat_eth2_as_eth)
                         if len(incoming) != 1 or (destination := incoming[0][0]) in blocked:
                             continue
-                    move = aave.exchange(event, bucket, receipt, destination)
+                    move = projection.exchange(event, bucket, receipt, destination)
                     if _shared_property(move.source):
                         self._record(move.source.asset, day, -move.covered)
                     if receipt is None and _shared_property(move.destination):
@@ -592,9 +592,9 @@ class CanadianACB:
                     )
                     continue
                 if direction == EventDirection.IN:
-                    aave.receive(event, bucket)
+                    projection.receive(event, bucket)
                 else:
-                    outgoing, _ = aave.debit(event, bucket)
+                    outgoing, _ = projection.debit(event, bucket)
 
             if len(directions) == 2 and all(_shared_property(bucket) for bucket, _ in directions):
                 (source, first), (destination, _) = directions
@@ -610,7 +610,7 @@ class CanadianACB:
                     continue
                 if source.asset == destination.asset:
                     if event.event_type == HistoryEventType.TRANSFER:
-                        covered, requested = aave.debit(event, source, destination)
+                        covered, requested = projection.debit(event, source, destination)
                         if (unknown := requested - covered) > ZERO:
                             self._record(destination.asset, day, unknown)
                     continue

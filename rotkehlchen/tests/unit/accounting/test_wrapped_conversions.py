@@ -5,11 +5,15 @@ from unittest.mock import patch
 import pytest
 
 from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
+from rotkehlchen.assets.asset import UnderlyingToken
+from rotkehlchen.assets.receipt_tokens import BALANCE_ACCRUING_PROTOCOLS
+from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
 from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2
 from rotkehlchen.chain.evm.decoding.curve.constants import CPT_CURVE
 from rotkehlchen.chain.evm.decoding.weth.constants import CPT_WETH
+from rotkehlchen.constants import ONE
 from rotkehlchen.constants.assets import A_3CRV, A_DAI, A_ETH, A_EUR, A_USDC, A_WETH
 from rotkehlchen.db.updates import RotkiDataUpdater
 from rotkehlchen.fval import FVal
@@ -27,10 +31,10 @@ from rotkehlchen.tests.utils.cost_basis_report import (
     make_swap_events,
     run_cost_basis,
 )
-from rotkehlchen.tests.utils.ethereum import TEST_ADDR2
-from rotkehlchen.tests.utils.factories import make_evm_tx_hash
+from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
+from rotkehlchen.tests.utils.factories import make_evm_address, make_evm_tx_hash
 from rotkehlchen.tests.utils.wrapped import AWETH, reserve_events
-from rotkehlchen.types import CostBasisMethod
+from rotkehlchen.types import ChainID, CostBasisMethod, TokenKind
 
 if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
@@ -276,22 +280,52 @@ def test_taxable_wrapper_override(
 @pytest.mark.usefixtures('published_rules')
 @pytest.mark.parametrize('method', list(CostBasisMethod))
 @pytest.mark.parametrize('paired', [True, False])
-def test_wallet_principal(database: DBHandler, method: CostBasisMethod, paired: bool) -> None:
-    """Interest paid to A must leave all of B's principal available, even in a pooled book."""
-    tx = make_evm_tx_hash()
+@pytest.mark.parametrize('separate_by', ['wallet', 'protocol'])
+def test_independent_principal(
+        database: DBHandler,
+        method: CostBasisMethod,
+        paired: bool,
+        separate_by: str,
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Interest on one position must leave the other intact, even in a pooled book."""
+    other_wallet = separate_by == 'wallet'
+    if other_wallet:
+        protocol, token = CPT_AAVE_V2, AWETH
+    else:
+        protocol = 'test-lender'
+        monkeypatch.setitem(BALANCE_ACCRUING_PROTOCOLS, protocol, {})
+        token = get_or_create_evm_token(
+            userdb=database, evm_address=make_evm_address(), chain_id=ChainID.ETHEREUM,
+            symbol='tWETH', name='Test WETH receipt', decimals=18, protocol=protocol,
+            underlying_tokens=[UnderlyingToken(
+                address=A_WETH.resolve_to_evm_token().evm_address,
+                token_kind=TokenKind.ERC20, weight=ONE,
+            )],
+        )
+    supply, redeem = make_evm_tx_hash(), make_evm_tx_hash()
     prices = {(A_WETH, MARCH): 125}
     with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
         run_cost_basis(database, [
             *make_swap_events(JANUARY, spend=(A_EUR, '100'), receive=(A_WETH, '1')),
             *make_swap_events(
-                JANUARY, spend=(A_EUR, '100'), receive=(A_WETH, '1'), location_label=TEST_ADDR2,
+                JANUARY, spend=(A_EUR, '100'), receive=(A_WETH, '1'),
+                location_label=TEST_ADDR2 if other_wallet else TEST_ADDR1,
             ),
-            *reserve_events(FEBRUARY, supply=True, paired=paired),
-            *reserve_events(FEBRUARY, supply=True, second_wallet=True),
+            *reserve_events(FEBRUARY, supply=True, tx_ref=supply, second_wallet=other_wallet),
+            *reserve_events(
+                FEBRUARY, supply=True, paired=paired, token_asset=token, protocol=protocol,
+                tx_ref=supply, sequence_start=2,
+            ),
         ], method=method, main_currency=A_EUR, wallet_based_cost_tracking=False)
-        _, first, _, second = run_cost_basis(database, [
-            *reserve_events(MARCH, supply=False, tx_ref=tx, amount='1.2'),
-            *reserve_events(MARCH, supply=False, tx_ref=tx, second_wallet=True, sequence_start=2),
+        *_, first, _, second = run_cost_basis(database, [
+            *reserve_events(
+                MARCH, supply=False, paired=paired or other_wallet, token_asset=token,
+                protocol=protocol, tx_ref=redeem, amount='1.2',
+            ),
+            *reserve_events(
+                MARCH, supply=False, tx_ref=redeem, second_wallet=other_wallet, sequence_start=2,
+            ),
         ], prices)
     rows = _rows_by_id(database, 'basis_source, basis_per_unit, realized_pnl')
     assert FVal(rows[first][2]) == 25

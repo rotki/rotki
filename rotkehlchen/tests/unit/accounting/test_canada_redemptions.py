@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import pytest
 
-from rotkehlchen.accounting.cost_basis.aave import AAVE_V2_CLAIM
+from rotkehlchen.accounting.cost_basis.claims import CLAIM_PREFIX
 from rotkehlchen.accounting.cost_basis.export import export_pnl_report
 from rotkehlchen.accounting.cost_basis.pnl import query_events_cost_basis, query_realized_pnl
 from rotkehlchen.accounting.cost_basis.price_impact import PnlPriceDependencies
@@ -551,7 +551,7 @@ def test_canada_replay_legacy_reserve(database: DBHandler) -> None:
     with database.user_write() as cursor:
         cursor.execute(
             'UPDATE cost_basis_checkpoints SET '
-            "state=json_remove(state, '$.aave_v2_positions')",
+            "state=json_remove(state, '$.receipt_positions')",
         )
         assert cursor.rowcount > 0
     _, receipt, sale, _ = run_cost_basis(database, [
@@ -1034,7 +1034,7 @@ def test_canada_supply_order(
         ], prices)
         with database.conn.read_ctx() as cursor:
             positions = json.loads(cursor.execute(
-                "SELECT json_extract(state, '$.aave_v2_positions') "
+                "SELECT json_extract(state, '$.receipt_positions') "
                 'FROM cost_basis_checkpoints ORDER BY timestamp DESC LIMIT 1',
             ).fetchone()[0])
         assert [(reserve[1], claim[1], amount, supplied) for (
@@ -2096,7 +2096,10 @@ def test_canada_implicit_claim_checkpoint(database: DBHandler, legacy: bool) -> 
             'SELECT timestamp, state FROM cost_basis_checkpoints ORDER BY timestamp DESC LIMIT 1',
         ).fetchone()
         state = json.loads(raw)
-        claim, = (lots for bucket, lots in state['buckets'] if bucket[2] == AAVE_V2_CLAIM)
+        claim, = (
+            lots for bucket, lots in state['buckets']
+            if bucket[2] == f'{CLAIM_PREFIX}{CPT_AAVE_V2}'
+        )
         assert claim.pop('acb_sources') == [deposit]
         if legacy:
             cursor.execute(

@@ -4517,7 +4517,7 @@ def test_aave_v2_native_reserve(
                 old_bucket = Bucket(LOCATION_ETHEREUM, TEST_ADDR1, None, A_WETH.identifier)
                 cursor.execute(
                     "UPDATE cost_basis_checkpoints SET state=json_set("
-                    "json_remove(state, '$.aave_v2_positions'), '$.aave_supply', json(?))",
+                    "json_remove(state, '$.receipt_positions'), '$.aave_supply', json(?))",
                     (json.dumps([[old_bucket, '100']]),),
                 )
                 assert cursor.rowcount == 1
@@ -4566,7 +4566,7 @@ def test_aave_v2_supply_replay(database: DBHandler, legacy_checkpoint: bool) -> 
         if legacy_checkpoint:
             cursor.execute(
                 "UPDATE cost_basis_checkpoints "
-                "SET state=json_remove(state, '$.aave_v2_positions')",
+                "SET state=json_remove(state, '$.receipt_positions')",
             )
             assert cursor.rowcount == 1
 
@@ -7741,7 +7741,7 @@ def test_aave_v2_supply_upgrade_without_new_events(
     """Recalculate previously missed interest once, even with no stale history or checkpoint."""
     with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
         historian.return_value.query_historical_price.return_value = Price(FVal(1))
-        with patch.object(_CostBasisPass, '_aave_withdrawal_interest', return_value=ZERO):
+        with patch.object(_CostBasisPass, '_withdrawal_interest', return_value=ZERO):
             _process(database=database, method=CostBasisMethod.FIFO, events=[
                 _event(at=1, amount='100', asset=A_ETH, event_type=HistoryEventType.RECEIVE),
                 _event(
@@ -7776,7 +7776,7 @@ def test_aave_v2_supply_upgrade_without_new_events(
             else:
                 cursor.execute(
                     "UPDATE cost_basis_checkpoints "
-                    "SET state=json_remove(state, '$.aave_v2_positions')",
+                    "SET state=json_remove(state, '$.receipt_positions')",
                 )
                 assert cursor.rowcount == 1
             assert get_unprocessed_from_ts(cursor=cursor, database=database) is None

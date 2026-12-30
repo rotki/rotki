@@ -22,10 +22,6 @@ from decimal import getcontext, localcontext
 from itertools import batched, starmap
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
-from rotkehlchen.accounting.cost_basis.aave import (
-    AaveV2Claims,
-    aave_reserve,
-)
 from rotkehlchen.accounting.cost_basis.bitcoin_fork import (
     SharedBitcoinTransfer,
     exclude_shared_bitcoin_history,
@@ -40,6 +36,7 @@ from rotkehlchen.accounting.cost_basis.canada import (
     CanadianACB,
     earliest_affected_sale,
 )
+from rotkehlchen.accounting.cost_basis.claims import ReceiptClaims
 from rotkehlchen.accounting.cost_basis.eth2 import Eth2StakingCostBasis, validator_eth2_bucket
 from rotkehlchen.accounting.cost_basis.france import FrancePortfolio
 from rotkehlchen.accounting.cost_basis.liquidity_pools import (
@@ -96,6 +93,7 @@ from rotkehlchen.accounting.cost_basis.pools import (
     BASIS_TRANSFER_TRANSIT_LOCATION,
     pool_key_for,
 )
+from rotkehlchen.accounting.cost_basis.receipt_matching import ReceiptTokenMatcher, claim_reserve
 from rotkehlchen.accounting.cost_basis.rules import CostBasisRules as _Rules
 from rotkehlchen.accounting.cost_basis.swap_lookahead import (
     EventBucketsCache,
@@ -116,6 +114,7 @@ from rotkehlchen.accounting.cost_basis.wrapped import (
     allows_share_transfer,
     carries_basis,
     is_legacy_withdrawal,
+    is_one_to_one_wrapper,
     is_redemption_pair,
     split_conversions,
 )
@@ -131,7 +130,8 @@ from rotkehlchen.api.websockets.typedefs import (
     UserMessageEntry,
     WSMessageType,
 )
-from rotkehlchen.assets.asset import Asset
+from rotkehlchen.assets.asset import LIABILITY_PROTOCOLS, Asset, is_liability_token
+from rotkehlchen.assets.receipt_tokens import BALANCE_ACCRUING_PROTOCOLS
 from rotkehlchen.balances.dust import is_dust_shortfall
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.ethereum.constants import SHAPPELA_TIMESTAMP
@@ -140,14 +140,10 @@ from rotkehlchen.chain.ethereum.modules.eth2.constants import UNKNOWN_VALIDATOR_
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorType
 from rotkehlchen.chain.ethereum.modules.harvest_finance.staking import harvest_exit_principals
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
-from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2, CPT_AAVE_V3
-from rotkehlchen.chain.evm.decoding.aave.v3.constants import DEBT_TOKEN_SYMBOL_REGEX
 from rotkehlchen.chain.evm.decoding.curve.constants import CPT_CURVE
 from rotkehlchen.chain.evm.decoding.extrafi.constants import CPT_EXTRAFI
 from rotkehlchen.chain.evm.decoding.extrafi.lending import ExtrafiReserve
-from rotkehlchen.chain.evm.decoding.spark.constants import CPT_SPARK
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
-from rotkehlchen.chain.evm.decoding.weth.constants import CPT_WETH
 from rotkehlchen.concurrency import TaskCancelledError, checkpoint
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_BCH, A_BTC, A_ETH2, A_KFEE
@@ -589,7 +585,8 @@ class _CostBasisPass:
         )
         self.harvest_principals: dict[int, FVal] = {}
         self._extrafi_reserves: defaultdict[Bucket, set[Bucket]] = defaultdict(set)
-        self.aave_positions = AaveV2Claims(self.lots)
+        self.receipt_tokens = ReceiptTokenMatcher()
+        self.claims = ReceiptClaims(self.lots, self.receipt_tokens)
         self.unresolved_wrapped: set[int] = set()
         self.rows: list[CostBasisRow] = []
         # A partial spend leaves every price in the average, even for fully consumed lots.
@@ -642,7 +639,7 @@ class _CostBasisPass:
         self.matched_transfers = MatchedTransferState(
             host=self,
             matches=asset_movement_matches,
-            aave_positions=self.aave_positions,
+            claims=self.claims,
         )
 
     def set_event_caches(
@@ -897,7 +894,7 @@ class _CostBasisPass:
             len(operation.out_events) == 1 and operation.in_events and
             isinstance(burn := operation.out_events[0], EvmEvent) and all(
                 isinstance(receipt, EvmEvent) and
-                is_redemption_pair(burn, receipt, self.aave_positions) and
+                is_redemption_pair(burn, receipt, self.receipt_tokens) and
                 self._carry_conversion(burn, receipt)
                 for receipt in operation.in_events
             )
@@ -1460,7 +1457,7 @@ class _CostBasisPass:
     ) -> None:
         bucket = self._pool_bucket(event)
         if event.maybe_get_direction(for_balance_tracking=True) == EventDirection.OUT:
-            debit, _ = self.aave_positions.debit(event, bucket)
+            debit, _ = self.claims.debit(event, bucket)
             moved = self.lots.extract(bucket, event.asset, debit, event)
             transfer.allocate_debit(_leg_id(event), moved)
             if self.france is not None:
@@ -1594,7 +1591,7 @@ class _CostBasisPass:
                     acquisition_date_known=False,
                 )
 
-        self.aave_positions.receive(receipt, destination)
+        self.claims.receive(receipt, destination)
         if is_stale:
             self.add_row(
                 receipt, destination, CostBasisDirection.RECEIVE, lot_created_id=','.join(lot_ids),
@@ -2021,7 +2018,7 @@ class _CostBasisPass:
         assert event.identifier is not None
         lots_json: str | None
         payment_amount = self.prefork_payment_amounts.get(event.identifier)
-        inherited_sources = self.aave_positions.inherited_receipts.pop(event.identifier, None)
+        inherited_sources = self.claims.inherited_receipts.pop(event.identifier, None)
         if direction == CostBasisDirection.RECEIVE:
             assert lots_consumed is None
             metadata: dict[str, int | str | Sequence[int] | list[str]] = {}
@@ -2331,7 +2328,7 @@ class _CostBasisPass:
         )
         return moved, lot_ids, basis
 
-    def _withdraw_stake(
+    def _withdraw_with_reward(
             self,
             event: HistoryBaseEntry,
             source: Bucket,
@@ -2339,7 +2336,6 @@ class _CostBasisPass:
             reward: FVal,
             is_stale: bool,
             *,
-            paired_protocol: str | None = None,
             out_event_id: int | None = None,
     ) -> None:
         """Keep principal lots and price only the reward when history has no separate reward.
@@ -2347,9 +2343,10 @@ class _CostBasisPass:
         Reuse the mixed withdrawal metadata used by ETH2 so checkpoint replay and exports
         can distinguish the reward price from the blended basis of the incoming transfer.
         """
-        protocol = paired_protocol or source.protocol
-        if isinstance(event, EvmEvent) and event.counterparty == CPT_AAVE_V2:
-            protocol = CPT_AAVE_V2  # A standalone withdrawal can consume a wallet's aTokens.
+        claim_return = out_event_id is not None or event.identifier in self.claims.exchanges
+        protocol = (
+            event.counterparty if claim_return and isinstance(event, EvmEvent) else source.protocol
+        )
         rule = self.rules.get_for_fields(
             event_identifier=event.identifier,
             event_type=HistoryEventType.RECEIVE,
@@ -2357,10 +2354,10 @@ class _CostBasisPass:
             counterparty=protocol,
         )
         timestamp = ts_ms_to_sec(event.timestamp)
-        taxable = protocol == CPT_AAVE_V2 or self._is_taxable_receive(event, rule)
+        taxable = claim_return or self._is_taxable_receive(event, rule)
         if reward == event.amount:
-            if protocol == CPT_AAVE_V2:
-                self.aave_positions.interest[_leg_id(event)] = reward
+            if claim_return:
+                self.claims.interest[_leg_id(event)] = reward
             self.receive(event, destination, timestamp, is_stale, rule, is_taxable=taxable)
             return
 
@@ -2391,7 +2388,7 @@ class _CostBasisPass:
                 event=event, bucket=destination, direction='receive', amount=reward,
             )
         realized, taxfree = self.compute_receive_pnl(reward, price, price_source, taxable)
-        if paired_protocol is None:  # A separate token burn already recorded the spend.
+        if out_event_id is None:  # A separate token burn already recorded the spend.
             self.add_row(
                 event=event,
                 bucket=source,
@@ -2412,9 +2409,7 @@ class _CostBasisPass:
             realized_pnl=realized,
             taxfree_pnl=taxfree,
             is_taxable=taxable,
-            acb_source_event_ids=(
-                (out_event_id or _leg_id(event),) if protocol == CPT_AAVE_V2 else None
-            ),
+            acb_source_event_ids=(out_event_id or _leg_id(event),) if claim_return else None,
             eth2_receive_breakdown=Eth2ReceiveBreakdown(
                 principal, basis, tuple(lot_ids), reward, price,
             ),
@@ -2442,7 +2437,7 @@ class _CostBasisPass:
         move_amount = event.amount if transfer_amount is None else transfer_amount
         wallet_limit = None
         if event.event_type == HistoryEventType.TRANSFER and source.asset == destination.asset:
-            covered, move_amount = self.aave_positions.debit(event, source, destination)
+            covered, move_amount = self.claims.debit(event, source, destination)
             if move_amount == ZERO and self.france is None:
                 return
             untracked_amount = move_amount - covered
@@ -2722,13 +2717,13 @@ class _CostBasisPass:
                 HistoryEventSubType.DEPOSIT_FOR_WRAPPED, HistoryEventSubType.RECEIVE_WRAPPED,
             )
             if joining and ev.counterparty not in SHARE_PROTOCOLS:
-                continue  # Aave V2 mints can be plain receives to another beneficiary.
+                continue  # Receipt tokens can be minted directly to a beneficiary.
             conversions[ev.group_identifier, ev.counterparty, joining].append(idx)
 
         for (group_id, protocol, joining), indices in conversions.items():
-            if joining and protocol != CPT_WETH and self.france is None:
+            if joining and not is_one_to_one_wrapper(protocol) and self.france is None:
                 continue  # Other supplies follow the ordinary outgoing rule.
-            if protocol == CPT_AAVE_V2 and all(
+            if protocol in BALANCE_ACCRUING_PROTOCOLS and all(
                 events[i].event_type == HistoryEventType.WITHDRAWAL and
                 events[i].event_subtype == HistoryEventSubType.REDEEM_WRAPPED for i in indices
             ):
@@ -2736,7 +2731,7 @@ class _CostBasisPass:
                     self.index_standalone_claim(events[i])
                 continue
 
-            strict = protocol in (CPT_AAVE_V2, CPT_WETH) or (
+            strict = is_one_to_one_wrapper(protocol) or (
                 self.france is not None and protocol in SHARE_PROTOCOLS
             )
             if len(indices) != 2 and not strict:
@@ -2744,14 +2739,14 @@ class _CostBasisPass:
             if len(indices) == 1 and self.rules.has_event_override(_leg_id(events[indices[0]])):
                 continue
             pairs, unresolved = split_conversions(
-                events, indices, self.aave_positions, groups[group_id],
+                events, indices, self.receipt_tokens, groups[group_id],
             )
             if strict:
                 mark_unresolved(unresolved)
             for outgoing, incoming in pairs:
                 out_id, in_id = _leg_id(outgoing), _leg_id(incoming)
-                if protocol == CPT_AAVE_V2:
-                    self.aave_positions.exchanges[out_id] = incoming
+                if protocol in BALANCE_ACCRUING_PROTOCOLS:
+                    self.claims.exchanges[out_id] = incoming
                 if self._carry_conversion(outgoing, incoming):
                     self.wrapped_pairs[out_id] = incoming
                     self.reserved_leg_ids.update((out_id, in_id))
@@ -2782,23 +2777,23 @@ class _CostBasisPass:
             rule.accounting_treatment != TxAccountingTreatment.BASIS_TRANSFER
         ):
             if event.event_type == HistoryEventType.WITHDRAWAL:
-                self.aave_positions.repriced_returns.add(event.identifier)
+                self.claims.repriced_returns.add(event.identifier)
                 return
             if self.france is None or rule.taxable:
                 return
-        self.aave_positions.exchanges[event.identifier] = None
+        self.claims.exchanges[event.identifier] = None
 
-    def _transfer_aave_claim(
+    def _transfer_claim(
             self,
             event: EvmEvent,
             bucket: Bucket,
             is_stale: bool,
     ) -> bool:
         """Reconcile a standalone deposit or withdrawal with the wallet's reserve."""
-        if event.identifier in self.aave_positions.repriced_returns:
+        if event.identifier in self.claims.repriced_returns:
             # Even without a decoded burn, retire the principal before pricing the receipt.
-            claim, debit, principal = self.aave_positions.custom_return(
-                event, aave_reserve(bucket),
+            claim, debit, principal = self.claims.custom_return(
+                event, claim_reserve(event, bucket),
             )
             if principal > ZERO:
                 spent = self.lots.spend(
@@ -2817,19 +2812,21 @@ class _CostBasisPass:
             return False
 
         if (
-            event.identifier not in self.aave_positions.exchanges or
-            self.aave_positions.exchanges[event.identifier] is not None
+            event.identifier not in self.claims.exchanges or
+            self.claims.exchanges[event.identifier] is not None
         ):
             return False
 
-        move = self.aave_positions.exchange(event, bucket)
+        move = self.claims.exchange(event, bucket)
         if move.interest > ZERO:
-            self._withdraw_stake(event, move.source, move.destination, move.interest, is_stale)
+            self._withdraw_with_reward(
+                event, move.source, move.destination, move.interest, is_stale,
+            )
         else:
             self.transfer(event, move.source, move.destination, is_stale)
         return True
 
-    def _aave_withdrawal_interest(
+    def _withdrawal_interest(
             self,
             event: HistoryBaseEntry,
             bucket: Bucket,
@@ -2838,14 +2835,14 @@ class _CostBasisPass:
         if (
             event.event_subtype != HistoryEventSubType.REDEEM_WRAPPED or
             event.event_type != HistoryEventType.WITHDRAWAL or
-            not isinstance(event, EvmEvent) or event.counterparty != CPT_AAVE_V2
+            not isinstance(event, EvmEvent) or event.counterparty not in BALANCE_ACCRUING_PROTOCOLS
         ):
             return None
 
         if event.identifier in self.unruled_claims:
-            _, _, interest = self.aave_positions.redeem(aave_reserve(bucket), event.amount)
+            _, _, interest = self.claims.redeem(claim_reserve(event, bucket), event.amount)
             return interest
-        return self.aave_positions.interest.get(_leg_id(event))
+        return self.claims.interest.get(_leg_id(event))
 
     def receive(
             self,
@@ -2863,13 +2860,13 @@ class _CostBasisPass:
             swap_basis is None and self._is_taxable_receive(event, rule)
             if is_taxable is None else is_taxable
         )
-        split = event.identifier in self.aave_positions.interest
-        interest = self._aave_withdrawal_interest(event, bucket)
+        split = event.identifier in self.claims.interest
+        interest = self._withdrawal_interest(event, bucket)
         principal_only = (
             self.france is not None and
             swap_basis is None and event.identifier not in self.france.taxed_returns and
             ((split and interest == ZERO) or (
-                not taxable and event.identifier in self.aave_positions.supply_mints
+                not taxable and event.identifier in self.receipt_tokens.supply_mints
             ))
         )
         # Resolving a standalone bridge withdrawal as external income changes it to RECEIVE.
@@ -2909,7 +2906,7 @@ class _CostBasisPass:
             ),
             acquisition_date_known=not undated_transfer,
         )
-        self.aave_positions.receive(event, bucket)
+        self.claims.receive(event, bucket)
         if is_stale:
             if swap_basis is None and basis_source == BasisSource.ZERO_COST:
                 self.record_missing_price(event=event, bucket=bucket, direction='receive')
@@ -2982,12 +2979,12 @@ class _CostBasisPass:
                 self.sync_prefork_bitcoin(source, child)
 
         if event.identifier in self.unruled_claims:
-            self.aave_positions.exchange(event, bucket)
-        if (receipt := self.aave_positions.exchanges.get(event.identifier)) is None:
-            debit, requested = self.aave_positions.debit(event, bucket)
+            self.claims.exchange(event, bucket)
+        if (receipt := self.claims.exchanges.get(event.identifier)) is None:
+            debit, requested = self.claims.debit(event, bucket)
         else:
-            bucket, debit, requested = self.aave_positions.custom_return(
-                receipt, aave_reserve(self._pool_bucket(receipt)._replace(
+            bucket, debit, requested = self.claims.custom_return(
+                receipt, claim_reserve(receipt, self._pool_bucket(receipt)._replace(
                     location_label=bucket.location_label,
                 )), bucket,
             )
@@ -3257,13 +3254,13 @@ class _CostBasisPass:
         destination = in_buckets[0][0]
         principal = covered = event.amount
         reward = ZERO
-        if self.aave_positions.exchanges.get(event.identifier) is in_event:
-            source, destination, covered, reward = self.aave_positions.exchange(
+        if self.claims.exchanges.get(event.identifier) is in_event:
+            source, destination, covered, reward = self.claims.exchange(
                 event, source, in_event, destination,
             )
             principal = in_event.amount - reward
         else:
-            covered, _ = self.aave_positions.debit(event, source)
+            covered, _ = self.claims.debit(event, source)
 
         transit = Bucket(
             location=BASIS_TRANSFER_TRANSIT_LOCATION,
@@ -3321,9 +3318,8 @@ class _CostBasisPass:
             return
 
         if pending.reward > ZERO:
-            self._withdraw_stake(
+            self._withdraw_with_reward(
                 event, transit, pending.destination, pending.reward, is_stale,
-                paired_protocol=CPT_AAVE_V2,
                 out_event_id=pending.out_event_id,
             )
             self.lots.drop_bucket(transit)
@@ -3338,7 +3334,7 @@ class _CostBasisPass:
             received=event,
         )
         self.lots.drop_bucket(transit)
-        self.aave_positions.receive(event, pending.destination)
+        self.claims.receive(event, pending.destination)
         if is_stale:
             self.add_row(
                 event=event,
@@ -3431,7 +3427,7 @@ class _CostBasisPass:
         return json.dumps({
             'method': self.method,
             'wallet_based_cost_tracking': self.settings.wallet_based_cost_tracking,
-            **self.aave_positions.checkpoint(),
+            **self.claims.checkpoint(),
             'principal': [[key, str(value)] for key, value in self.borrowing.principal.items()],
             'next_order': next_order,
             'buckets': [[list(bucket), state] for bucket, state in buckets],
@@ -3483,7 +3479,7 @@ class _CostBasisPass:
         }
         self.blocked_buckets = set(starmap(Bucket, state['blocked_buckets']))
         self.invalid_amount_event_ids = set(state['invalid_amount_event_ids'])
-        self.aave_positions.restore(state)
+        self.claims.restore(state)
         self.borrowing.principal = {
             Loan(*key): FVal(value) for key, value in state.get('principal', ())
         }
@@ -3574,7 +3570,7 @@ class _CostBasisPass:
             if (leftover := self._pending_basis_transfers.pop(event.identifier, None)) is not None:
                 self.lots.drop_bucket(leftover.transit_bucket)
             self._claimed_pair_ids.discard(event.identifier)
-            self.aave_positions.interest.pop(event.identifier, None)
+            self.claims.interest.pop(event.identifier, None)
             if event.identifier in self._pending_exits:
                 self._pending_exits.remove(event.identifier)
                 for adjustment in self._waiting_profit.pop(event.identifier, []):
@@ -3649,7 +3645,7 @@ class _CostBasisPass:
             self.france is not None and isinstance(event, EvmEvent) and
             event.event_subtype in (
                 HistoryEventSubType.RECEIVE_WRAPPED, HistoryEventSubType.RETURN_WRAPPED,
-            ) and _aave_debt_token(event) is not None
+            ) and _debt_token(event) is not None
         ):
             # These tokens track a liability. Only the borrowed assets enter the portfolio.
             return
@@ -3829,9 +3825,10 @@ class _CostBasisPass:
                 return
 
             if (
-                isinstance(event, EvmEvent) and event.counterparty == CPT_AAVE_V2 and
-                event.location_label and event.identifier not in self._claimed_pair_ids and
-                self._transfer_aave_claim(event, bucket, is_stale)
+                isinstance(event, EvmEvent) and event.location_label and
+                event.identifier not in self._claimed_pair_ids and
+                event.counterparty in BALANCE_ACCRUING_PROTOCOLS and
+                self._transfer_claim(event, bucket, is_stale)
             ):
                 return
 
@@ -3903,7 +3900,7 @@ class _CostBasisPass:
                     event, source, principal, self.settings.negative_balance_dust_threshold,
                     self.harvest_principals,
                 )) > ZERO:
-                    self._withdraw_stake(event, source, destination, reward, is_stale)
+                    self._withdraw_with_reward(event, source, destination, reward, is_stale)
                 elif principal > event.amount and is_harvest_exit(event, source):
                     self.transfer(
                         event, source, destination, is_stale,
@@ -4155,11 +4152,8 @@ def _matches_standalone_swap_resolution(
     return standalone_resolutions.get(key) == (ts_start, ts_end, dict(payload))
 
 
-AAVE_LIKE_DEBT_COUNTERPARTIES: Final = frozenset({CPT_AAVE_V2, CPT_AAVE_V3, CPT_SPARK})
-
-
-def _aave_debt_token(event: EvmEvent) -> EvmToken | None:
-    if event.counterparty not in AAVE_LIKE_DEBT_COUNTERPARTIES:
+def _debt_token(event: EvmEvent) -> EvmToken | None:
+    if event.counterparty not in LIABILITY_PROTOCOLS:
         return None
 
     try:
@@ -4167,7 +4161,7 @@ def _aave_debt_token(event: EvmEvent) -> EvmToken | None:
     except (UnknownAsset, WrongAssetType):
         return None
 
-    return debt if DEBT_TOKEN_SYMBOL_REGEX.match(debt.symbol) is not None else None
+    return debt if is_liability_token(event.counterparty, debt.symbol) else None
 
 
 def _debt_repayment_burn_ids(group_events: Sequence[HistoryBaseEntry]) -> set[int]:
@@ -4179,7 +4173,7 @@ def _debt_repayment_burn_ids(group_events: Sequence[HistoryBaseEntry]) -> set[in
             event.event_type == HistoryEventType.SPEND and
             event.amount > ZERO and
             isinstance(event, EvmEvent) and
-            event.counterparty in AAVE_LIKE_DEBT_COUNTERPARTIES and
+            event.counterparty in LIABILITY_PROTOCOLS and
             event.location_label is not None
         )
     ]
@@ -4192,7 +4186,7 @@ def _debt_repayment_burn_ids(group_events: Sequence[HistoryBaseEntry]) -> set[in
             burn.event_type != HistoryEventType.SPEND or
             burn.amount <= ZERO or burn.identifier is None or
             not isinstance(burn, EvmEvent) or
-            (debt := _aave_debt_token(burn)) is None
+            (debt := _debt_token(burn)) is None
         ):
             continue
 
@@ -4503,7 +4497,7 @@ def _detect_incomplete_swaps(
 ) -> set[int]:
     """Reserve pool and redemption legs, record incomplete swaps and return standalone IDs.
 
-    Order adjacent matched redemptions and delay early Aave mints for replay.
+    Order adjacent matched redemptions and delay early receipt token mints for replay.
     """
     canada = cost_basis_pass.canada
     groups: dict[str, list[HistoryBaseEntry]] = {}
@@ -4513,7 +4507,7 @@ def _detect_incomplete_swaps(
         if (
             ev.event_subtype in (
                 HistoryEventSubType.RETURN_WRAPPED, HistoryEventSubType.RECEIVE_WRAPPED,
-            ) and isinstance(ev, EvmEvent) and _aave_debt_token(ev) is not None
+            ) and isinstance(ev, EvmEvent) and _debt_token(ev) is not None
         ):
             if canada is not None:
                 canada.suppressed.add(_leg_id(ev))
@@ -4536,9 +4530,9 @@ def _detect_incomplete_swaps(
     for idx, operation in pool_legs.items():
         if (
             operation.source == 'wrapped' and not operation.ignored_legs and
-            operation.protocol in (CPT_AAVE_V2, CPT_WETH)
+            is_one_to_one_wrapper(operation.protocol)
         ):
-            # Match Aave reserves and validate WETH payouts before assuming an LP exit.
+            # Match reserves and validate WETH payouts before assuming an LP exit.
             continue
         anchor = _leg_id(events[idx])
         if anchor in cost_basis_pass.reserved_leg_ids or anchor in confirmed_standalone_ids:
@@ -4624,16 +4618,16 @@ def _detect_incomplete_swaps(
         )
 
     reserved_ids = confirmed_standalone_ids | cost_basis_pass.reserved_leg_ids
-    claims = cost_basis_pass.aave_positions
+    tokens = cost_basis_pass.receipt_tokens
     supply_groups = {
         events[i].group_identifier for i in wrapped_indices if (
             events[i].event_subtype == HistoryEventSubType.DEPOSIT_FOR_WRAPPED and
-            getattr(events[i], 'counterparty', None) == CPT_AAVE_V2
+            getattr(events[i], 'counterparty', None) in BALANCE_ACCRUING_PROTOCOLS
         )
     }
     for group_id in supply_groups:
         group_events = groups[group_id]
-        implicit, unresolved = claims.index_supply_mints(
+        implicit, unresolved = tokens.index_supply_mints(
             group_events, reserved_ids, rules, ignored_asset_ids,
         )
         if unresolved:
@@ -4649,7 +4643,7 @@ def _detect_incomplete_swaps(
         for mint in group_events:
             if (
                 mint.identifier is not None and
-                (deposit_id := claims.supply_mints.get(mint.identifier)) is not None and
+                (deposit_id := tokens.supply_mints.get(mint.identifier)) is not None and
                 isinstance(mint, EvmEvent) and
                 (mint.event_subtype == HistoryEventSubType.RECEIVE_WRAPPED or
                  rules.has_event_override(mint.identifier)) and
@@ -4658,7 +4652,7 @@ def _detect_incomplete_swaps(
                 reserved_ids.update((deposit_id, mint.identifier))
                 cost_basis_pass.reserved_leg_ids.update((deposit_id, mint.identifier))
 
-    cost_basis_pass.paired_receipts.update(claims.supply_mints)
+    cost_basis_pass.paired_receipts.update(tokens.supply_mints)
     for group_events in groups.values():
         swap_slices, basis_transfer_slices, unpaired_swap_slice, other_events = (
             _partition_group_slices(
@@ -4738,7 +4732,7 @@ def _detect_incomplete_swaps(
                     payload=payload,
                 )
 
-    claims.order_supply_mints(events)
+    tokens.order_supply_mints(events)
     return confirmed_standalone_ids
 
 
@@ -5750,7 +5744,7 @@ def _process_cost_basis(
             blocked=cost_basis_pass.blocked_buckets.copy(),
             events=events,
             validators=cost_basis_pass.eth2,
-            claims=cost_basis_pass.aave_positions,
+            claims=cost_basis_pass.claims,
             harvest_principals=cost_basis_pass.harvest_principals,
             ignore_staking_receipt=cost_basis_pass._ignore_staking_receipt,
             event_buckets=cost_basis_pass._event_buckets,

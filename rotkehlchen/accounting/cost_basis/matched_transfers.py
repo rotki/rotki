@@ -64,7 +64,7 @@ if TYPE_CHECKING:
     from contextlib import AbstractContextManager
     from typing import Protocol
 
-    from rotkehlchen.accounting.cost_basis.aave import AaveV2Claims
+    from rotkehlchen.accounting.cost_basis.claims import ReceiptClaims
     from rotkehlchen.accounting.cost_basis.lots import BucketLots
     from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
     from rotkehlchen.db.dbhandler import DBHandler
@@ -1078,10 +1078,10 @@ class MatchedTransferState:
             self,
             host: MatchedTransferHost,
             matches: AssetMovementMatches | None = None,
-            aave_positions: AaveV2Claims | None = None,
+            claims: ReceiptClaims | None = None,
     ) -> None:
         self._host = host
-        self._aave_positions = aave_positions
+        self._claims = claims
         self._matches: AssetMovementMatches = (
             AssetMovementMatches.empty() if matches is None else matches
         )
@@ -1357,8 +1357,8 @@ class MatchedTransferState:
             return
 
         debit = event.amount
-        if self._aave_positions is not None and state.advanced == ZERO:
-            debit, _ = self._aave_positions.debit(event, source)
+        if self._claims is not None and state.advanced == ZERO:
+            debit, _ = self._claims.debit(event, source)
         snapshots: list[int] = []
         transit_amount = match.transit_amount_for_out(event.identifier)
         if state.advanced > ZERO:
@@ -1548,8 +1548,8 @@ class MatchedTransferState:
             return True
 
         amount = min(available, match.total_out_amount - state.advanced)
-        if self._aave_positions is not None:
-            amount, _ = self._aave_positions.debit(receipt.event, source, amount=amount)
+        if self._claims is not None:
+            amount, _ = self._claims.debit(receipt.event, source, amount=amount)
             if amount == ZERO:
                 return True
 
@@ -1565,8 +1565,8 @@ class MatchedTransferState:
             source=source, destination=receipt.destination, asset=Asset(source.asset),
             amount=amount, destination_amount=credited, event=receipt.event,
         ))
-        if self._aave_positions is not None:
-            self._aave_positions.receive(receipt.event, receipt.destination, credited)
+        if self._claims is not None:
+            self._claims.receive(receipt.event, receipt.destination, credited)
         state.provisional_from = match.min_ts
         return True
 
@@ -1840,8 +1840,8 @@ class MatchedTransferState:
                 early_ids, early_basis = transfer_basis(state.reserved)
                 lot_ids = list(dict.fromkeys([*early_ids, *lot_ids]))
                 basis += early_basis
-        if self._aave_positions is not None and state.advanced != match.total_out_amount:
-            self._aave_positions.receive(
+        if self._claims is not None and state.advanced != match.total_out_amount:
+            self._claims.receive(
                 event, destination, dest_amount if state.advanced > ZERO else None,
             )
         if event.identifier == self._last_in_ids.get(match.match_key):
