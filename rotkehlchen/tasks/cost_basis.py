@@ -5124,7 +5124,7 @@ def _process_cost_basis(
             database=database,
             cursor=cursor,
             treat_eth2_as_eth=settings.treat_eth2_as_eth,
-            include_french_bridges=settings.cost_basis_method == CostBasisMethod.FRANCE,
+            include_french_transfers=settings.cost_basis_method == CostBasisMethod.FRANCE,
             tracked_eth_accounts=tracked_eth_accounts,
             ignored_asset_ids=ignored_asset_ids,
             collections_revision=collections_revision,
@@ -5581,7 +5581,7 @@ def _process_cost_basis(
         order_evm_blocks(cursor, events)
 
     cost_basis_pass.matched_transfers.index_events(
-        events, frozenset(standalone), start_ts=start_ts,
+        events, frozenset(standalone), start_ts=start_ts, rules=rules,
         transit_assets=cost_basis_pass.france.transit_assets if cost_basis_pass.france else None,
     )
 

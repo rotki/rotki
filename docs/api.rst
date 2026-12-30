@@ -14214,6 +14214,12 @@ before the debit. An exact link can carry the investment across different crypto
 A later purchase that funds the debit does not change the valuation of an earlier sale.
 Review conflicting transfer IDs and incomplete histories before relying on a disposal.
 
+For an unlinked exchange transfer, a receipt can precede the debit by up to one hour.
+French accounting can pair the two across different accounts when the asset and amount
+match exactly, the counterparty and transaction ID agree (or are absent on both legs),
+and there is no competing leg. This affects the calculation only. Check the history
+links when several transfers have the same amount or the timestamps are further apart.
+
 Cost basis issue resolutions and dismissals are separate for French portfolio accounting.
 Switching back restores the previous decisions. Recalculation reopens a manually
 resolved issue if the underlying shortfall changed. Dismissed issues stay dismissed

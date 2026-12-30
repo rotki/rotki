@@ -1748,7 +1748,7 @@ class DBHistoryEvents:
             write_cursor: DBCursor,
             event_ids: Sequence[int],
     ) -> None:
-        """A changed bridge ID or no-match decision can remove an inferred transfer.
+        """A changed transaction ID or no-match decision can remove an inferred transfer.
 
         The transfer snapshot pulls replay back to the other leg if it is earlier.
         """
@@ -2142,7 +2142,10 @@ class DBHistoryEvents:
             old_extra.get('target_validator_index') == new_extra.get('target_validator_index') and
             old_matched_movement == new_matched_movement
         ):
-            if old_extra.get(BRIDGE_EXTRA_DATA_KEY) != new_extra.get(BRIDGE_EXTRA_DATA_KEY):
+            if old_extra.get(BRIDGE_EXTRA_DATA_KEY) != new_extra.get(BRIDGE_EXTRA_DATA_KEY) or (
+                event.event_type == HistoryEventType.EXCHANGE_TRANSFER and
+                old_extra.get('transaction_id') != new_extra.get('transaction_id')
+            ):
                 self.mark_french_bridge_matching_stale(write_cursor, [event.identifier])
             return
 

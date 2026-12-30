@@ -30,7 +30,7 @@ from rotkehlchen.history.events.structures.swap import create_swap_events
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import LOCATION_BASE, LOCATION_KRAKEN
 from rotkehlchen.tasks.bridges import match_bridge_transactions, update_bridge_matched_event
-from rotkehlchen.tasks.events import update_asset_movement_matched_event
+from rotkehlchen.tasks.events import TIMESTAMP_TOLERANCE, update_asset_movement_matched_event
 from rotkehlchen.tasks.historical_balances import Bucket, _detect_unmatched_bridge_issues
 from rotkehlchen.tests.fixtures.france import AWETH, reserve_events
 from rotkehlchen.tests.utils.cost_basis_report import (
@@ -709,7 +709,7 @@ def test_fifo_ignores_french_bridge_inference(database: DBHandler) -> None:
     """Outside France, only user or scanner links can move basis across these chains."""
     deposit, receipt = _reverse_cctp()
     with patch(
-        'rotkehlchen.accounting.cost_basis.matched_transfers.FrenchBridgeIndex',
+        'rotkehlchen.accounting.cost_basis.matched_transfers.FrenchTransferIndex',
         side_effect=AssertionError('unexpected bridge scan'),
     ):
         run_cost_basis(database, [
@@ -1015,3 +1015,101 @@ def test_french_underfunded_conversion(database: DBHandler) -> None:
     assert rows[str(receipt.identifier)][0]['basis_per_unit'] == '800'
     report = query_realized_pnl(database, HistoryEventFilterQuery.make(), None)
     assert report['report_readiness']['open_issues_by_kind'] == {'missing_cost_basis': 1}
+
+
+@pytest.mark.parametrize('incremental', [False, True])
+@pytest.mark.parametrize('case', ['reverse', 'between', 'expired', 'same_wallet', 'ambiguous'])
+def test_french_early_exchange_receipt(
+        database: DBHandler,
+        incremental: bool,
+        case: str,
+) -> None:
+    """Only an isolated transfer across accounts can explain a receipt dated before its debit."""
+    start = [
+        *make_swap_events(BUY, spend=(A_EUR, '100'), receive=(A_ETH, '1')),
+        make_evm_event(
+            SEND, HistoryEventType.EXCHANGE_TRANSFER, event_subtype=HistoryEventSubType.RECEIVE,
+            location_label=TEST_ADDR1 if case == 'same_wallet' else TEST_ADDR2,
+        ),
+    ]
+    if case == 'ambiguous':
+        start.append(make_evm_event(
+            SEND, HistoryEventType.EXCHANGE_TRANSFER, event_subtype=HistoryEventSubType.RECEIVE,
+            location_label=TEST_ADDR2,
+        ))
+    if incremental:
+        run_cost_basis(database, start)
+        start = []
+
+    delay = TIMESTAMP_TOLERANCE + 1 if case == 'expired' else 2 if case == 'between' else 1
+    *_, sale, _ = run_cost_basis(database, [
+        *start,
+        make_evm_event(
+            Timestamp(SEND + delay), HistoryEventType.EXCHANGE_TRANSFER,
+            event_subtype=HistoryEventSubType.SPEND,
+        ),
+        *make_swap_events(
+            Timestamp(SEND + 1 if case == 'between' else SELL + delay),
+            spend=(A_ETH, '1'), receive=(A_EUR, '150'), location_label=TEST_ADDR2,
+        ),
+    ])
+    row = query_events_cost_basis(database, [sale])['entries'][str(sale)][0]
+    if case in ('reverse', 'between'):
+        assert row['portfolio_value'] == '150'
+        assert row['basis_removed'] == '100'
+        assert row['basis_remaining'] == '0'
+        assert row['realized_pnl'] == '50'
+        assert query_realized_pnl(database, HistoryEventFilterQuery.make(), None)[
+            'report_readiness'
+        ]['ready'] is True
+    else:
+        assert row['portfolio_value'] == ('450' if case == 'ambiguous' else '300')
+
+
+def test_french_exchange_receipt_edit(database: DBHandler) -> None:
+    """Changing only the transaction ID can invalidate an inferred exchange transfer."""
+    receipt = make_evm_event(
+        SEND, HistoryEventType.EXCHANGE_TRANSFER, event_subtype=HistoryEventSubType.RECEIVE,
+        location_label=TEST_ADDR2,
+    )
+    debit = make_evm_event(
+        ARRIVE, HistoryEventType.EXCHANGE_TRANSFER, event_subtype=HistoryEventSubType.SPEND,
+    )
+    receipt.extra_data = {'transaction_id': 'incoming'}
+    debit.extra_data = {'transaction_id': 'outgoing'}
+    *_, debit.identifier, sale, _ = run_cost_basis(database, [
+        *make_swap_events(BUY, spend=(A_EUR, '100'), receive=(A_ETH, '1')),
+        receipt, debit,
+        *make_swap_events(
+            SELL, spend=(A_ETH, '1'), receive=(A_EUR, '150'), location_label=TEST_ADDR2,
+        ),
+    ])
+    history = DBHistoryEvents(database)
+    for tx_id, expected in (('incoming', '100'), ('outgoing', '50')):
+        debit.extra_data = {'transaction_id': tx_id}
+        with database.user_write() as cursor:
+            history.edit_history_event(cursor, debit, mapping_state=None)
+        run_cost_basis(database)
+        row = query_events_cost_basis(database, [sale])['entries'][str(sale)][0]
+        assert row['basis_removed'] == expected
+
+
+def test_french_taxable_exchange_receipt(database: DBHandler) -> None:
+    """A taxable receipt cannot be reclassified as a transfer based on timestamps alone."""
+    _, _, receipt, _ = run_cost_basis(database, [
+        *make_swap_events(BUY, spend=(A_EUR, '100'), receive=(A_ETH, '1')),
+        make_evm_event(
+            SEND, HistoryEventType.EXCHANGE_TRANSFER, event_subtype=HistoryEventSubType.RECEIVE,
+            location_label=TEST_ADDR2,
+        ),
+        make_evm_event(
+            ARRIVE, HistoryEventType.EXCHANGE_TRANSFER, event_subtype=HistoryEventSubType.SPEND,
+        ),
+    ])
+    add_accounting_rule(
+        database, HistoryEventType.EXCHANGE_TRANSFER, HistoryEventSubType.RECEIVE,
+        taxable=True, event_ids=[receipt],
+    )
+    run_cost_basis(database, price_map={(A_ETH, SEND): 125})
+    result = query_realized_pnl(database, HistoryEventFilterQuery.make(), None)
+    assert result['total_realized_pnl'] == '125'
