@@ -6,6 +6,7 @@ from enum import StrEnum, auto
 from typing import TYPE_CHECKING, Any, Final
 
 from rotkehlchen.accounting.cost_basis.disposals import HoldingPeriod
+from rotkehlchen.accounting.cost_basis.france import GROSS_PROCEEDS, PORTFOLIO_VALUE
 from rotkehlchen.accounting.cost_basis.lots import (
     COUNTS_COST_BASIS,
     POSITION_DISPOSAL_AMOUNT,
@@ -37,7 +38,7 @@ from rotkehlchen.history.events.structures.types import (
     HistoryEventSubType,
     HistoryEventType,
 )
-from rotkehlchen.types import TimestampMS
+from rotkehlchen.types import CostBasisMethod, TimestampMS
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -223,20 +224,20 @@ def _open_issue_scope_clauses(
 
 def _query_open_issues_by_kind(
         cursor: DBCursor,
-        filter_query: HistoryBaseEntryFilterQuery,
+        filter_query: HistoryBaseEntryFilterQuery | None,
         evaluated_through_ts: int | None,
 ) -> dict[str, int]:
-    """Count open/unresolved/auto-remediating issues matching `filter_query`'s asset/location
-    scope with `ts_start <= evaluated_through_ts`."""
+    """Count unresolved issues through the report end, optionally by asset and location."""
     open_state_placeholders = ', '.join('?' * len(OPEN_ISSUE_STATES))
     clauses = [f'state IN ({open_state_placeholders})']
     bindings: list[Any] = [*OPEN_ISSUE_STATES]
     if evaluated_through_ts is not None:
         clauses.append('ts_start <= ?')
         bindings.append(evaluated_through_ts)
-    scope_clauses, scope_bindings = _open_issue_scope_clauses(filter_query)
-    clauses.extend(scope_clauses)
-    bindings.extend(scope_bindings)
+    if filter_query is not None:
+        scope_clauses, scope_bindings = _open_issue_scope_clauses(filter_query)
+        clauses.extend(scope_clauses)
+        bindings.extend(scope_bindings)
     query = f'SELECT kind, COUNT(*) FROM data_issues WHERE {" AND ".join(clauses)} GROUP BY kind ORDER BY kind'  # noqa: E501
     return {
         kind: count
@@ -358,10 +359,13 @@ def query_realized_pnl(
         unprocessed_from_ts = get_unprocessed_from_ts(cursor=cursor, database=database)
         is_stale = unprocessed_from_ts is not None
         method = database.get_settings(cursor).cost_basis_method.serialize()
-        for group_key, realized_pnl, taxfree_pnl, basis_removed, event_identifier in cursor.execute(  # noqa: E501
+        portfolio = method == CostBasisMethod.FRANCE.serialize()
+        for (
+            group_key, realized_pnl, taxfree_pnl, basis_removed, event_identifier, taxable,
+        ) in cursor.execute(
             f'SELECT {"NULL" if group_by is None else GROUP_KEY_SQL[group_by]}, '
             'cost_basis.realized_pnl, cost_basis.taxfree_pnl, cost_basis.basis_removed, '
-            'cost_basis.event_identifier '
+            'cost_basis.event_identifier, cost_basis.is_taxable '
             'FROM event_cost_basis AS cost_basis '
             'WHERE (cost_basis.direction = ? '
             'OR (cost_basis.direction = ? AND cost_basis.is_taxable = 1)) '
@@ -375,6 +379,9 @@ def query_realized_pnl(
                 (ZERO, ZERO, ZERO, set(), set()),
             )
             events.add(event_identifier)
+            # Moving inventory between accounts or assets does not withdraw French capital.
+            if basis_removed is not None and (taxable or not portfolio):
+                basis += FVal(basis_removed)
             if realized_pnl is None:
                 unpriced_events.add(event_identifier)
                 all_unpriced_events.add(event_identifier)
@@ -385,14 +392,15 @@ def query_realized_pnl(
             groups[group_key] = (
                 pnl,
                 taxfree,
-                basis + (FVal(basis_removed) if basis_removed is not None else ZERO),
+                basis,
                 events,
                 unpriced_events,
             )
 
+        # A price or inventory gap on any asset or account can affect a French sale.
         open_issues_by_kind = _query_open_issues_by_kind(
             cursor=cursor,
-            filter_query=filter_query,
+            filter_query=None if portfolio else filter_query,
             evaluated_through_ts=evaluated_through_ts,
         )
         # An asset filter on a sale can exclude the missing price of an acquisition
@@ -525,6 +533,12 @@ def load_lot_acquisitions(
     return acquisitions
 
 
+def parse_receive_metadata(raw_json: str | None) -> dict[str, Any]:
+    if raw_json and isinstance(metadata := json.loads(raw_json), dict):
+        return metadata
+    return {}
+
+
 def query_events_cost_basis(
         database: DBHandler,
         event_identifiers: list[int],
@@ -545,7 +559,7 @@ def query_events_cost_basis(
     lots: list[dict[str, Any]] = []
     stale: list[int] = []
     with database.conn.read_snapshot_ctx() as cursor:
-        settings = database.get_settings(cursor)
+        settings = database.get_settings(cursor).for_cost_basis()
         method = settings.cost_basis_method.serialize()
         period = HoldingPeriod.from_settings(settings)
         unprocessed_from_ts = get_unprocessed_from_ts(cursor=cursor, database=database)
@@ -587,8 +601,18 @@ def query_events_cost_basis(
                         'basis_per_unit': row[8],
                         'basis_source': row[9],
                     }
+                    if (
+                        settings.cost_basis_method == CostBasisMethod.FRANCE and
+                        row[9] != BasisSource.TRANSFER_IN.value
+                    ):
+                        metadata = parse_receive_metadata(row[10])
+                        if 'pool_basis' in metadata or row[9] == BasisSource.ZERO_COST.value:
+                            entry['portfolio_cost_added'] = metadata.get('pool_basis')
                 else:
                     raw_lots = json.loads(row[10])
+                    if raw_lots and GROSS_PROCEEDS in raw_lots[0]:
+                        entry[GROSS_PROCEEDS] = raw_lots[0][GROSS_PROCEEDS]
+                        entry[PORTFOLIO_VALUE] = raw_lots[0].get(PORTFOLIO_VALUE)
                     classify = (
                         period is not None and row[17] and row[11] is not None and
                         row[12] is not None and len(raw_lots) > 0 and
@@ -605,7 +629,8 @@ def query_events_cost_basis(
                             **({'holding_period': period.classify(lot, row[16]).value}
                                if period and classify and not lot.get('moved') else {}),
                         } for lot in raw_lots if 'lot_id' in lot]),
-                        'proceeds': row[11],
+                        # A gift has a value for the spending report but no sale proceeds.
+                        'proceeds': None if not row[17] and GROSS_PROCEEDS in entry else row[11],
                         'realized_pnl': row[12],
                         'taxfree_pnl': row[13],
                         'basis_removed': row[14],

@@ -1,4 +1,5 @@
 """Acquisition lots grouped by cost basis pool and ordered by the selected method."""
+from collections import OrderedDict
 from collections.abc import Hashable
 from contextlib import closing, nullcontext
 from dataclasses import dataclass
@@ -141,7 +142,7 @@ class BasisSource(StrEnum):
     ZERO_COST = auto()
     # Lot-only provenance. A conversion carries this missing input to the eventual sale.
     UNPRICED = auto()
-    # The user marked the event as not counting as an acquisition. Nothing sets this yet.
+    # The receipt adds no acquisition cost, e.g. non-taxable loan principal in France.
     FREE_ACQUISITION = auto()
 
 
@@ -369,7 +370,11 @@ class BucketLots[K: Hashable]:
     ) -> None:
         self.pool_key = pool_key
         self.settings = settings
+        self._fifo = settings.cost_basis_method in (CostBasisMethod.FIFO, CostBasisMethod.FRANCE)
         self._buckets: dict[K, BaseCostBasisMethod] = {}
+        self._balance_candidates: OrderedDict[K, None] | None = (
+            OrderedDict() if settings.cost_basis_method == CostBasisMethod.FRANCE else None
+        )
         self._acb_sources: dict[K, set[int]] = {}
         self._shared: dict[BaseCostBasisMethod, int] = {}
         self._next_order = 0
@@ -377,6 +382,8 @@ class BucketLots[K: Hashable]:
 
     def _for_write(self, bucket: K) -> BaseCostBasisMethod:
         """Detach a shared heap before mutating it. Lot.remaining_amount is mutable."""
+        if self._balance_candidates is not None:
+            self._balance_candidates[bucket] = None
         if (manager := self._buckets.get(bucket)) is None:
             manager = create_cost_basis_method(self.settings.cost_basis_method)
             if not isinstance(manager, AverageCostBasisMethod):
@@ -418,6 +425,8 @@ class BucketLots[K: Hashable]:
     def _share(self, source: K, destination: K) -> None:
         """Forks with identical holdings share a single heap and checkpoint entry."""
         manager = self._buckets[destination] = self._buckets[source]
+        if self._balance_candidates is not None:
+            self._balance_candidates[destination] = None
         self._shared[manager] = self._shared.get(manager, 1) + 1
         if source in self._acb_sources:
             self._acb_sources[destination] = self._acb_sources[source].copy()
@@ -477,7 +486,7 @@ class BucketLots[K: Hashable]:
             seen: set[tuple[int, Timestamp, int]] = set()
             for lot_state in state['lots']:
                 lot = Lot.from_state(lot_state)
-                if self.settings.cost_basis_method in (CostBasisMethod.FIFO, CostBasisMethod.LIFO):
+                if self._fifo or self.settings.cost_basis_method == CostBasisMethod.LIFO:
                     key = (lot.index, lot.timestamp, lot.arrival)
                     if key in seen:
                         # Old checkpoints lack the arrival order. Replay from an earlier one.
@@ -505,6 +514,7 @@ class BucketLots[K: Hashable]:
 
         self.has_unpriced_lots = restored.has_unpriced_lots
         self._buckets = restored._buckets
+        self._balance_candidates = restored._balance_candidates
         self._acb_sources = restored._acb_sources
         self._shared = restored._shared
         self._next_order = restored._next_order
@@ -525,7 +535,7 @@ class BucketLots[K: Hashable]:
 
     def _reserve_arrivals(self, count: int) -> int:
         """Break ties for inherited lots, leaving other methods' priorities unchanged."""
-        if self.settings.cost_basis_method == CostBasisMethod.FIFO:
+        if self._fifo:
             return self.reserve_order(count) + 1
         if self.settings.cost_basis_method == CostBasisMethod.LIFO:
             return -(self.reserve_order(count) + count)
@@ -631,7 +641,7 @@ class BucketLots[K: Hashable]:
         if not inherited:
             return False
 
-        if self.settings.cost_basis_method in (CostBasisMethod.FIFO, CostBasisMethod.LIFO):
+        if self._fifo or self.settings.cost_basis_method == CostBasisMethod.LIFO:
             # Heap iteration does not order siblings. Restore each tie's precedence before
             # deposit_lots assigns arrival numbers for the new bucket.
             inherited.sort(key=lambda entry: entry.lot.arrival)
@@ -885,6 +895,28 @@ class BucketLots[K: Hashable]:
         bucket = self.pool_key(bucket)
         return bucket in self._buckets
 
+    def active_balances(self) -> Iterator[tuple[K, FVal]]:
+        """Yield positive balances without revisiting every previously closed position.
+
+        France tracks candidates from the first write to avoid a full scan on the first
+        empty check. Any write or fork reactivates a bucket, preserving it for has_bucket().
+        """
+        if self._balance_candidates is None:
+            self._balance_candidates = OrderedDict.fromkeys(self._buckets)
+
+        # A caller checking for an empty portfolio can stop at the first positive balance.
+        # An ordered list of live keys avoids scanning deleted prefixes on every such check.
+        closed = []
+        try:
+            for bucket in self._balance_candidates:
+                if (amount := self.amount_remaining(bucket)) > ZERO:
+                    yield bucket, amount
+                else:
+                    closed.append(bucket)
+        finally:
+            for bucket in closed:
+                del self._balance_candidates[bucket]
+
     def buckets(self) -> tuple[K, ...]:
         """All buckets currently present in the lot table."""
         return tuple(self._buckets)
@@ -892,6 +924,8 @@ class BucketLots[K: Hashable]:
     def drop_bucket(self, bucket: K) -> None:
         """Unconditionally remove a bucket from the lot table."""
         bucket = self.pool_key(bucket)
+        if self._balance_candidates is not None:
+            self._balance_candidates.pop(bucket, None)
         if (manager := self._buckets.pop(bucket, None)) is not None and manager in self._shared:
             self._release(manager)
         self._acb_sources.pop(bucket, None)

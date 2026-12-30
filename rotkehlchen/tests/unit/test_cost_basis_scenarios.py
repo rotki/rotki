@@ -414,6 +414,8 @@ def test_baseline_across_cost_basis_methods(
         (A_WETH, _ts(5)): Price(FVal(5000)),
         (A_WETH, _ts(6)): Price(FVal(6000)),
         (A_DAI, _ts(4)): Price(FVal(1)),
+        (A_DAI, _ts(6)): Price(FVal('1.05')),
+        (A_ETH, _ts(6)): Price(FVal(2000)),
         (A_USD, _ts(6)): Price(FVal(1)),
     })
 
@@ -474,6 +476,8 @@ def test_baseline_across_cost_basis_methods(
         CostBasisMethod.LIFO: 5200,
         CostBasisMethod.HIFO: 5100,
         CostBasisMethod.ACB: 6000,
+        # 0.9 ETH and 4000 DAI together are worth as much as the WETH sold.
+        CostBasisMethod.FRANCE: 3000,
     }
     assert _totals(result) == (FVal(expected[method]), ZERO)
 
