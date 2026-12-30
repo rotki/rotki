@@ -67,6 +67,8 @@ def disposal_entries(
         disposal_lots: Sequence[dict[str, Any]],
         missing_amount: FVal,
         uncovered_taxable: bool = True,
+        *,
+        missing_basis_per_unit: FVal = ZERO,
 ) -> list[DisposalLotEntry]:
     entries: list[DisposalLotEntry] = [
         DisposalLotEntry(
@@ -81,7 +83,7 @@ def disposal_entries(
         entries.append(DisposalLotEntry(
             lot=None,
             amount=missing_amount,
-            basis_per_unit=ZERO,
+            basis_per_unit=missing_basis_per_unit,
             taxable=uncovered_taxable,
         ))
     return entries
@@ -95,16 +97,19 @@ def allocate_lot_amounts(
         event_taxfree_pnl: FVal,
         disposal_amount: FVal,
         exact_coverage: bool,
+        portfolio: bool = False,
 ) -> list[tuple[FVal, FVal]]:
     """Allocate `(lot_proceeds, lot_cost_basis)` per disposal entry so sums reconcile exactly."""
     unit_price = event_proceeds / disposal_amount if disposal_amount > ZERO else ZERO
 
-    # 1. Allocate cost basis with remainder on the last non-missing lot so sum == event_basis.
+    # The French portfolio allocation also covers units with missing acquisition history.
     cost_bases: list[FVal] = []
-    last_lot_idx = max((i for i, e in enumerate(entries) if e.lot is not None), default=-1)
+    last_lot_idx = len(entries) - 1 if portfolio else max(
+        (i for i, e in enumerate(entries) if e.lot is not None), default=-1,
+    )
     allocated_basis = ZERO
     for idx, entry in enumerate(entries):
-        if entry.lot is None:
+        if entry.lot is None and not portfolio:
             basis = ZERO
         elif idx == last_lot_idx and exact_coverage:
             basis = event_basis - allocated_basis
@@ -113,7 +118,7 @@ def allocate_lot_amounts(
             allocated_basis += basis
         cost_bases.append(basis)
 
-    # 2. Partition proceeds across tax-free vs taxable classes so both PnL sums reconcile exactly.
+    # Partition proceeds across tax-free vs taxable classes so both PnL sums reconcile exactly.
     taxfree_indices = [i for i, e in enumerate(entries) if not e.taxable]
     taxable_indices = [i for i, e in enumerate(entries) if e.taxable]
     proceeds_list: list[FVal] = [ZERO] * len(entries)
