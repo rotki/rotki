@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import type { BaseAccountingSettings } from '@/modules/settings/types/user-settings';
 import { BigNumber } from '@rotki/common';
 import { RuiIcon } from '@rotki/ui-library';
 import { get, set } from '@vueuse/shared';
@@ -7,6 +6,7 @@ import { computed, ref, useId } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { SECONDS_PER_DAY } from '@/modules/core/common/constraints';
 import { useCostBasisMethod, useLiquidityPoolProfitMethod } from '@/modules/settings/accounting/use-cost-basis-method';
+import { type BaseAccountingSettings, CostBasisMethod } from '@/modules/settings/types/user-settings';
 
 export type DisplayableAccountingSettings = BaseAccountingSettings & {
   negativeBalanceDustThreshold?: BigNumber | string;
@@ -61,6 +61,8 @@ const costBasisMethodLabel = computed<string | null>(() => {
     return null;
 
   const match = get(costBasisMethodData).find(item => item.identifier === method);
+  if (method === CostBasisMethod.UK)
+    return match?.label ?? null;
   return match ? `${formatMethod(match.identifier)} (${match.label})` : null;
 });
 

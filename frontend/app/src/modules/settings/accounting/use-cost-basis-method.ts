@@ -35,6 +35,10 @@ export function useCostBasisMethod(): {
       identifier: CostBasisMethod.FRANCE,
       label: t('account_settings.cost_basis_method_settings.labels.france'),
     },
+    {
+      identifier: CostBasisMethod.UK,
+      label: t('account_settings.cost_basis_method_settings.labels.uk'),
+    },
   ]);
 
   function formatMethod(method: string): string {

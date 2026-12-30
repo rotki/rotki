@@ -29,6 +29,7 @@ const france = computed<boolean>(() => get(method) === CostBasisMethod.FRANCE);
     <SettingsItem setting-key="costBasisMethod">
       <template #subtitle>
         <span v-if="france">{{ t('account_settings.cost_basis_method_settings.description') }}</span>
+        <span v-else-if="method === CostBasisMethod.UK">{{ t('accounting_settings.trade.descriptions.uk_matching') }}</span>
         <span v-else>
           {{ method === CostBasisMethod.CANADA
             ? t('account_settings.cost_basis_method_settings.canada.description')
@@ -42,10 +43,16 @@ const france = computed<boolean>(() => get(method) === CostBasisMethod.FRANCE);
       >
         {{ t('account_settings.cost_basis_method_settings.canada.scope') }}
       </p>
+      <p
+        v-else-if="method === CostBasisMethod.UK"
+        class="pb-3 text-sm text-rui-text-secondary"
+      >
+        {{ t('accounting_settings.trade.descriptions.uk_guidance') }}
+      </p>
     </SettingsItem>
     <SettingsItem setting-key="walletBasedCostTracking">
       <template
-        v-if="!france"
+        v-if="!france && method !== CostBasisMethod.UK"
         #subtitle
       >
         {{ method === CostBasisMethod.CANADA
@@ -64,6 +71,12 @@ const france = computed<boolean>(() => get(method) === CostBasisMethod.FRANCE);
       >
         {{ t('account_settings.cost_basis_method_settings.canada.inactive') }}
       </p>
+      <p
+        v-else-if="method === CostBasisMethod.UK"
+        class="py-2 text-sm"
+      >
+        {{ t('accounting_settings.trade.descriptions.uk_wallets') }}
+      </p>
       <SettingSwitch
         v-else
         setting="walletBasedCostTracking"
@@ -76,7 +89,7 @@ const france = computed<boolean>(() => get(method) === CostBasisMethod.FRANCE);
         v-if="!france"
         #subtitle
       >
-        {{ t('accounting_settings.trade.descriptions.include_fees_in_cost_basis') }}
+        {{ method === CostBasisMethod.UK ? t('accounting_settings.trade.descriptions.uk_fees') : t('accounting_settings.trade.descriptions.include_fees_in_cost_basis') }}
       </template>
       <p
         v-if="france"
