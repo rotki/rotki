@@ -23,6 +23,7 @@ lint-analysis:
 	if [ $$pyright_status -ne 0 ] || [ $$pylint_status -ne 0 ]; then exit 1; fi
 	python tools/lint_checksum_addresses.py
 	python tools/lint_new_logging_fstrings.py
+	pytest --collect-only -qq -m '' rotkehlchen/tests
 
 
 format:

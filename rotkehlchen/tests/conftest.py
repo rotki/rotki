@@ -140,6 +140,7 @@ log = RotkehlchenLogsAdapter(logger)
 
 TESTS_ROOT_DIR: Final = Path(__file__).parent
 SUBPROCESS_TIMEOUT: Final = 30
+MAX_TEST_ID_LENGTH: Final = 2048
 DB_SETTINGS_REGEX: Final = re.compile(r'-db_settings[^]]*|\[db_settings[^]]*\]')
 
 
@@ -225,6 +226,17 @@ def fixture_force_beacon_rpc_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(BeaconNode, 'query', fail_beacon_rpc)
     monkeypatch.setattr(BeaconNode, 'query_chunked', fail_beacon_rpc)
     monkeypatch.setattr(BeaconNode, 'query_validators_by_id', fail_beacon_rpc)
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Keep PYTEST_CURRENT_TEST well below the Windows environment variable limit."""
+    for item in items:
+        if len(item.nodeid) > MAX_TEST_ID_LENGTH:
+            raise pytest.UsageError(
+                f'{item.nodeid[:150]}... has a test ID of {len(item.nodeid)} characters '
+                f'(maximum {MAX_TEST_ID_LENGTH}). Use pytest.param(..., id="...") or '
+                f'@pytest.mark.parametrize(..., ids=[...]) to shorten it.',
+            )
 
 
 def pytest_addoption(parser):

@@ -43,7 +43,7 @@ def fixture_whitelist():
     ('javascript:alert(1)', None),
     ('file:///etc/passwd', None),
     ('ftp://example.com/1', None),
-    ('https://example.com/' + 'a' * 3000, None),
+    pytest.param('https://example.com/' + 'a' * 3000, None, id='oversized-url'),
     ('', None),
     (None, None),
     ({'a': 1}, None),
