@@ -1,24 +1,25 @@
-import type { useHistoryTransactions } from '@/modules/history/events/tx/use-history-transactions';
+import { server } from '@test/setup-files/server';
+import { createMock } from '@test/utils/create-mock';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
+import { http, HttpResponse } from 'msw';
 import { createPinia } from 'pinia';
 import { err, ok } from 'plainfp/result';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { ApiValidationError } from '@/modules/core/api/types/errors';
 import { TaskFailed } from '@/modules/core/tasks/task-result';
 import TransactionFormDialog from '@/modules/history/events/tx/TransactionFormDialog.vue';
+import { useHistoryTransactions } from '@/modules/history/events/tx/use-history-transactions';
 import '@test/i18n';
 
-const { addTransactionHash } = vi.hoisted(() => ({
-  addTransactionHash: vi.fn<ReturnType<typeof useHistoryTransactions>['addTransactionHash']>(),
-}));
+vi.mock(import('@/modules/history/events/tx/use-history-transactions'), { spy: true });
 
-vi.mock('@/modules/history/events/tx/use-history-transactions', () => ({
-  useHistoryTransactions: (): Pick<ReturnType<typeof useHistoryTransactions>, 'addTransactionHash'> => ({ addTransactionHash }),
-}));
-
+type HistoryTransactions = ReturnType<typeof useHistoryTransactions>;
+const addTransactionHash = vi.fn<HistoryTransactions['addTransactionHash']>();
 const payload = { associatedAddress: '0x123', blockchain: 'base', txRef: '0xabc' };
 
-function renderDialog(): VueWrapper {
+function renderDialog(submit?: HistoryTransactions['addTransactionHash']): VueWrapper {
+  if (submit)
+    vi.mocked(useHistoryTransactions).mockReturnValueOnce(createMock<HistoryTransactions>({ addTransactionHash: submit }));
+
   return mount(TransactionFormDialog, {
     global: {
       plugins: [createPinia()],
@@ -32,7 +33,7 @@ function renderDialog(): VueWrapper {
         TransactionForm: {
           methods: { validate: () => true },
           props: ['errorMessages'],
-          template: '<div>{{ errorMessages.txRef?.[0] }}</div>',
+          template: '<div data-testid="tx-account-error">{{ errorMessages.associatedAddress?.[0] }}</div>',
         },
       },
     },
@@ -47,7 +48,7 @@ describe('history/events/tx/TransactionFormDialog.vue', () => {
 
   it('should retain a saved transaction for immediate retry and refresh only after decoding', async () => {
     addTransactionHash.mockResolvedValueOnce(ok('pending')).mockResolvedValueOnce(ok('decoded'));
-    const wrapper = renderDialog();
+    const wrapper = renderDialog(addTransactionHash);
     await wrapper.get('button').trigger('click');
     await flushPromises();
 
@@ -65,7 +66,7 @@ describe('history/events/tx/TransactionFormDialog.vue', () => {
 
   it('should offer to view a decoded transaction without importing again', async () => {
     addTransactionHash.mockResolvedValueOnce(ok('already_decoded'));
-    const wrapper = renderDialog();
+    const wrapper = renderDialog(addTransactionHash);
     await wrapper.get('button').trigger('click');
     await flushPromises();
     expect(wrapper.text()).toContain('transactions.dialog.already_decoded');
@@ -78,19 +79,25 @@ describe('history/events/tx/TransactionFormDialog.vue', () => {
 
   it('should show a task failure inline and keep the form open', async () => {
     addTransactionHash.mockResolvedValueOnce(err(TaskFailed({ message: 'RPC unavailable' })));
-    const wrapper = renderDialog();
+    const wrapper = renderDialog(addTransactionHash);
     await wrapper.get('button').trigger('click');
     await flushPromises();
     expect(wrapper.text()).toContain('RPC unavailable');
     expect(wrapper.emitted('reload')).toBeUndefined();
   });
 
-  it('should keep validation errors on the affected field', async () => {
-    const cause = new ApiValidationError(JSON.stringify({ tx_ref: ['Invalid hash'] }));
-    addTransactionHash.mockResolvedValueOnce(err(TaskFailed({ cause, message: 'Bad request' })));
+  it('should show a 400 from the import request on the associated address field', async () => {
+    server.use(
+      http.put(`${process.env.VITE_BACKEND_URL}/api/1/blockchains/transactions`, () => HttpResponse.json({
+        message: JSON.stringify({ associated_address: ['Address is not tracked'] }),
+        result: null,
+      }, { status: 400 })),
+    );
     const wrapper = renderDialog();
     await wrapper.get('button').trigger('click');
-    await flushPromises();
-    expect(wrapper.text()).toContain('Invalid hash');
+    await vi.waitFor(() => {
+      expect(wrapper.get('[data-testid="tx-account-error"]').text()).toBe('Address is not tracked');
+    });
+    expect(wrapper.emitted('reload')).toBeUndefined();
   });
 });
