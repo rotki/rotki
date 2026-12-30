@@ -45,6 +45,7 @@ from rotkehlchen.chain.ethereum.modules.eigenlayer.constants import (
 )
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2
 from rotkehlchen.chain.evm.decoding.superfluid.constants import CPT_SUPERFLUID
+from rotkehlchen.chain.evm.decoding.weth.constants import CPT_WETH
 from rotkehlchen.chain.evm.liquidity_positions import POSITION_PREFIXES, is_liquidity_position
 from rotkehlchen.chain.evm.types import NodeName, WeightedNode
 from rotkehlchen.chain.gnosis.constants import BRIDGE_QUERIED_ADDRESS_PREFIX
@@ -965,12 +966,13 @@ class DBHandler:
         """
 
         with self.conn.write_ctx() as write_cursor:
-            version, aave_checked, dates_checked = self.get_static_caches(
+            version, aave_checked, dates_checked, wrapped_checked = self.get_static_caches(
                 cursor=write_cursor,
                 names=(
                     DBCacheStatic.COST_BASIS_CALCULATION_VERSION,
                     DBCacheStatic.AAVE_V2_SUPPLY_MIGRATION_TS,
                     DBCacheStatic.LOT_DATES_MIGRATION_TS,
+                    DBCacheStatic.WRAPPED_CONVERSIONS_MIGRATION_TS,
                 ),
             )
             # Before the setting existed all results were per-wallet, even though the
@@ -982,7 +984,7 @@ class DBHandler:
             if write_cursor.rowcount == 0 and version == str(COST_BASIS_CALCULATION_VERSION):
                 # Pre-release version 1 also covered passes without Aave V2 reserve tracking.
                 # Unchanged history never reaches the checkpoint compatibility check.
-                if aave_checked is not None and dates_checked is not None:
+                if None not in (aave_checked, dates_checked, wrapped_checked):
                     return
 
                 needs_rebuild = aave_checked is None and write_cursor.execute(
@@ -1013,6 +1015,26 @@ class DBHandler:
                     value=str(COST_BASIS_CALCULATION_VERSION),
                 )
 
+            if wrapped_checked is None:
+                # The old rules could reprice principal even with no checkpoint to invalidate.
+                if not needs_rebuild:
+                    needs_rebuild = write_cursor.execute(
+                        'SELECT 1 FROM history_events h '
+                        'JOIN chain_events_info c USING(identifier) WHERE h.subtype IN (?, ?) OR '
+                        '(c.counterparty IN (?, ?) AND h.subtype IN (?, ?)) LIMIT 1',
+                        (
+                            HistoryEventSubType.RECEIVE_WRAPPED.serialize(),
+                            HistoryEventSubType.RETURN_WRAPPED.serialize(),
+                            CPT_WETH, CPT_AAVE_V2,
+                            HistoryEventSubType.DEPOSIT_FOR_WRAPPED.serialize(),
+                            HistoryEventSubType.REDEEM_WRAPPED.serialize(),
+                        ),
+                    ).fetchone() is not None
+                self.set_static_cache(
+                    write_cursor=write_cursor,
+                    name=DBCacheStatic.WRAPPED_CONVERSIONS_MIGRATION_TS,
+                    value=ts_now(),
+                )
             if needs_rebuild:
                 self.wipe_cost_basis(write_cursor)
             if aave_checked is None:
@@ -1261,6 +1283,7 @@ class DBHandler:
                 DBCacheStatic.LAST_AAVE_V3_ASSETS_UPDATE,
                 DBCacheStatic.AAVE_V2_SUPPLY_MIGRATION_TS,
                 DBCacheStatic.LOT_DATES_MIGRATION_TS,
+                DBCacheStatic.WRAPPED_CONVERSIONS_MIGRATION_TS,
                 DBCacheStatic.LAST_DELETE_PAST_CALENDAR_EVENTS,
                 DBCacheStatic.LAST_CREATE_REMINDER_CHECK_TS,
                 DBCacheStatic.LAST_GRAPH_DELEGATIONS_CHECK_TS,

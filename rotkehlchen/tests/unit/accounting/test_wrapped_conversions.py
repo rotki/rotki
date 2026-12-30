@@ -17,6 +17,7 @@ from rotkehlchen.chain.evm.decoding.weth.constants import CPT_WETH
 from rotkehlchen.constants import ONE
 from rotkehlchen.constants.assets import A_3CRV, A_DAI, A_ETH, A_EUR, A_STETH, A_USDC, A_WETH
 from rotkehlchen.db.accounting_rules import DBAccountingRules
+from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.updates import RotkiDataUpdater
 from rotkehlchen.fval import FVal
@@ -26,7 +27,12 @@ from rotkehlchen.history.data_issues.types import DataIssueFilters
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.tests.fixtures.accounting import _ensure_accounting_rules, _read_rules_from_file
 from rotkehlchen.tests.fixtures.france import AUGUST, FEBRUARY, JANUARY, MARCH
-from rotkehlchen.tests.unit.test_cost_basis_materialization import _rows, _rows_by_id, _spend_row
+from rotkehlchen.tests.unit.test_cost_basis_materialization import (
+    _check_cost_basis_on_login_or_restore,
+    _rows,
+    _rows_by_id,
+    _spend_row,
+)
 from rotkehlchen.tests.unit.test_wrapped_redemptions import _default_rules
 from rotkehlchen.tests.utils.cost_basis_report import (
     add_accounting_rule,
@@ -454,3 +460,38 @@ def test_taxable_redemption_swap(database: DBHandler, method: CostBasisMethod, f
     assert FVal(rows[sale][0]) == (75 if deferred else 44 if fee else 50)
     report = query_realized_pnl(database, HistoryEventFilterQuery.make(), None)
     assert FVal(report['total_realized_pnl']) == (94 if fee and not deferred else 100)
+
+
+@pytest.mark.usefixtures('published_rules')
+@pytest.mark.parametrize('via_backup', [False, True], ids=['login', 'backup_restore'])
+def test_wrapped_upgrade_without_new_events(database: DBHandler, via_backup: bool) -> None:
+    """Old WETH sales need recalculation even when replay has no stale events to process."""
+    database.invalidate_outdated_cost_basis()
+    prices = {(A_ETH, MARCH): 125}
+    with patch(
+        'rotkehlchen.tasks.cost_basis._CostBasisPass._carry_conversion', return_value=False,
+    ):
+        *_, sale, _ = run_cost_basis(database, [
+            *make_swap_events(JANUARY, spend=(A_EUR, '100'), receive=(A_WETH, '1')),
+            *reserve_events(
+                MARCH, supply=False, protocol=CPT_WETH, asset=A_ETH, token_asset=A_WETH,
+            ),
+            *make_swap_events(AUGUST, spend=(A_ETH, '1'), receive=(A_EUR, '200')),
+        ], prices, method=CostBasisMethod.FIFO, main_currency=A_EUR)
+    assert _spend_row(database, str(sale))[1] == 75
+    with database.conn.write_ctx() as cursor:
+        cursor.execute(
+            'DELETE FROM key_value_cache WHERE name=?',
+            (DBCacheStatic.WRAPPED_CONVERSIONS_MIGRATION_TS.value,),
+        )
+        if via_backup:
+            cursor.execute('DELETE FROM cost_basis_checkpoints')
+        else:
+            cursor.execute(
+                "UPDATE cost_basis_checkpoints SET state=json_remove(state,'$.receipt_positions')",
+            )
+    _check_cost_basis_on_login_or_restore(database, via_backup)
+    run_cost_basis(database, price_map=prices)
+    assert _spend_row(database, str(sale))[1] == 100
+    database.invalidate_outdated_cost_basis()
+    assert _spend_row(database, str(sale))[1] == 100
