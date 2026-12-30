@@ -15,8 +15,6 @@ from rotkehlchen.accounting.cost_basis.canada import (
     PENDING_POOL_PRICES,
     SUPERFICIAL_LOSS,
     CanadianPoolPrices,
-    canada_pool,
-    canada_pool_filter,
 )
 from rotkehlchen.accounting.cost_basis.disposals import (
     HoldingPeriod,
@@ -62,7 +60,12 @@ from rotkehlchen.accounting.cost_basis.pnl import (
     resolve_cost_basis_row_rule,
     with_pnl_timestamp_bounds,
 )
-from rotkehlchen.accounting.cost_basis.pools import pool_filter, pool_key_for
+from rotkehlchen.accounting.cost_basis.pools import (
+    owner_pool,
+    owner_pool_filter,
+    pool_filter,
+    pool_key_for,
+)
 from rotkehlchen.accounting.cost_basis.price_impact import PnlPriceDependencies
 from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
 from rotkehlchen.accounting.cost_basis.swap_lookahead import event_buckets
@@ -1510,7 +1513,7 @@ def _acb_pool_query(
         method: CostBasisMethod,
 ) -> tuple[str, tuple[Any, ...]]:
     condition, bindings = (
-        canada_pool_filter(pool) if method == CostBasisMethod.CANADA else pool_filter(pool)
+        owner_pool_filter(pool) if method == CostBasisMethod.CANADA else pool_filter(pool)
     )
     query = (
         'SELECT id, direction, event_identifier, lots_consumed_json, basis_source, timestamp, '
@@ -1624,7 +1627,7 @@ def _load_lot_lineage(
     buckets = _BucketSet()
 
     pool_key = (
-        canada_pool if settings.cost_basis_method == CostBasisMethod.CANADA
+        owner_pool if settings.cost_basis_method == CostBasisMethod.CANADA
         else pool_key_for(settings.wallet_based_cost_tracking)
     )
     while pending.acb_spends or pending.consumed_lot_event_ids or pending.acb_source_event_ids:
