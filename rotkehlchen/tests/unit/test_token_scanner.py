@@ -166,7 +166,7 @@ def test_scanner_learns_only_on_executing_node(
     ContractLogicError('execution reverted'), requests.ReadTimeout(),
     requests.ConnectionError('unreachable'),
     requests.HTTPError(response=MagicMock(status_code=429)),
-    ValueError('rate limit exceeded'), b'bad', _zeros(459),
+    ValueError('rate limit exceeded'), b'bad', pytest.param(_zeros(459), id='short-response'),
 ])
 def test_scanner_other_errors_do_not_reduce_limits(
         ethereum_inquirer: EthereumInquirer,

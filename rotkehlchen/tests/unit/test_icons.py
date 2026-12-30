@@ -74,8 +74,8 @@ def test_valid_raster_icons(filename: str) -> None:
 
 @pytest.mark.parametrize(('data', 'suffix', 'message'), [
     (b'<svg/>', '.png', 'Invalid PNG'),
-    (PNG[:-20], '.png', 'Invalid PNG'),
-    (PNG, '.jpeg', 'Invalid JPEG'),
+    pytest.param(PNG[:-20], '.png', 'Invalid PNG', id='truncated-png'),
+    pytest.param(PNG, '.jpeg', 'Invalid JPEG', id='png-as-jpeg'),
     (b'\x89PNG\r\n\x1a\nicon', '.png', 'Invalid PNG'),
     (b'<?xml version="1.0"?><html/>', '.svg', 'Invalid SVG'),
     (b'<svg>', '.svg', 'Invalid SVG'),
