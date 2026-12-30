@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 
 
 def _default_rules(database: DBHandler, protocol: str) -> None:
-    """The published share and principal rules for each protocol."""
+    """Synthetic defaults. WETH and Aave V2 also publish protocol-specific burns."""
     for kind, subtype, treatment in (
         (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED, True),
         (HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED, False),
@@ -137,7 +137,7 @@ def test_pendle_principal_return(database: DBHandler, case: str, method: CostBas
     if case == 'override':
         _add_rule(
             database, HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED,
-            counterparty=CPT_PENDLE, taxable=False, count_cost_basis_pnl=False,
+            counterparty=CPT_PENDLE, taxable=False, count_cost_basis_pnl=True,
             event_ids=[ids[3]],
         )
         run_cost_basis(database, price_map=prices)
@@ -272,7 +272,9 @@ def test_redemption_rule_precedence(database: DBHandler, protocol: str, change: 
             rule=BaseEventSettings(
                 taxable=change == 'taxable swap',
                 count_entire_amount_spend=False,
-                count_cost_basis_pnl=change in ('changed flag', 'taxable swap'),
+                count_cost_basis_pnl=change in (
+                    'changed flag', 'outgoing override', 'taxable swap',
+                ),
                 accounting_treatment=(
                     TxAccountingTreatment.SWAP if change == 'taxable swap' else None
                 ),
@@ -335,6 +337,9 @@ def test_unmatched_redemption(database: DBHandler, protocol: str, change: str) -
     rows = _rows_by_id(database, 'basis_source, basis_per_unit')
     if change == 'ignored':
         assert ids[3] not in rows and ids[4] not in rows
+    elif change == 'two outputs' and protocol == CPT_CURVE:
+        # A complete Curve exit transfers basis, but needs both prices for the allocation.
+        assert ids[4] not in rows and ids[5] not in rows
     else:
         assert rows[ids[-2]] == ('price_oracle', '3')
 
@@ -399,7 +404,7 @@ def test_distinct_redemptions_in_transaction(
         },
     )
     rows = _rows_by_id(database, 'basis_source, basis_per_unit, lot_created_id')
-    if other_protocol in ('example-vault', None):
+    if other_protocol == 'example-vault':
         assert rows[ids[5]][:2] == ('price_oracle', '3')
         assert _spend_row(database, str(ids[-1]))[1:] == (10, 30, 0)
     else:

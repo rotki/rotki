@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import pytest
 
-from rotkehlchen.accounting.cost_basis.canada_aave import AAVE_V2_CLAIM
+from rotkehlchen.accounting.cost_basis.claims import CLAIM_PREFIX
 from rotkehlchen.accounting.cost_basis.export import export_pnl_report
 from rotkehlchen.accounting.cost_basis.pnl import query_events_cost_basis, query_realized_pnl
 from rotkehlchen.accounting.cost_basis.price_impact import PnlPriceDependencies
@@ -33,6 +33,7 @@ from rotkehlchen.tests.utils.cost_basis_report import (
 )
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
+from rotkehlchen.tests.utils.wrapped import ADAI, AWETH, reserve_events as _reserve_events
 from rotkehlchen.types import CostBasisMethod, Timestamp, TimestampMS
 
 if TYPE_CHECKING:
@@ -40,10 +41,7 @@ if TYPE_CHECKING:
 
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.history.events.structures.evm_event import EvmEvent
-    from rotkehlchen.types import EVMTxHash
 
-ADAI: Final = Asset('eip155:1/erc20:0x028171bCA77440897B824Ca71D1c56caC55b68A3')
-AWETH: Final = Asset('eip155:1/erc20:0x030bA81f1c18d280636F32af80b9AAd02Cf0854e')
 CAD: Final = Asset('CAD')
 SALE: Final = Timestamp(1711987200)  # April 1 2024, noon in Toronto
 PURCHASE: Final = Timestamp(SALE - 90 * 86400)
@@ -76,38 +74,6 @@ def redemption_rules(database: DBHandler) -> None:
             database, HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED, protocol,
             taxable=False, count_cost_basis_pnl=False,
         )
-
-
-def _reserve_events(
-        timestamp: Timestamp,
-        *,
-        supply: bool,
-        amount: str = '1',
-        paired: bool = True,
-        second_wallet: bool = False,
-        asset: Asset = A_WETH,
-        token_asset: Asset = AWETH,
-        tx_ref: EVMTxHash | None = None,
-        sequence_start: int = 0,
-) -> list[EvmEvent]:
-    account = TEST_ADDR2 if second_wallet else TEST_ADDR1
-    tx = tx_ref or make_evm_tx_hash()
-    cash = make_evm_event(
-        timestamp, HistoryEventType.DEPOSIT if supply else HistoryEventType.WITHDRAWAL, amount,
-        HistoryEventSubType.DEPOSIT_FOR_WRAPPED if supply else HistoryEventSubType.REDEEM_WRAPPED,
-        asset=asset, counterparty=CPT_AAVE_V2, tx_ref=tx, location_label=account,
-        sequence_index=sequence_start + int(paired and not supply),
-    )
-    if not paired:
-        return [cash]
-
-    token = make_evm_event(
-        timestamp, HistoryEventType.RECEIVE if supply else HistoryEventType.SPEND, amount,
-        HistoryEventSubType.RECEIVE_WRAPPED if supply else HistoryEventSubType.RETURN_WRAPPED,
-        asset=token_asset, counterparty=CPT_AAVE_V2, tx_ref=tx, location_label=account,
-        sequence_index=sequence_start + int(supply),
-    )
-    return [cash, token] if supply else [token, cash]
 
 
 def _wallet_supplies(second_wallet: bool = True) -> list[EvmEvent]:
@@ -208,10 +174,10 @@ def test_canada_grouped_redemptions(database: DBHandler, protocol: str, group: s
     assert status['ready'] is True
     first, sale = ids[first_index], ids[-2]
     rows = query_events_cost_basis(database, [first, sale])['entries']
-    assert rows[str(first)][0]['realized_pnl'] == ('-24' if group == 'override' else '-40')
+    assert rows[str(first)][0]['realized_pnl'] == '-40'
     sold = rows[str(sale)][0]
-    assert sold['basis_removed'] == ('126' if group == 'override' else '100')
-    assert sold['realized_pnl'] == ('74' if group == 'override' else '100')
+    assert sold['basis_removed'] == '100'
+    assert sold['realized_pnl'] == '100'
 
 
 @pytest.mark.parametrize('case', [
@@ -585,7 +551,7 @@ def test_canada_replay_legacy_reserve(database: DBHandler) -> None:
     with database.user_write() as cursor:
         cursor.execute(
             'UPDATE cost_basis_checkpoints SET '
-            "state=json_remove(state, '$.canada.aave_v2_positions')",
+            "state=json_remove(state, '$.receipt_positions')",
         )
         assert cursor.rowcount > 0
     _, receipt, sale, _ = run_cost_basis(database, [
@@ -688,7 +654,7 @@ def test_canada_token_debit(
 
 @pytest.mark.parametrize('override', ['deposit', 'burn', 'withdrawal'])
 def test_canada_reserve_override(database: DBHandler, override: str) -> None:
-    """An explicit rule on either leg prevents automatic redemption of the same tokens."""
+    """Only a change in effective settings reprices the mint or redemption."""
     prices = {(A_WETH, SUPPLY): 110, (AWETH, SUPPLY): 110, (A_WETH, RETURN): 125}
     _, _, deposit, mint, burn, withdrawal, *_ = run_cost_basis(database, [
         *make_swap_events(PURCHASE, spend=(CAD, '100'), receive=(A_WETH, '1')),
@@ -711,7 +677,7 @@ def test_canada_reserve_override(database: DBHandler, override: str) -> None:
     rows = query_events_cost_basis(database, [mint, withdrawal])['entries']
     received = rows[str(mint if override == 'deposit' else withdrawal)]
     assert len(received) == 1
-    assert received[0]['basis_source'] == 'price_oracle'
+    assert received[0]['basis_source'] == ('transfer_in' if override == 'burn' else 'price_oracle')
     assert query_pnl_report_open_issue_ids(database, HistoryEventFilterQuery.make()) == set()
 
 
@@ -836,7 +802,7 @@ def test_canada_override_interest(
     assert rows[str(last)][0]['basis_removed'] == '100'
     assert rows[str(last)][0]['realized_pnl'] == '100'
     assert FVal(rows[str(sale)][0]['basis_removed']).is_close(
-        '125' if override is None or interest_only else '150', max_diff='1e-70',
+        '150' if override == 'withdrawal' and not interest_only else '125', max_diff='1e-70',
     )
     income = query_realized_pnl(database, HistoryEventFilterQuery.make(
         identifiers=[receipt],
@@ -1068,7 +1034,7 @@ def test_canada_supply_order(
         ], prices)
         with database.conn.read_ctx() as cursor:
             positions = json.loads(cursor.execute(
-                "SELECT json_extract(state, '$.canada.aave_v2_positions') "
+                "SELECT json_extract(state, '$.receipt_positions') "
                 'FROM cost_basis_checkpoints ORDER BY timestamp DESC LIMIT 1',
             ).fetchone()[0])
         assert [(reserve[1], claim[1], amount, supplied) for (
@@ -1455,7 +1421,7 @@ def test_canada_batch_override(database: DBHandler, scope: str, batched: bool) -
     ), prices)
     assert query_pnl_report_open_issue_ids(database, HistoryEventFilterQuery.make()) == set()
     sold = query_events_cost_basis(database, [sale])['entries'][str(sale)][0]
-    assert sold['basis_removed'] == {'default': '100', 'event': '112.5', 'protocol': '125'}[scope]
+    assert sold['basis_removed'] == {'default': '100', 'event': '100', 'protocol': '125'}[scope]
 
 
 @pytest.mark.parametrize('treatment', [
@@ -2130,7 +2096,10 @@ def test_canada_implicit_claim_checkpoint(database: DBHandler, legacy: bool) -> 
             'SELECT timestamp, state FROM cost_basis_checkpoints ORDER BY timestamp DESC LIMIT 1',
         ).fetchone()
         state = json.loads(raw)
-        claim, = (lots for bucket, lots in state['buckets'] if bucket[2] == AAVE_V2_CLAIM)
+        claim, = (
+            lots for bucket, lots in state['buckets']
+            if bucket[2] == f'{CLAIM_PREFIX}{CPT_AAVE_V2}'
+        )
         assert claim.pop('acb_sources') == [deposit]
         if legacy:
             cursor.execute(

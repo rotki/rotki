@@ -26,14 +26,11 @@ from rotkehlchen.history.events.structures.evm_event import LP_OPERATION_EXTRA_D
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.tests.fixtures.france import (
     A3CRV,
-    ADAI,
     AUGUST,
-    AWETH,
     FEBRUARY,
     JANUARY,
     MARCH,
     NEXT_YEAR,
-    reserve_events,
 )
 from rotkehlchen.tests.utils.cost_basis_report import (
     add_accounting_rule,
@@ -43,6 +40,7 @@ from rotkehlchen.tests.utils.cost_basis_report import (
 )
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
+from rotkehlchen.tests.utils.wrapped import ADAI, AWETH, reserve_events
 from rotkehlchen.types import Timestamp
 
 if TYPE_CHECKING:
@@ -152,14 +150,20 @@ def test_french_taxable_return(
         )
         run_cost_basis(database, price_map=prices)
     rows = query_events_cost_basis(database, [receipt, sale])['entries']
-    assert query_realized_pnl(database, HistoryEventFilterQuery.make(
-        identifiers=[receipt],
-    ), None)['total_realized_pnl'] == income
-    assert FVal(rows[str(sale)][0]['basis_removed']) == 100 + FVal(income)
-    assert FVal(rows[str(sale)][0]['realized_pnl']) == 100 - FVal(income)
     report = query_realized_pnl(database, HistoryEventFilterQuery.make(), None)
-    assert report['total_realized_pnl'] == '100'
-    assert report['report_readiness']['ready'] is True
+    if burned != amount:
+        assert str(receipt) not in rows
+        assert 'incomplete_swap' in report['report_readiness']['open_issues_by_kind']
+        assert rows[str(sale)][0]['portfolio_value'] == '400'
+        assert rows[str(sale)][0]['basis_removed'] == '50'
+    else:
+        assert query_realized_pnl(database, HistoryEventFilterQuery.make(
+            identifiers=[receipt],
+        ), None)['total_realized_pnl'] == income
+        assert FVal(rows[str(sale)][0]['basis_removed']) == 100 + FVal(income)
+        assert FVal(rows[str(sale)][0]['realized_pnl']) == 100 - FVal(income)
+        assert report['total_realized_pnl'] == '100'
+        assert report['report_readiness']['ready'] is True
     export = export_pnl_report(
         database=database,
         filter_query=HistoryEventFilterQuery.make(),
@@ -172,7 +176,9 @@ def test_french_taxable_return(
             amounts = [
                 row['amount'] for row in csv.DictReader(file) if row['event_id'] == str(receipt)
             ]
-        if path.name.startswith('pnl_events'):
+        if burned != amount:
+            assert amounts == []
+        elif path.name.startswith('pnl_events'):
             assert amounts == ([] if amount == '1' else ['0.0001'])
         else:
             assert amounts == ['1']
@@ -962,20 +968,19 @@ def test_french_supply_order(
             *make_swap_events(JANUARY, spend=(A_EUR, '100'), receive=(A_WETH, '1')),
             *legs,
         ], prices)
-        if layout in ('ambiguous', 'intervening', 'payers', 'recipients'):
-            conflicts = ids[2:]
-            if layout == 'intervening':
-                unrelated = conflicts.pop(1)
-                row = query_events_cost_basis(database, [unrelated])['entries'][str(unrelated)][0]
-                assert row['basis_per_unit'] == '1'
-            _assert_french_unresolved(database, conflicts)
+        if layout == 'intervening':
+            unrelated = ids[3]
+            row = query_events_cost_basis(database, [unrelated])['entries'][str(unrelated)][0]
+            assert row['basis_per_unit'] == '1'
+        if layout in ('ambiguous', 'payers', 'recipients'):
+            _assert_french_unresolved(database, ids[2:])
             return
         minted = ids[2 + legs.index(mint)]
         _, payout = run_cost_basis(database, reserve_events(
             MARCH, supply=False, second_wallet=True, amount='1.2',
         ), prices)
     row = query_events_cost_basis(database, [minted])['entries'][str(minted)][0]
-    matched = layout in ('earlier', 'interleaved')
+    matched = layout in ('earlier', 'interleaved', 'intervening')
     assert row['basis_per_unit'] == ('100' if matched else '111')
     income = query_realized_pnl(database, HistoryEventFilterQuery.make(
         identifiers=[payout],

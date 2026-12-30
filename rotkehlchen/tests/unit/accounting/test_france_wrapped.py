@@ -29,14 +29,11 @@ from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.tests.fixtures.france import (
     A3CRV,
-    ADAI,
     AUGUST,
-    AWETH,
     FEBRUARY,
     JANUARY,
     MARCH,
     NEXT_YEAR,
-    reserve_events,
 )
 from rotkehlchen.tests.utils.cost_basis_report import (
     add_accounting_rule,
@@ -46,6 +43,7 @@ from rotkehlchen.tests.utils.cost_basis_report import (
 )
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_evm_address, make_evm_tx_hash
+from rotkehlchen.tests.utils.wrapped import ADAI, AWETH, reserve_events
 from rotkehlchen.types import ChainID, Timestamp, TokenKind
 
 if TYPE_CHECKING:
@@ -98,6 +96,13 @@ def test_french_paired_redemption(
             *make_swap_events(AUGUST, spend=(underlying, returned), receive=(A_EUR, '200')),
         ], {(underlying, MARCH): quote})
     rows = query_events_cost_basis(database, [receipt, sale])['entries']
+    if burned != returned:
+        assert str(receipt) not in rows
+        assert rows[str(sale)][0]['basis_removed'] is None
+        assert 'incomplete_swap' in query_realized_pnl(
+            database, HistoryEventFilterQuery.make(), None,
+        )['report_readiness']['open_issues_by_kind']
+        return
     disposal = rows[str(sale)][0]
     earned = returned != '1'
     unpriced = earned and quote is None
@@ -380,7 +385,7 @@ def test_french_reserve_override(
     assert sold['basis_removed'] == sold['realized_pnl'] == '100'
     received = rows[str(mint if override == 'deposit' else withdrawal)]
     assert len(received) == 1
-    if protocol == CPT_WETH:
+    if protocol == CPT_WETH or override == 'burn':
         assert received[0]['basis_source'] == 'transfer_in'
     else:
         assert received[0]['basis_source'] == 'price_oracle'
@@ -394,7 +399,7 @@ def test_french_reserve_override(
     with export.paths[0].open(encoding='utf-8') as file:
         leg_id = mint if override == 'deposit' else withdrawal
         row, = (r for r in csv.DictReader(file) if r['event_id'] == str(leg_id))
-    if protocol == CPT_WETH:
+    if protocol == CPT_WETH or override == 'burn':
         assert row['total_basis_eur'] == row['basis_per_unit_eur'] == '100'
     else:
         assert row['total_basis_eur'] == '0'

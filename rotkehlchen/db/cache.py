@@ -116,6 +116,8 @@ class DBCacheStatic(Enum):
     AAVE_V2_SUPPLY_MIGRATION_TS: Final = 'aave_v2_supply_split_migration_ts'
     # When existing receipts were checked for missing acquisition-date provenance.
     LOT_DATES_MIGRATION_TS: Final = 'transfer_lot_dates_migration_ts'
+    # When existing history was checked for wrapped conversions priced as purchases.
+    WRAPPED_CONVERSIONS_MIGRATION_TS: Final = 'wrapped_conversions_migration_ts'
     # Serialized `single_exchange_labels` map used during the last cost basis pass.
     # A change forces a full rebuild so previously merged or split NULL-labeled exchange rows
     # stay equivalent to a cold rebuild.
