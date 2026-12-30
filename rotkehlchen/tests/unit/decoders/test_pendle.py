@@ -14,10 +14,12 @@ from rotkehlchen.chain.ethereum.modules.pendle.constants import (
 from rotkehlchen.chain.ethereum.modules.pendle.decoder import PendleDecoder
 from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V3
+from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
 from rotkehlchen.chain.evm.decoding.pendle.constants import (
     CPT_PENDLE,
     PENDLE_ROUTER_ADDRESS,
     REDEEM_INTEREST_TOPIC,
+    REDEEM_PT_YT_TO_TOKEN_TOPIC,
     REDEEM_SY_TO_TOKEN_TOPIC,
     REDEEM_TOPIC,
 )
@@ -1568,3 +1570,58 @@ def test_sy_redeem(
         assert [event.event_subtype for event in events[-2:]] == [
             HistoryEventSubType.RETURN_WRAPPED, HistoryEventSubType.REDEEM_WRAPPED,
         ]
+
+
+@pytest.mark.parametrize('matching_burn', [True, False])
+def test_mature_pt_redemption(
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        matching_burn: bool,
+) -> None:
+    """Replay the PT-only rsENA redemption on 27 September 2024 without a prior Pendle buy."""
+    assert isinstance(decoder := ethereum_transaction_decoder.decoders['Pendle'], PendleDecoder)
+    wallet = string_to_evm_address('0x33ff46b58433C402a763CE3A297FF29A4bb7eAd9')
+    tx = make_ethereum_transaction(tx_hash=deserialize_evm_tx_hash(
+        '0xcf84a970cf2fd5c206fe08b941bd1fe802c8a39f11359962b7b0cd093afac505',
+    ))
+    pt, yt, underlying = (
+        get_or_create_evm_token(
+            userdb=decoder.base.database, chain_id=ChainID.ETHEREUM,
+            evm_address=string_to_evm_address(address), symbol=symbol, name=symbol, decimals=18,
+        ) for address, symbol in (
+            ('0x74fd29B63766E9D05Ed9D1181a365522d096ED6F', 'PT-rsENA-26SEP2024'),
+            ('0x4F214344569653eb3F6b32a094df883FB9A80fB3', 'YT-rsENA-26SEP2024'),
+            ('0xc65433845ecD16688eda196497FA9130d6C47Bd8', 'rsENA'),
+        )
+    )
+    assert pt.protocol is None
+    raw_amount = (353894881171764600103).to_bytes(32)
+    burn = EvmTxReceiptLog(
+        log_index=218, address=pt.evm_address,
+        topics=[ERC20_OR_ERC721_TRANSFER, address_to_bytes32(yt.evm_address), bytes(32)],
+        data=raw_amount if matching_burn else (1).to_bytes(32),
+    )
+    redemption = EvmTxReceiptLog(
+        log_index=225, address=PENDLE_ROUTER_ADDRESS,
+        topics=[
+            REDEEM_PT_YT_TO_TOKEN_TOPIC, address_to_bytes32(wallet),
+            address_to_bytes32(underlying.evm_address), address_to_bytes32(yt.evm_address),
+        ],
+        data=address_to_bytes32(wallet) + raw_amount * 3,
+    )
+    spend = make_ethereum_event(
+        index=217, tx_ref=tx.tx_hash, location_label=wallet, asset=pt,
+        event_type=HistoryEventType.SPEND, address=yt.evm_address,
+    )
+    payout = make_ethereum_event(
+        index=223, tx_ref=tx.tx_hash, location_label=wallet, asset=underlying,
+        event_type=HistoryEventType.RECEIVE,
+        address=string_to_evm_address('0x64046776c9C856fDc5c39c6EBa101adC8E18291f'),
+    )
+    spend.amount = payout.amount = FVal('353.894881171764600103')
+    decoder._decode_pendle_events(DecoderContext(
+        tx_log=redemption, transaction=tx, action_items=[], all_logs=[burn, redemption],
+        decoded_events=[spend, payout],
+    ))
+    assert spend.event_subtype == HistoryEventSubType.RETURN_WRAPPED
+    assert payout.event_subtype == HistoryEventSubType.REDEEM_WRAPPED
+    assert pt.resolve_to_evm_token().protocol == (CPT_PENDLE if matching_burn else None)
