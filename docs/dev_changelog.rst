@@ -81,6 +81,18 @@ A missing exchange rate for a purchase or its fee leaves the portfolio contribut
 and the acquisition CSV basis fields blank. A saved bridge link that conflicts with its
 recorded route raises a missing cost basis issue for French reports.
 
+United Kingdom cost basis
+-------------------------
+
+``PUT /api/1/settings`` now accepts ``uk`` for ``cost_basis_method``. FIFO remains the
+default. User DB v54 accepts ``uk`` in ``event_cost_basis.method``. Clients reading
+cost basis, realized PnL or CSV exports can see lots acquired after a disposal.
+A change to history can invalidate the preceding 30 UK calendar days.
+For UK disposals, ``basis_remaining`` includes the Section 104 cost of principal
+the owner retains while staking. Fork snapshots use the actual holdings at the fork.
+UK summaries and exports use owner-wide tracking without a tax-free period or a
+short-term and long-term split. Saved preferences are unchanged.
+
 EVM RPC timeout recovery
 ------------------------
 
