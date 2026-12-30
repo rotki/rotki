@@ -14,6 +14,14 @@ from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 from weakref import WeakKeyDictionary
 
+from rpds import HashTrieMap
+from xxhash import xxh3_128_intdigest
+
+from rotkehlchen.accounting.cost_basis.french_bridges import (
+    FrenchBridgeIndex,
+    bridge_route_matches_events,
+    french_bridge_pairs,
+)
 from rotkehlchen.accounting.cost_basis.lots import (
     BasisSource,
     ConsumedLot,
@@ -48,14 +56,15 @@ from rotkehlchen.tasks.events import (
     get_match_compatible_assets,
 )
 from rotkehlchen.tasks.historical_balances import Bucket, get_single_exchange_labels
-from rotkehlchen.types import Timestamp, TimestampMS
+from rotkehlchen.types import CostBasisMethod, Timestamp, TimestampMS
 from rotkehlchen.utils.misc import ts_ms_to_sec
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterator, Mapping, Sequence
     from contextlib import AbstractContextManager
     from typing import Protocol
 
+    from rotkehlchen.accounting.cost_basis.aave import AaveV2Claims
     from rotkehlchen.accounting.cost_basis.lots import BucketLots
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBConnection, DBCursor
@@ -194,6 +203,7 @@ class AssetMovementMatch:
     endpoint_buckets: Mapping[int, Bucket]
     is_cross_asset: bool
     transit_bucket: Bucket
+    transit_asset: str
     signature: str
 
     def transit_amount_for_out(self, out_event_id: int) -> FVal:
@@ -208,11 +218,57 @@ class AssetMovementMatch:
 
 
 @dataclass(frozen=True, slots=True)
+class _MatchBatch:
+    """Immutable French match history. A pass can stop at the last pre-checkpoint batch."""
+    entries: tuple[AssetMovementMatch, ...]
+    previous: _MatchBatch | None
+    count: int
+    min_ts: TimestampMS
+    max_ts: TimestampMS
+    fingerprint: int
+
+    @classmethod
+    def append(
+            cls,
+            entries: tuple[AssetMovementMatch, ...],
+            previous: _MatchBatch | None = None,
+    ) -> _MatchBatch:
+        # Signatures include all endpoint IDs and are unique. Combining their checksums
+        # independently of import order gives a cold rebuild the same compact snapshot.
+        fingerprint = 0 if previous is None else previous.fingerprint
+        earliest, latest = entries[0].min_ts, entries[0].max_ts
+        for match in entries:
+            fingerprint ^= xxh3_128_intdigest(match.signature.encode())
+            earliest, latest = min(earliest, match.min_ts), max(latest, match.max_ts)
+        return cls(
+            entries=entries, previous=previous, fingerprint=fingerprint,
+            count=len(entries) + (0 if previous is None else previous.count),
+            min_ts=earliest if previous is None else min(earliest, previous.min_ts),
+            max_ts=latest if previous is None else max(latest, previous.max_ts),
+        )
+
+    def __len__(self) -> int:
+        return self.count
+
+    def __iter__(self) -> Iterator[AssetMovementMatch]:
+        return self.since(0)
+
+    def since(self, timestamp: int) -> Iterator[AssetMovementMatch]:
+        batch: _MatchBatch | None = self
+        while batch is not None and batch.max_ts >= timestamp:
+            yield from batch.entries
+            batch = batch.previous
+
+
+@dataclass(frozen=True, slots=True)
 class AssetMovementMatches:
     """Validated matches loaded for a cost-basis pass, with snapshot and checkpoint helpers."""
 
     by_event_id: Mapping[int, AssetMovementMatch]
-    unique: tuple[AssetMovementMatch, ...]
+    unique: tuple[AssetMovementMatch, ...] | _MatchBatch
+    conflicting_receipts: frozenset[int] = frozenset()
+    appended_to: str | None = None
+    appended_from: TimestampMS | None = None
 
     @classmethod
     def empty(cls) -> AssetMovementMatches:
@@ -221,15 +277,63 @@ class AssetMovementMatches:
     def get(self, event_id: int) -> AssetMovementMatch | None:
         return self.by_event_id.get(event_id)
 
+    def update_bridges(
+            self,
+            candidates: Sequence[int],
+            additions: AssetMovementMatches,
+            previous_snapshot: str,
+    ) -> tuple[AssetMovementMatches, str]:
+        """Replace only affected pairs. A newly ambiguous ID can remove an earlier match."""
+        replaced = {
+            match.match_key for event_id in candidates
+            if (match := self.by_event_id.get(event_id)) is not None
+        }
+        if not replaced and not additions.unique and not additions.conflicting_receipts:
+            return self, previous_snapshot
+
+        # Readers can still be applying the previous pass. Share unchanged branches
+        # of the endpoint map and the previous batches without mutating either.
+        by_event_id = HashTrieMap.convert(self.by_event_id)
+        conflicts = self.conflicting_receipts | additions.conflicting_receipts
+        assert isinstance(additions.unique, tuple)
+        entries = additions.unique
+        previous = self.unique if isinstance(self.unique, _MatchBatch) else None
+        if replaced:
+            for event_id in candidates:
+                by_event_id = by_event_id.discard(event_id)
+            entries += tuple(m for m in self.unique if m.match_key not in replaced)
+            previous = None
+
+        result = AssetMovementMatches(
+            by_event_id=by_event_id.update(additions.by_event_id),
+            unique=_MatchBatch.append(entries, previous) if entries else previous or (),
+            conflicting_receipts=conflicts,
+            appended_to=None if replaced else previous_snapshot,
+            appended_from=min((m.min_ts for m in additions.unique), default=None),
+        )
+        return result, result.serialized_snapshot()
+
+    def since(self, timestamp: int) -> Iterator[AssetMovementMatch]:
+        if isinstance(self.unique, _MatchBatch):
+            return self.unique.since(timestamp)
+        return iter(self.unique)
+
     def _snapshot(self) -> dict[str, int]:
+        if isinstance(self.unique, _MatchBatch):
+            # For a cold edit or deletion we conservatively replay from the first match.
+            key = f'france:{len(self.unique)}:{self.unique.fingerprint:032x}'
+            return {key: self.unique.min_ts}
         return {match.signature: int(match.min_ts) for match in self.unique}
 
     def serialized_snapshot(self) -> str:
-        """JSON mapping each validated match signature to its earliest leg timestamp."""
+        """Map each signature or French portfolio fingerprint to its earliest leg timestamp."""
         return json.dumps(self._snapshot(), separators=(',', ':'))
 
     def earliest_changed_ts(self, raw_stored_snapshot: str | None) -> TimestampMS | None:
-        """Earliest `min_ts` among matches added, removed, or changed since `raw_stored_snapshot`."""  # noqa: E501
+        """Return a safe replay boundary for changes since the materialized snapshot."""
+        if self.appended_to is not None and raw_stored_snapshot == self.appended_to:
+            return self.appended_from
+
         stored: dict[str, int] = (
             {} if raw_stored_snapshot is None else json.loads(raw_stored_snapshot)
         )
@@ -256,7 +360,7 @@ class AssetMovementMatches:
         """
         expected_transit_buckets: set[Bucket] = set()
         split_min_ts: TimestampMS | None = None
-        for match in self.unique:
+        for match in self.since(candidate_start_ts):
             if match.min_ts < candidate_start_ts <= match.max_ts:
                 expected_transit_buckets.add(match.transit_bucket)
                 if (
@@ -279,7 +383,7 @@ class AssetMovementMatches:
             from_ts: TimestampMS,
     ) -> TimestampMS:
         """Pull `from_ts` back across any match spanning it, clamped at `start_ts`."""
-        all_match_spans = [(match.min_ts, match.max_ts) for match in self.unique]
+        all_match_spans = [(match.min_ts, match.max_ts) for match in self.since(start_ts)]
         while (spanning_min_ts := min(
             (
                 effective_min_ts for span_min_ts, span_max_ts in all_match_spans
@@ -349,8 +453,8 @@ def _normalize_leg_amounts(
         entries: Sequence[tuple[int, FVal, Asset]],
         max_ts: TimestampMS,
         collection_cache: dict[str, tuple[Asset, ...]],
-) -> tuple[list[FVal], bool] | None:
-    """Return `(normalized_amounts, is_normalized_cross_unit)` in a common unit for `entries`.
+) -> tuple[list[FVal], str | None] | None:
+    """Return the amounts and, if converted, the asset identifying their common unit.
 
     Single-leg sides and sides whose assets are all 1:1 compatible keep their raw amounts.
     Mixed-unit sides (e.g. MKR and SKY) are converted into a common unit (SKY for pre-penalty
@@ -358,11 +462,11 @@ def _normalize_leg_amounts(
     fall back to standalone treatment.
     """
     if len(entries) <= 1:
-        return [ev_amount for _ev_id, ev_amount, _asset in entries], False
+        return [ev_amount for _ev_id, ev_amount, _asset in entries], None
 
     assets = {asset for _ev_id, _amt, asset in entries}
     if _are_one_to_one_assets(assets, collection_cache):
-        return [ev_amount for _ev_id, ev_amount, _asset in entries], False
+        return [ev_amount for _ev_id, ev_amount, _asset in entries], None
 
     mkr_assets = set(_cached_collection(A_MKR, collection_cache)) | {A_MKR}
     sky_assets = set(_cached_collection(SKY_ASSET, collection_cache)) | {SKY_ASSET}
@@ -373,7 +477,7 @@ def _normalize_leg_amounts(
         return [
             ev_amount * SKY_PRE_PENALTY_RATE if asset in mkr_assets else ev_amount
             for _ev_id, ev_amount, asset in entries
-        ], True
+        ], SKY_ASSET.identifier
 
     return None
 
@@ -427,6 +531,7 @@ def _build_validated_match(
         treat_eth2_as_eth: bool,
         collection_cache: dict[str, tuple[Asset, ...]],
         single_exchange_labels: Mapping[str, str] | None = None,
+        allow_bridge_conversion: bool = False,
 ) -> AssetMovementMatch | None:
     """Validate one connected component and build its `AssetMovementMatch`, or None if invalid."""
     out_entries: list[tuple[int, FVal, Asset]] = []
@@ -482,7 +587,13 @@ def _build_validated_match(
         return None
 
     is_cross_asset = len({asset for asset, _ts in component_endpoint_assets}) > 1
-    if is_cross_asset and not _compatible_match_assets(
+    # A French bridge can convert assets. A single input and output give both
+    # quantities directly, without any exchange rate for combining unlike units.
+    conversion = allow_bridge_conversion and len(component) == 2 and all(
+        endpoints[i].event_type in (HistoryEventType.DEPOSIT, HistoryEventType.WITHDRAWAL) and
+        endpoints[i].event_subtype == HistoryEventSubType.BRIDGE for i in component
+    )
+    if is_cross_asset and not conversion and not _compatible_match_assets(
         component_endpoint_assets,
         collection_cache,
     ):
@@ -516,7 +627,7 @@ def _build_validated_match(
         collection_cache=collection_cache,
     )) is None:
         return None
-    out_weights, _is_normalized_out = normalized_out
+    out_weights, out_unit = normalized_out
     out_ids = tuple(ev_id for ev_id, _amt, _asset in out_entries)
     out_transit_amounts = {
         ev_id: weight
@@ -533,7 +644,7 @@ def _build_validated_match(
         collection_cache=collection_cache,
     )) is None:
         return None
-    in_weights, is_normalized_cross_unit = normalized_in
+    in_weights, in_unit = normalized_in
 
     in_ids = tuple(ev_id for _key, ev_id, _amt, _asset in in_entries)
     weighted_in_entries = [
@@ -543,8 +654,8 @@ def _build_validated_match(
     in_move_amounts = _compute_in_move_amounts(
         in_entries=weighted_in_entries,
         total_out_amount=total_out_amount,
-        total_in_amount=sum(in_weights, ZERO) if is_normalized_cross_unit else total_in_amount,
-        is_normalized_cross_unit=is_normalized_cross_unit,
+        total_in_amount=sum(in_weights, ZERO) if in_unit is not None else total_in_amount,
+        is_normalized_cross_unit=in_unit is not None,
     )
 
     # Encode full OUT and IN membership so adding or removing any leg changes the transit
@@ -577,6 +688,7 @@ def _build_validated_match(
         endpoint_buckets=dict(endpoint_buckets_ordered),
         is_cross_asset=is_cross_asset,
         transit_bucket=asset_movement_transit_bucket(match_key),
+        transit_asset=out_unit or out_entries[0][2].identifier,
         signature=signature,
     )
 
@@ -586,15 +698,19 @@ def load_asset_movement_matches(
         cursor: DBCursor,
         treat_eth2_as_eth: bool,
         single_exchange_labels: Mapping[str, str] | None = None,
+        bridge_candidates: tuple[int, ...] = (),
+        after_event_id: int = 0,
+        allow_bridge_conversion: bool = False,
 ) -> AssetMovementMatches:
     """Load validated exchange and bridge transfer links grouped by connected component.
 
     Symmetric exchange-to-exchange links collapse into one component, and 1-to-many / many-to-1
     matches share a single transit bucket. Components with ignored assets, ignored actions,
     untracked withdrawals, fiat assets, non-positive amounts, incompatible assets, or missing
-    opposite directions are skipped.
+    opposite directions are skipped. A French bridge can have different input and output assets.
     """
     asset_movement_entry_type = HistoryBaseEntryType.ASSET_MOVEMENT_EVENT.serialize_for_db()
+    new_links = 'l.left_event_id>? AND ' if after_event_id else ''
     raw_edges: list[tuple[int, int, int | None, int | None]] = [
         (int(left_id), int(right_id), left_type, right_type)
         for left_id, right_id, left_type, right_type in cursor.execute(
@@ -602,9 +718,11 @@ def load_asset_movement_matches(
             'FROM history_event_links l '
             'LEFT JOIN history_events le ON le.identifier = l.left_event_id '
             'LEFT JOIN history_events re ON re.identifier = l.right_event_id '
-            'WHERE l.link_type = ? OR (l.link_type = ? AND le.type = ? AND le.subtype = ? '
-            'AND re.type = ? AND re.subtype = ?)',
+            f'WHERE {new_links}(l.link_type = ? OR '
+            '(l.link_type = ? AND le.type = ? AND le.subtype = ? '
+            'AND re.type = ? AND re.subtype = ?))',
             (
+                *((after_event_id,) if after_event_id else ()),
                 HistoryEventLinkType.ASSET_MOVEMENT_MATCH.serialize_for_db(),
                 HistoryEventLinkType.BRIDGE_MATCH.serialize_for_db(),
                 HistoryEventType.DEPOSIT.serialize(), HistoryEventSubType.BRIDGE.serialize(),
@@ -612,7 +730,7 @@ def load_asset_movement_matches(
             ),
         )
     ]
-    if len(raw_edges) == 0:
+    if len(raw_edges) == 0 and len(bridge_candidates) == 0:
         return AssetMovementMatches.empty()
 
     directed_edges = {(l_id, r_id) for l_id, r_id, _lt, _rt in raw_edges}
@@ -630,12 +748,12 @@ def load_asset_movement_matches(
         adj[l_id].add(r_id)
         adj[r_id].add(l_id)
 
-    if len(adj) == 0:
+    if len(adj) == 0 and len(bridge_candidates) == 0:
         return AssetMovementMatches.empty()
 
     dbevents = DBHistoryEvents(database)
     endpoints: dict[int, HistoryBaseEntry] = {}
-    for chunk, _ in get_query_chunks(list(adj)):
+    for chunk, _ in get_query_chunks([*adj, *bridge_candidates]):
         for ev in dbevents.get_history_events_internal(
             cursor=cursor,
             filter_query=HistoryEventFilterQuery.make(
@@ -648,9 +766,15 @@ def load_asset_movement_matches(
             if ev.identifier is not None:
                 endpoints[ev.identifier] = ev
 
+    if len(bridge_candidates) != 0:
+        for source, destination in french_bridge_pairs(bridge_candidates, endpoints):
+            adj[source].add(destination)
+            adj[destination].add(source)
+
     collection_cache: dict[str, tuple[Asset, ...]] = {}
     by_event_id: dict[int, AssetMovementMatch] = {}
     unique: list[AssetMovementMatch] = []
+    conflicting_receipts: set[int] = set()
     for component in _connected_components(adj):
         if (match := _build_validated_match(
             component=component,
@@ -658,19 +782,52 @@ def load_asset_movement_matches(
             treat_eth2_as_eth=treat_eth2_as_eth,
             collection_cache=collection_cache,
             single_exchange_labels=single_exchange_labels,
+            allow_bridge_conversion=allow_bridge_conversion,
         )) is None:
             continue
+        if (
+            allow_bridge_conversion and len(component) == 2 and
+            all(endpoints[i].event_subtype == HistoryEventSubType.BRIDGE for i in component) and
+            not bridge_route_matches_events(
+                endpoints[match.out_ids[0]], endpoints[match.in_ids[0]],
+            )
+        ):
+            conflicting_receipts.add(match.in_ids[0])
+            continue
+
         unique.append(match)
         for ev_id in component:
             by_event_id[ev_id] = match
 
-    return AssetMovementMatches(by_event_id=by_event_id, unique=tuple(unique))
+    return AssetMovementMatches(by_event_id, tuple(unique), frozenset(conflicting_receipts))
 
 
 class _CachedAssetMovementMatches(NamedTuple):
     cache_key: tuple[Any, ...]
+    bridge_index: FrenchBridgeIndex | None
+    through_id: int
+    link_version: str | None
+    links: tuple[int, int, int]
     matches: AssetMovementMatches
     serialized_snapshot: str
+
+    def can_reuse_links(
+            self,
+            cursor: DBCursor,
+            link_version: str | None,
+            links: tuple[int, int, int],
+    ) -> bool:
+        """Only new, disjoint pairs preserve every previous endpoint's eligibility."""
+        if link_version != self.link_version:
+            return False
+        if links == self.links:
+            return True
+        if self.bridge_index is None or links[0] <= self.links[0]:
+            return False
+
+        return _links_fingerprint(cursor, self.through_id) == (
+            links[0] - self.links[0], links[1] - self.links[1], links[2] - self.links[2],
+        )
 
 
 _MATCH_CACHE_LOCK = threading.Lock()
@@ -688,6 +845,16 @@ def get_global_collections_revision() -> str:
     return GlobalDBHandler.get_collections_revision()
 
 
+def _links_fingerprint(cursor: DBCursor, after_id: int = 0) -> tuple[int, int, int]:
+    """Count links and their endpoints, optionally restricting both legs to new events."""
+    clause = ' AND left_event_id>? AND right_event_id>?' if after_id else ''
+    return cursor.execute(
+        'SELECT COUNT(*), COALESCE(SUM(left_event_id), 0), COALESCE(SUM(right_event_id), 0) '
+        f'FROM history_event_links WHERE link_type IN (?, ?){clause}',
+        COST_BASIS_LINK_TYPES + ((after_id, after_id) if after_id else ()),
+    ).fetchone()
+
+
 def get_or_load_asset_movement_matches(
         database: DBHandler,
         cursor: DBCursor,
@@ -696,53 +863,94 @@ def get_or_load_asset_movement_matches(
         ignored_asset_ids: set[str],
         collections_revision: str | None = None,
         single_exchange_labels: Mapping[str, str] | None = None,
+        include_french_bridges: bool = False,
 ) -> tuple[AssetMovementMatches, str]:
     """Load validated matches, reusing the cached result across passes when unchanged.
 
     Invalidation covers link writes/deletes (both via `COST_BASIS_MATCH_CACHE_VERSION` and a
-    lightweight aggregate fingerprint on `history_event_links`), endpoint edits/deletes (via
-    `COST_BASIS_MATCH_CACHE_VERSION`), match-eligibility state (`treat_eth2_as_eth`,
-    `tracked_eth_accounts`, `ignored_asset_ids`, and `ignored_actions`), and GlobalDB asset
-    collection mappings and upgrades (`collections_revision`).
+    lightweight aggregate fingerprint on `history_event_links`), endpoint edits/deletes,
+    match-eligibility state (`treat_eth2_as_eth`, `tracked_eth_accounts`, `ignored_asset_ids`,
+    and `ignored_actions`), and GlobalDB asset collection mappings and upgrades.
     """
-    cache_version = database.get_static_cache(
-        cursor=cursor,
-        name=DBCacheStatic.COST_BASIS_MATCH_CACHE_VERSION,
-    )
+    link_version = database.get_static_cache(cursor, DBCacheStatic.COST_BASIS_MATCH_CACHE_VERSION)
     ignored_actions = frozenset(
         row[0] for row in cursor.execute('SELECT identifier FROM ignored_actions')
     )
-    links_fingerprint = cursor.execute(
-        'SELECT COUNT(*), COALESCE(SUM(left_event_id), 0), COALESCE(SUM(right_event_id), 0) '
-        'FROM history_event_links WHERE link_type IN (?, ?)',
-        COST_BASIS_LINK_TYPES,
-    ).fetchone()
+    links = _links_fingerprint(cursor)
     if collections_revision is None:
         collections_revision = get_global_collections_revision()
     cache_key = (
-        cache_version,
+        include_french_bridges,
         treat_eth2_as_eth,
         frozenset(tracked_eth_accounts),
         frozenset(ignored_asset_ids),
         ignored_actions,
-        links_fingerprint,
         collections_revision,
         tuple(sorted(single_exchange_labels.items())) if single_exchange_labels else (),
     )
     with _MATCH_CACHE_LOCK:
-        if (cached := _MATCH_CACHE.get(database.conn)) is not None and cached.cache_key == cache_key:  # noqa: E501
-            return cached.matches, cached.serialized_snapshot
+        previous = cached = _MATCH_CACHE.get(database.conn)
+    if cached is not None and (
+        cached.cache_key != cache_key or not cached.can_reuse_links(cursor, link_version, links)
+    ):
+        cached = None
 
-    matches = load_asset_movement_matches(
-        database=database,
-        cursor=cursor,
-        treat_eth2_as_eth=treat_eth2_as_eth,
-        single_exchange_labels=single_exchange_labels,
-    )
-    serialized_snapshot = matches.serialized_snapshot()
+    through_id = after_id = 0
+    bridge_index = updates = None
+    bridge_candidates: tuple[int, ...] = ()
+    if include_french_bridges:
+        through_id = cursor.execute(
+            'SELECT COALESCE(MAX(identifier), 0) FROM history_events',
+        ).fetchone()[0]
+        if cached is not None and through_id < cached.through_id:
+            cached = None
+
+        if cached is not None:
+            after_id = cached.through_id
+            bridge_index = cached.bridge_index
+        if bridge_index is None:
+            bridge_index = FrenchBridgeIndex()
+        updates = bridge_index.read_updates(cursor, after_id, through_id)
+        bridge_candidates = updates.candidates()
+
+    if cached is not None and links == cached.links and len(bridge_candidates) == 0:
+        if cached.through_id == through_id:
+            return cached.matches, cached.serialized_snapshot
+        matches, serialized_snapshot = cached.matches, cached.serialized_snapshot
+    else:
+        matches = load_asset_movement_matches(
+            database=database,
+            cursor=cursor,
+            treat_eth2_as_eth=treat_eth2_as_eth,
+            single_exchange_labels=single_exchange_labels,
+            bridge_candidates=bridge_candidates,
+            after_event_id=after_id,
+            allow_bridge_conversion=include_french_bridges,
+        )
+        if cached is None:
+            if include_french_bridges and matches.unique:
+                assert isinstance(matches.unique, tuple)
+                matches = AssetMovementMatches(
+                    HashTrieMap(matches.by_event_id), _MatchBatch.append(matches.unique),
+                    matches.conflicting_receipts,
+                )
+            serialized_snapshot = matches.serialized_snapshot()
+        else:
+            matches, serialized_snapshot = cached.matches.update_bridges(
+                bridge_candidates, matches, cached.serialized_snapshot,
+            )
+
     with _MATCH_CACHE_LOCK:
+        if _MATCH_CACHE.get(database.conn) is not previous:
+            return matches, serialized_snapshot
+        if bridge_index is not None and updates is not None:
+            bridge_index.publish(updates)
         _MATCH_CACHE[database.conn] = _CachedAssetMovementMatches(
             cache_key=cache_key,
+            bridge_index=bridge_index,
+            through_id=through_id,
+            link_version=link_version,
+            links=links,
             matches=matches,
             serialized_snapshot=serialized_snapshot,
         )
@@ -791,6 +999,7 @@ def get_collections_stale_from_ts(
         database=database,
         cursor=cursor,
         treat_eth2_as_eth=settings.treat_eth2_as_eth,
+        include_french_bridges=settings.cost_basis_method == CostBasisMethod.FRANCE,
         tracked_eth_accounts=tracked_eth_accounts,
         ignored_asset_ids=ignored_asset_ids,
         collections_revision=collections_revision,
@@ -830,6 +1039,7 @@ class _MatchProgress:
     provisional_from: TimestampMS | None = None
     deferred_ins: list[DeferredMatchIn] = field(default_factory=list)
     reserved: list[ConsumedLot] = field(default_factory=list)
+    advanced: FVal = ZERO
     unallocated_out: FVal = ZERO
     # Keep uncovered quantities in sequence so a sibling cannot fill an earlier gap.
     preclaimed: deque[tuple[FVal, ConsumedLot | None, int]] = field(default_factory=deque)
@@ -861,17 +1071,14 @@ class MatchedTransferState:
             self,
             host: MatchedTransferHost,
             matches: AssetMovementMatches | None = None,
+            aave_positions: AaveV2Claims | None = None,
     ) -> None:
         self._host = host
+        self._aave_positions = aave_positions
         self._matches: AssetMovementMatches = (
             AssetMovementMatches.empty() if matches is None else matches
         )
-        # Identify each shared pool once, even when a transfer has many outgoing or incoming legs.
-        self._pooled_matches = {
-            match.match_key for match in self._matches.unique
-            if not match.is_cross_asset and
-            len({host.lots.pool_key(bucket) for bucket in match.endpoint_buckets.values()}) == 1
-        } if not host.lots.settings.wallet_based_cost_tracking else set()
+        self._pooled_matches: set[str] = set()
         self._event_positions: dict[int, int] = {}
         self._last_in_ids: dict[str, int] = {}
         self._skipped_endpoints: set[int] = set()
@@ -903,6 +1110,8 @@ class MatchedTransferState:
             self,
             events: Sequence[HistoryBaseEntry],
             standalone_matches: frozenset[str] = frozenset(),
+            start_ts: int = 0,
+            transit_assets: dict[Bucket, str] | None = None,
     ) -> None:
         """Record stream positions for legs participating in active matches."""
         self._standalone_matches = standalone_matches
@@ -918,13 +1127,24 @@ class MatchedTransferState:
             if event_id in match.in_id_set:
                 self._last_in_ids[match.match_key] = event_id
 
-        # A checkpoint can contain an empty transit bucket after an uncovered OUT. Its
-        # nominal amount still counts towards the next receipt, even with no lots to restore.
-        for match in self._matches.unique:
+        lots = self._host.lots
+        if lots.settings.wallet_based_cost_tracking:
+            return
+
+        for match in self._matches.since(start_ts):
+            # Ignored swaps can suppress a leg before we index the ordered stream.
+            if not self._skipped_endpoints.isdisjoint(match.endpoint_buckets):
+                continue
             if (
-                match.match_key in self._pooled_matches and
-                self._host.lots.has_bucket(match.transit_bucket)
+                match.is_cross_asset or
+                len({lots.pool_key(bucket) for bucket in match.endpoint_buckets.values()}) > 1
             ):
+                if transit_assets is not None:
+                    transit_assets[match.transit_bucket] = match.transit_asset
+                continue
+            self._pooled_matches.add(match.match_key)
+            # Even an empty transit bucket from an uncovered OUT counts towards the receipt.
+            if lots.has_bucket(match.transit_bucket):
                 self._progress[match.match_key].unallocated_out = sum((
                     match.transit_amount_for_out(out_id) for out_id in match.out_ids
                     if out_id not in self._event_positions
@@ -1115,10 +1335,17 @@ class MatchedTransferState:
             self._cleanup_finished_transit(match)
             return
 
+        debit = event.amount
+        if self._aave_positions is not None and state.advanced == ZERO:
+            debit, _ = self._aave_positions.debit(event, source)
         snapshots: list[int] = []
         transit_amount = match.transit_amount_for_out(event.identifier)
-        if match.match_key in self._pooled_matches:
-            moved, remaining, snapshots = state.consume_preclaimed_out(event.amount)
+        if state.advanced > ZERO:
+            # The last funding check ran immediately before this event. Any
+            # unreserved part is genuinely uncovered at the outgoing timestamp.
+            moved = state.reserved
+        elif match.match_key in self._pooled_matches:
+            moved, remaining, snapshots = state.consume_preclaimed_out(debit)
             if remaining > ZERO:
                 extra = self._fund_transit(match, source, remaining)
                 state.unallocated_out += remaining
@@ -1128,11 +1355,13 @@ class MatchedTransferState:
                     self._host.lots.add_acb_sources(transit, (event.identifier,))
                 moved.extend(extra)
         else:
+            if event.amount not in (debit, transit_amount):
+                transit_amount = transit_amount * debit / event.amount
             moved = self._host.lots.transfer(
                 source=source,
                 destination=transit,
                 asset=event.asset,
-                amount=event.amount,
+                amount=debit,
                 destination_amount=transit_amount if transit_amount != event.amount else None,
                 event=event,
             )
@@ -1191,6 +1420,16 @@ class MatchedTransferState:
             ],
         ) != 0:
             self._pending_out_ids.update(dict.fromkeys(pending_out_ids, match))
+            if (
+                self._host.lots.settings.cost_basis_method == CostBasisMethod.FRANCE and
+                event.event_subtype == HistoryEventSubType.BRIDGE and
+                match.match_key in self._pooled_matches and
+                len(match.in_ids) == len(match.out_ids) == 1 and
+                self._host.lots.amount_remaining(destination) < match.move_amount_for_in(event.identifier)  # noqa: E501
+            ):
+                # Reserving unfunded units would manufacture a zero-cost receipt
+                # before its source acquisition. Wait for the outgoing leg instead.
+                self._pooled_matches.discard(match.match_key)
             if match.match_key in self._standalone_matches:
                 self._progress[match.match_key].provisional_from = match.min_ts
             elif match.match_key not in self._pooled_matches:
@@ -1265,6 +1504,51 @@ class MatchedTransferState:
                     queue.append(nxt)
         return False
 
+    def _fund_early_bridge(self, match: AssetMovementMatch, source: Bucket) -> bool:
+        """Credit only funded units, in receipt order, before the next French valuation.
+
+        The original lots also describe the eventual OUT row. Keep the receipt pending
+        until then so a later top-up cannot change an earlier disposal or be spent twice.
+        """
+        state = self._progress[match.match_key]
+        if (
+            not match.is_cross_asset or len(match.in_ids) != 1 or len(match.out_ids) != 1 or
+            not state.deferred_ins or
+            (receipt := state.deferred_ins[0]).event.event_subtype != HistoryEventSubType.BRIDGE
+        ):
+            return False
+
+        lots = self._host.lots
+        if (
+            state.advanced == match.total_out_amount or
+            (available := lots.amount_remaining(source)) <= ZERO or
+            self._has_blocked_endpoint(match) or match.transit_bucket in self._host.blocked_buckets
+        ):
+            return True
+
+        amount = min(available, match.total_out_amount - state.advanced)
+        if self._aave_positions is not None:
+            amount, _ = self._aave_positions.debit(receipt.event, source, amount=amount)
+            if amount == ZERO:
+                return True
+
+        # Cumulative ratios leave the exact remainder for the last slice.
+        before = receipt.event.amount * state.advanced / match.total_out_amount
+        state.advanced += amount
+        after = (
+            receipt.event.amount if state.advanced == match.total_out_amount else
+            receipt.event.amount * state.advanced / match.total_out_amount
+        )
+        credited = after - before
+        state.reserved.extend(lots.transfer(
+            source=source, destination=receipt.destination, asset=Asset(source.asset),
+            amount=amount, destination_amount=credited, event=receipt.event,
+        ))
+        if self._aave_positions is not None:
+            self._aave_positions.receive(receipt.event, receipt.destination, credited)
+        state.provisional_from = match.min_ts
+        return True
+
     def maybe_defer_event(
             self,
             event: HistoryBaseEntry,
@@ -1304,9 +1588,20 @@ class MatchedTransferState:
         # A deferred conversion blocks every wallet sharing the destination asset pool.
         touched_buckets = {self._host.lots.pool_key(bucket) for bucket in touched_buckets}
         blocking_keys = set(self._deferred_group_ids.pop(event.identifier, ()))
-        for bucket in touched_buckets:
-            if (keys := self._deferred_buckets.get(bucket)) is not None:
-                blocking_keys.update(keys)
+        if self._host.lots.settings.cost_basis_method == CostBasisMethod.FRANCE:
+            # Until the source is funded, keep processing in timestamp order. Advancing
+            # a later purchase ahead of a sale would inflate both capital and holdings.
+            lots = self._host.lots
+            for out_id, match in self._pending_out_ids.items():
+                source = match.endpoint_buckets[out_id]
+                if self._fund_early_bridge(match, source):
+                    continue
+                if lots.amount_remaining(source) >= match.transit_amount_for_out(out_id):
+                    blocking_keys.add(match.match_key)
+        else:
+            for bucket in touched_buckets:
+                if (keys := self._deferred_buckets.get(bucket)) is not None:
+                    blocking_keys.update(keys)
         if len(blocking_keys) == 0:
             return False
 
@@ -1458,8 +1753,9 @@ class MatchedTransferState:
                 self._host.receive(event, destination, timestamp, is_stale, rule)
             return
 
+        state = self._progress[match.match_key]
         if self._resuming_match_key == match.match_key:
-            self._progress[match.match_key].provisional_from = match.min_ts
+            state.provisional_from = match.min_ts
         move_amount = match.move_amount_for_in(event.identifier)
         # Never stretch same-asset lots beyond `move_amount` when `event.amount > move_amount`:
         # scaling is only valid for cross-asset pairs (e.g. MKR -> SKY) or unrecorded transit
@@ -1504,7 +1800,13 @@ class MatchedTransferState:
                     basis_source=BasisSource.ZERO_COST,
                     acquisition_date_known=False,
                 )
+        elif state.advanced == move_amount:
+            moved = state.reserved
+            lot_ids, basis = transfer_basis(moved)
         else:
+            if state.advanced > ZERO:
+                dest_amount -= event.amount * state.advanced / move_amount
+                move_amount -= state.advanced
             moved, lot_ids, basis = self._host.move_lots(
                 event=event,
                 source=transit,
@@ -1512,6 +1814,14 @@ class MatchedTransferState:
                 move_amount=move_amount,
                 dest_amount=dest_amount,
                 received=event,
+            )
+            if state.advanced > ZERO:
+                early_ids, early_basis = transfer_basis(state.reserved)
+                lot_ids = list(dict.fromkeys([*early_ids, *lot_ids]))
+                basis += early_basis
+        if self._aave_positions is not None and state.advanced != match.total_out_amount:
+            self._aave_positions.receive(
+                event, destination, dest_amount if state.advanced > ZERO else None,
             )
         if event.identifier == self._last_in_ids.get(match.match_key):
             self._cleanup_finished_transit(match)

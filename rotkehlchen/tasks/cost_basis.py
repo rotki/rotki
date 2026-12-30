@@ -4528,6 +4528,7 @@ def _process_cost_basis(
             database=database,
             cursor=cursor,
             treat_eth2_as_eth=settings.treat_eth2_as_eth,
+            include_french_bridges=settings.cost_basis_method == CostBasisMethod.FRANCE,
             tracked_eth_accounts=tracked_eth_accounts,
             ignored_asset_ids=ignored_asset_ids,
             collections_revision=collections_revision,

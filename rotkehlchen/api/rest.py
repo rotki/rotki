@@ -6100,11 +6100,14 @@ class RestAPI:
                 return api_response(OkResult(True))
 
             with self.rotkehlchen.data.db.conn.write_ctx() as write_cursor:
-                write_cursor.execute(
+                if write_cursor.execute(
                     'INSERT OR IGNORE INTO history_event_link_ignores(event_id, link_type) '
                     'VALUES(?, ?)',
                     (bridge_event_identifier, HistoryEventLinkType.BRIDGE_MATCH.serialize_for_db()),  # noqa: E501
-                )
+                ).rowcount > 0:
+                    events_db.mark_french_bridge_matching_stale(
+                        write_cursor, [bridge_event_identifier],
+                    )
             return api_response(OkResult(True))
 
         bridge_event, matched_events = None, []
@@ -6233,6 +6236,7 @@ class RestAPI:
         resolution or no-match marker if the event only had that.
         """
         bridge_link_type_db = HistoryEventLinkType.BRIDGE_MATCH.serialize_for_db()
+        events_db = DBHistoryEvents(database=self.rotkehlchen.data.db)
         with self.rotkehlchen.data.db.conn.read_ctx() as cursor:
             linked_ids = defaultdict(list)
             for deposit_id, matched_id in cursor.execute(
@@ -6258,6 +6262,7 @@ class RestAPI:
                         FailureCause.INVALID_INPUT,
                     ))
 
+                events_db.mark_french_bridge_matching_stale(write_cursor, [identifier])
                 # restore the original bridge event if it was resolved as external
                 DBHistoryEvents.maybe_restore_history_events_from_backup(
                     write_cursor=write_cursor,
@@ -6274,7 +6279,6 @@ class RestAPI:
                 )
                 return api_response(OkResult(True))
 
-        events_db = DBHistoryEvents(database=self.rotkehlchen.data.db)
         with self.rotkehlchen.data.db.conn.write_ctx() as write_cursor:
             for deposit_identifier, matched_event_identifiers in linked_ids.items():
                 write_cursor.executemany(

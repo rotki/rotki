@@ -139,11 +139,35 @@ BRIDGE_COUNTERPARTY_BY_LOCATION: Final[dict[LocationIdentifier, str]] = {
 }
 
 
-def get_event_bridge_data(event: HistoryBaseEntry) -> dict[str, Any]:
-    """Return the structured bridge data of the event or an empty dict."""
-    if event.extra_data is None:
+def _bridge_metadata(event: HistoryBaseEntry) -> dict[str, Any] | None:
+    """Distinguish absent metadata from malformed metadata during automatic matching."""
+    if not isinstance(event.extra_data, dict):
         return {}
-    return event.extra_data.get(BRIDGE_EXTRA_DATA_KEY) or {}
+    if (data := event.extra_data.get(BRIDGE_EXTRA_DATA_KEY)) is None:
+        return {}
+    if not isinstance(data, dict) or (
+        (transfer_id := data.get('transfer_id')) is not None and
+        (not isinstance(transfer_id, str) or not transfer_id)
+    ):
+        log.warning(
+            'Ignoring invalid bridge metadata', event_id=event.identifier,
+            group_identifier=event.group_identifier,
+        )
+        return None
+
+    return data
+
+
+def get_event_bridge_data(event: HistoryBaseEntry) -> dict[str, Any]:
+    """An invalid transfer ID cannot erase the route of an existing bridge link."""
+    if (data := _bridge_metadata(event)) is not None:
+        return data
+
+    if isinstance(event.extra_data, dict) and isinstance(
+        raw := event.extra_data.get(BRIDGE_EXTRA_DATA_KEY), dict,
+    ):
+        return {k: v for k, v in raw.items() if k != 'transfer_id'}
+    return {}
 
 
 def _chain_matches_location(chain_value: int | str, location: LocationIdentifier) -> bool:
@@ -219,12 +243,33 @@ def get_unmatched_bridge_events(
     )
 
 
+def bridge_protocol_compatible(deposit: HistoryBaseEntry, withdrawal: HistoryBaseEntry) -> bool:
+    """Check protocol compatibility for legs with the same transfer ID."""
+    return (
+        deposit.location != withdrawal.location and
+        not _is_socket_bridge_pair(deposit, withdrawal) and
+        _bridge_counterparties_match(
+            getattr(deposit, 'counterparty', None), getattr(withdrawal, 'counterparty', None),
+        )
+    )
+
+
+def bridge_legs_compatible(deposit: HistoryBaseEntry, withdrawal: HistoryBaseEntry) -> bool:
+    return bridge_protocol_compatible(deposit, withdrawal) and not _events_conflict_on_bridge_data(
+        deposit, withdrawal,
+    )
+
+
 def _events_conflict_on_bridge_data(
         deposit: HistoryBaseEntry,
         candidate: HistoryBaseEntry,
 ) -> bool:
     """Return True when the structured bridge data of the two events contradict each other."""
-    deposit_data, candidate_data = get_event_bridge_data(deposit), get_event_bridge_data(candidate)
+    if (deposit_data := _bridge_metadata(deposit)) is None or (
+        candidate_data := _bridge_metadata(candidate)
+    ) is None:
+        return True
+
     if (
         (deposit_id := deposit_data.get('transfer_id')) is not None and
         (candidate_id := candidate_data.get('transfer_id')) is not None and
@@ -508,15 +553,9 @@ def find_bridge_transaction_exact_matches(
             (candidate, bridge_event) if anchor_is_withdrawal else (bridge_event, candidate)
         )
         if (
-            _is_socket_bridge_pair(bridge_event, candidate) or
             candidate.identifier in excluded_ids or
-            candidate.location == bridge_event.location or
             not _have_exact_transfer_id_match(bridge_event, candidate) or
-            not _bridge_counterparties_match(
-                first_counterparty=getattr(bridge_event, 'counterparty', None),
-                second_counterparty=getattr(candidate, 'counterparty', None),
-            ) or
-            _events_conflict_on_bridge_data(deposit=deposit_side, candidate=withdrawal_side)
+            not bridge_legs_compatible(deposit_side, withdrawal_side)
         ):
             continue
         matches.append(candidate)
@@ -813,7 +852,9 @@ def update_bridge_matched_event(
         # Two already decoded legs may only change metadata. The new link itself
         # makes both their previously independent cost basis rows stale.
         assert deposit.identifier is not None
-        events_db.mark_cost_basis_stale_for_matched_components(write_cursor, [deposit.identifier])
+        events_db.mark_cost_basis_stale_for_matched_components(
+            write_cursor, [deposit.identifier], bridge_link_only=True,
+        )
 
     if isinstance(deposit, EvmEvent):
         acknowledge_matched_l2_bridge_calendar_entry(
@@ -1131,19 +1172,8 @@ def match_bridge_transactions(
             for deposit in deposits:
                 if (transfer_id := get_event_bridge_data(deposit).get('transfer_id')) is not None and len(candidates := [  # noqa: E501
                     withdrawal for withdrawal in withdrawals_by_transfer_id[transfer_id]
-                    if (
-                        not _is_socket_bridge_pair(deposit, withdrawal) and
-                        withdrawal.identifier not in excluded_ids and
-                        withdrawal.location != deposit.location and
-                        _bridge_counterparties_match(
-                            first_counterparty=getattr(deposit, 'counterparty', None),
-                            second_counterparty=getattr(withdrawal, 'counterparty', None),
-                        ) and
-                        not _events_conflict_on_bridge_data(
-                            deposit=deposit,
-                            candidate=withdrawal,
-                        )
-                    )
+                    if withdrawal.identifier not in excluded_ids and
+                    bridge_legs_compatible(deposit, withdrawal)
                 ]) == 1:
                     matched_pairs.append((deposit, matched_event := candidates[0]))
                     excluded_ids.update((deposit.identifier, matched_event.identifier))  # type: ignore[arg-type]  # events from the db have identifiers
@@ -1205,6 +1235,7 @@ def match_bridge_transactions(
                         for event_id in ignore_ids
                     ],
                 )
+                events_db.mark_french_bridge_matching_stale(write_cursor, ignore_ids)
 
         matched_withdrawal_ids = {matched.identifier for _, matched in matched_pairs}
         unmatched_count = len(pending_deposits) + len([
