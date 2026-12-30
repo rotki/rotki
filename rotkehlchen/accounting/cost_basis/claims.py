@@ -49,8 +49,6 @@ class ReceiptClaims:
         self.inherited_receipts: dict[int, list[int]] = {}
         self.accrued: dict[Bucket, FVal] = {}
         self.interest: dict[int, FVal] = {}
-        self.repriced_returns: set[int] = set()
-        self.exchanges: dict[int, HistoryBaseEntry | None] = {}
 
     def for_index(
             self,

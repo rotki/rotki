@@ -51,6 +51,8 @@ class ReceiptTokenMatcher:
     def __init__(self) -> None:
         self._tokens: dict[str, ReceiptToken | None] = {}
         self.supply_mints: dict[int, int] = {}
+        self.repriced_returns: set[int] = set()
+        self.exchanges: dict[int, HistoryBaseEntry | None] = {}
         self._early_mints: dict[int, int] = {}
 
     def _token(self, asset: str) -> ReceiptToken | None:

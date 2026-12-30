@@ -134,6 +134,7 @@ from rotkehlchen.tasks.cost_basis import (
     COST_BASIS_RATE_LIMIT_RETRY,
     _CostBasisPass,
     _partition_group_slices,
+    _PreparedEvents,
     _process_cost_basis,
     _Rules,
     get_cost_basis_stalled_info,
@@ -5037,8 +5038,10 @@ def test_borrowing_debt_tokens(database: DBHandler) -> None:
     ('0.1', True, FVal(-1200), FVal(-120)),
     ('1', False, FVal(-1200), ZERO),
 ])
+@pytest.mark.parametrize('method', [CostBasisMethod.FIFO, CostBasisMethod.UK])
 def test_borrowing_liquidation_and_interest(
         database: DBHandler,
+        method: CostBasisMethod,
         fee: str,
         taxable: bool,
         expense: FVal,
@@ -5056,7 +5059,7 @@ def test_borrowing_liquidation_and_interest(
         taxable=taxable, count_entire_amount_spend=True, count_cost_basis_pnl=False,
     )
     tx = make_evm_tx_hash()
-    ids = _process(database=database, method=CostBasisMethod.FIFO, events=[
+    ids = _process(database=database, method=method, events=[
         _event(at=1, amount='40', asset=debt, event_type=HistoryEventType.RECEIVE),
         _event(
             at=2, amount='100', event_type=HistoryEventType.RECEIVE,
@@ -8687,7 +8690,7 @@ def test_consolidation_moves_every_source_lot(
             settings=DBSettings(cost_basis_method=method),
             rules=_Rules(database=database, cursor=cursor),
             from_ts=None,
-            stored_basis={},
+            prepared=_PreparedEvents(),
             validator_types={10: ValidatorType.DISTRIBUTING, 20: ValidatorType.ACCUMULATING},
         )
     source, target = validator_eth2_bucket(10), validator_eth2_bucket(20)
@@ -10250,15 +10253,17 @@ def test_match_invalidation_queries_use_endpoint_indexes(database: DBHandler) ->
             assert not any('(link_type=?)' in line for line in plan_lines), plan_lines
 
 
-@pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('method', [CostBasisMethod.FIFO, CostBasisMethod.UK])
 def test_skipped_reverse_matched_in_blocks_later_out_and_cleans_transit(
         database: DBHandler,
+        method: CostBasisMethod,
+        queried_prices: list[tuple[str, Timestamp]],
 ) -> None:
     """When a reverse-timestamp matched `last_in_id` is skipped before its `OUT` leg runs
     (e.g. suppressed by an ignored-asset swap), `transit` stays blocked until `OUT` runs so
     `OUT` falls back to `spend`, any deferred sibling `IN` falls back to standalone oracle
     basis, and no transit bucket leaks into checkpoints."""
-    dbevents = _init_cost_basis_db(database, swap_rule=True)
+    dbevents = _init_cost_basis_db(database, method, swap_rule=True)
     swap_tx = make_evm_tx_hash()
     with database.user_write() as write_cursor:
         database.add_to_ignored_assets(write_cursor=write_cursor, asset=A_BTC)
@@ -10281,6 +10286,9 @@ def test_skipped_reverse_matched_in_blocks_later_out_and_cleans_transit(
             event_subtype=HistoryEventSubType.RECEIVE, asset=A_ETH,
             tx_ref=swap_tx, sequence_index=1, location_label=TEST_ADDR2,
         )
+        sale = _add_exchange_event(
+            write_cursor, dbevents, at=4, event_type=HistoryEventType.SPEND,
+        ) if method == CostBasisMethod.UK else None
         withdrawal = _add_asset_movement(
             write_cursor, dbevents, at=5, amount='2', event_subtype=HistoryEventSubType.SPEND,
         )
@@ -10294,6 +10302,10 @@ def test_skipped_reverse_matched_in_blocks_later_out_and_cleans_transit(
     assert in2.identifier not in basis_sources
     # IN1 fell back to standalone oracle receive (not transfer_in from a half-drained transit).
     assert basis_sources[in1.identifier] == ('price_oracle',)
+    if sale is not None:
+        # Missing the skipped endpoint during planning forces a second pass and price lookup.
+        assert queried_prices.count((A_ETH.identifier, _ts(1))) == 1
+        assert _spend_row(database, str(sale))[2].is_close(FVal(5000) / 3)
     # OUT consumed its lots cleanly and no transit bucket leaked into the checkpoint.
     assert _rows_by_id(database, 'post_spend_basis_remaining')[withdrawal.identifier] == ('0',)
     _assert_no_transit_buckets(database, terminal_only=True)

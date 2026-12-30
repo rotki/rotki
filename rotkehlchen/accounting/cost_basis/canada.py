@@ -525,13 +525,13 @@ class CanadianACB:
             outgoing = event.amount
             if len(directions) == 1 and match is None:
                 bucket, direction = directions[0]
-                if event_id in claims.repriced_returns:
+                if event_id in claims.tokens.repriced_returns:
                     move = projection.exchange(event, bucket)
                     if is_shared_property(move.source):
                         self._record(move.source.asset, day, -move.covered)
-                elif event_id in claims.exchanges:
+                elif event_id in claims.tokens.exchanges:
                     destination = None
-                    if (receipt := claims.exchanges[event_id]) is not None:
+                    if (receipt := claims.tokens.exchanges[event_id]) is not None:
                         incoming = event_buckets(receipt, treat_eth2_as_eth)
                         if len(incoming) != 1 or (destination := incoming[0][0]) in blocked:
                             continue
