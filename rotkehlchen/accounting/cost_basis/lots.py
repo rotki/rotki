@@ -191,6 +191,8 @@ class Lot(AssetAcquisitionEvent):
     arrival: int = 0
     # A transfer may be priced at arrival without revealing the original acquisition date.
     acquisition_date_known: bool = True
+    # In transit only. On deposit the destination pool owns the price dependencies.
+    pending_prices: frozenset[tuple[str, int]] = frozenset()
 
     def __lt__(self, other: Any) -> bool:
         if isinstance(other, Lot) and self.timestamp == other.timestamp:
@@ -409,8 +411,10 @@ class BucketLots[K: Hashable]:
             self,
             settings: DBSettings,
             pool_key: Callable[[K], K] = lambda bucket: bucket,
+            manager_factory: Callable[[], BaseCostBasisMethod] | None = None,
     ) -> None:
         self.pool_key = pool_key
+        self._manager_factory = manager_factory
         self.settings = settings
         self._fifo = settings.cost_basis_method in (CostBasisMethod.FIFO, CostBasisMethod.FRANCE)
         self.shared_acb: Callable[[K], SharedAverageCost | None] | None = None
@@ -428,7 +432,10 @@ class BucketLots[K: Hashable]:
         if self._balance_candidates is not None:
             self._balance_candidates[bucket] = None
         if (manager := self._buckets.get(bucket)) is None:
-            manager = create_cost_basis_method(self.settings.cost_basis_method)
+            manager = (
+                self._manager_factory() if self._manager_factory is not None else
+                create_cost_basis_method(self.settings.cost_basis_method)
+            )
             if not isinstance(manager, AverageCostBasisMethod):
                 manager.lot_totals = LotTotals()
             self._buckets[bucket] = manager
@@ -528,7 +535,7 @@ class BucketLots[K: Hashable]:
         Raises DeserializationError for inconsistent ACB totals or an ambiguous FIFO/LIFO
         order, leaving the current state untouched.
         """
-        restored: BucketLots[K] = BucketLots(self.settings)
+        restored: BucketLots[K] = BucketLots(self.settings, manager_factory=self._manager_factory)
         restored._next_order = next_order
         for bucket, state in buckets:
             if 'shared_with' in state:

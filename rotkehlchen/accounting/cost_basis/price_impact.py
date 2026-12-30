@@ -1,7 +1,10 @@
 """Trace missing prices to the PnL events that use them in a single report snapshot."""
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Final, TypedDict
+from typing import TYPE_CHECKING, Final, TypedDict
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
 
 _MAX_AFFECTED_EVENT_IDS: Final = 100
 # ACB snapshots use negated SQLite row IDs. Shared price groups live below that range.
@@ -12,6 +15,27 @@ class MissingPriceImpact(TypedDict):
     direct: bool
     affected_events_count: int
     affected_event_ids: list[int]
+
+
+@dataclass(eq=False, slots=True)
+class SharedPrice:
+    """A common rate used by multiple receipts. Its impact is computed once per report."""
+    consumers: set[int] = field(default_factory=set)
+    impact: tuple[int, list[int]] | None = None
+    subsequent: list[SharedPrice] = field(default_factory=list)
+
+    @staticmethod
+    def all_consumers(prices: Iterable[SharedPrice]) -> Iterator[int]:
+        """Walk later allocations once, including where a transfer split the holding."""
+        pending = list(prices)
+        seen: set[SharedPrice] = set()
+        while pending:
+            price = pending.pop()
+            if price in seen:
+                continue
+            seen.add(price)
+            yield from price.consumers
+            pending.extend(price.subsequent)
 
 
 @dataclass(slots=True)
@@ -28,10 +52,14 @@ class PnlPriceDependencies:
     deferred_sales: set[int] = field(default_factory=set)
     lot_consumers: defaultdict[int, set[int]] = field(default_factory=lambda: defaultdict(set))
     price_consumers: defaultdict[int, set[int]] = field(default_factory=lambda: defaultdict(set))
+    shared_prices: defaultdict[int, set[SharedPrice]] = field(
+        default_factory=lambda: defaultdict(set),
+    )
     _pool_impacts: dict[int, tuple[int, list[int]]] = field(default_factory=dict)
     _pool_spends: dict[int, tuple[int, list[int]]] | None = None
     _deferred_impacts: dict[int, tuple[int, list[int]]] = field(default_factory=dict)
     _next_price_group: int = _FIRST_PRICE_GROUP
+    _shared_indexed: bool = False
 
     def share_price_consumers(self, consumers: set[int], following: int | None) -> int:
         """Store a group of consumers once, including any later groups it can reach."""
@@ -69,6 +97,45 @@ class PnlPriceDependencies:
             else:
                 tails[node] = seen
                 self._pool_impacts[node] = len(seen), sorted(preview)[:_MAX_AFFECTED_EVENT_IDS]
+
+    def _index_shared_prices(self) -> None:
+        """Count each chain of UK pool draws once, from the latest sale backwards.
+
+        Several purchases can feed the same draw. Undo each branch's additions before
+        visiting its siblings so that overlapping direct matches count only once.
+        Splits into multiple pools and transfers still use the general graph walk.
+        """
+        parents: defaultdict[SharedPrice, list[SharedPrice]] = defaultdict(list)
+        pending = [price for prices in self.shared_prices.values() for price in prices]
+        visited: set[SharedPrice] = set()
+        roots: list[SharedPrice] = []
+        while pending:
+            price = pending.pop()
+            if price in visited:
+                continue
+            visited.add(price)
+            if not price.subsequent:
+                roots.append(price)
+            elif len(price.subsequent) == 1:
+                parents[price.subsequent[0]].append(price)
+            pending.extend(price.subsequent)
+
+        seen: set[int] = set()
+        stack: list[tuple[SharedPrice, set[int] | None]] = [(root, None) for root in roots]
+        while stack:
+            price, added = stack.pop()
+            if added is not None:
+                seen.difference_update(added)
+                continue
+            if any(self.lot_consumers.get(event_id) for event_id in price.consumers):
+                continue
+            added = (price.consumers & self.basis_spend_ids) - seen
+            seen.update(added)
+            following = price.subsequent[0].impact if price.subsequent else None
+            preview = following[1] if following is not None else []
+            price.impact = len(seen), sorted([*preview, *added])[:_MAX_AFFECTED_EVENT_IDS]
+            stack.append((price, added))
+            stack.extend((parent, None) for parent in parents.get(price, ()))
 
     def _index_pool_spends(self) -> dict[int, tuple[int, list[int]]]:
         """Index ACB pools without transfers in one pass, newest spend first.
@@ -170,6 +237,18 @@ class PnlPriceDependencies:
                     return deferred
                 count, ids = deferred
                 return count + 1, sorted([*ids, sale])[:_MAX_AFFECTED_EVENT_IDS]
+        shared = None
+        if prices := self.shared_prices.get(event_id):
+            if not self._shared_indexed:
+                self._index_shared_prices()
+                self._shared_indexed = True
+            # A payment may also price a different asset. Only share the complete
+            # result when this price accounts for every outgoing edge.
+            if len(prices) == 1 and pending.issubset((price := next(iter(prices))).consumers):
+                if price.impact is not None:
+                    return price.impact
+                shared = price
+            pending.update(SharedPrice.all_consumers(prices))
         if len(pending) == 1 and (node := next(iter(pending))) < 0:
             pool = node
             if self._pool_spends is None:
@@ -183,6 +262,8 @@ class PnlPriceDependencies:
         else:
             pool = None
         result = self._report_spends(self._walk_lots(event_id, pending))
+        if shared is not None:
+            shared.impact = result
         if pool is not None:
             self._pool_impacts[pool] = result
         return result
