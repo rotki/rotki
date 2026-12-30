@@ -31,7 +31,7 @@ const {
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
-const { costBasisMethodData } = useCostBasisMethod();
+const { costBasisMethodData, formatMethod } = useCostBasisMethod();
 const { liquidityPoolProfitMethodData } = useLiquidityPoolProfitMethod();
 
 const detailsId = useId();
@@ -61,7 +61,7 @@ const costBasisMethodLabel = computed<string | null>(() => {
     return null;
 
   const match = get(costBasisMethodData).find(item => item.identifier === method);
-  return match ? `${match.identifier.toUpperCase()} (${match.label})` : null;
+  return match ? `${formatMethod(match.identifier)} (${match.label})` : null;
 });
 
 const liquidityPoolProfitMethodLabel = computed<string | undefined>(() =>
@@ -157,7 +157,7 @@ const summary = computed<string>(() => {
   const taxfree = formatTaxfreeValue();
   return t('account_settings_display.summary', {
     currency: accountingSettings.profitCurrency,
-    method: accountingSettings.costBasisMethod?.toUpperCase(),
+    method: accountingSettings.costBasisMethod ? formatMethod(accountingSettings.costBasisMethod) : undefined,
     taxfree: taxfree
       ? t('account_settings_display.summary_taxfree', { period: taxfree })
       : t('account_settings_display.summary_no_taxfree'),

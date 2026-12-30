@@ -223,12 +223,22 @@
   },
   "account_settings": {
     "cost_basis_method_settings": {
+      "description": "Each taxable sale uses the share of the whole portfolio sold, valued in EUR before fees. Include every household account. Your other settings apply again when you switch methods.",
+      "fixed": {
+        "fees": "France includes fiat purchase fees and deducts sale fees from proceeds.",
+        "holding_period": "France has no holding-period exemption.",
+        "swaps": "France defers gains on crypto swaps without a cash payment.",
+        "wallet": "France pools all digital assets across wallets and exchanges."
+      },
+      "france": "France",
       "labels": {
         "acb": "Average Cost Basis",
         "fifo": "First In, First Out",
+        "france": "Portfolio cost basis in EUR",
         "hifo": "Highest In, First Out",
         "lifo": "Last In, First Out"
-      }
+      },
+      "requires_eur": "Set EUR in General settings first."
     },
     "lp_profit_method_settings": {
       "descriptions": {
@@ -440,7 +450,7 @@
     },
     "trade": {
       "descriptions": {
-        "cost_basis_method": "Decides which earlier acquisitions a sale is matched against, which changes the realized PnL.",
+        "cost_basis_method": "Determines the cost assigned to each sale and the resulting gain or loss.",
         "eth_staking_taxable_after_withdrawal_enabled": "Staking events from before the Shanghai upgrade made withdrawals possible are skipped in reports.",
         "include_crypto2crypto": "Count swaps between two crypto assets as taxable trades. Turn this off where only sales to fiat are taxed.",
         "include_fees_in_cost_basis": "Fees paid on a trade raise the asset's cost basis instead of counting as a separate expense.",
@@ -458,6 +468,7 @@
         "description": "Classify each lot by how long you held it, using UTC dates. Both short-term and long-term gains remain taxable.",
         "disable_exemption": "Turn off the tax-free period above to separate gains by holding period.",
         "disable_split": "Turn off the short-term and long-term split below to use a tax-free period.",
+        "inactive": "This method does not split gains by holding period. Your saved preference applies again when you switch methods.",
         "invalid": "Enter a whole number between 1 and 36,500.",
         "length": "Long-term after",
         "months": "Months",
@@ -2647,23 +2658,32 @@
     }
   },
   "cost_basis_overlay": {
+    "allocated_basis": "Allocated cost basis",
     "at": "at",
     "cost_value": "Cost value",
     "error": "Could not load the cost basis of this event.",
     "gain": "Taxable gain or loss",
+    "gift_value": "Gift value",
+    "gross_proceeds": "Gross proceeds",
     "labels": {
       "acquisition": "Cost",
+      "deferred": "Unchanged",
       "disposal": "Cost",
       "transfer": "Moved"
     },
     "lots": "Lots used",
+    "net_proceeds": "Net proceeds",
     "no_data": "This event does not change the cost basis of any asset.",
     "no_lots": "No acquisition is known for what was spent, so it has no cost basis.",
     "per_unit": "Per unit",
+    "portfolio_cost_added": "Added to portfolio cost",
+    "portfolio_value": "Portfolio value before disposal",
     "proceeds": "Proceeds",
     "processing": "Pending",
+    "remaining_basis": "Remaining cost basis",
     "show_details": "Show cost basis details",
     "source": {
+      "deferred": "This movement leaves the portfolio cost basis unchanged.",
       "event_amount": "The basis is what was paid for it according to the events of the trade.",
       "free_acquisition": "This event is marked as not counting as an acquisition.",
       "price_oracle": "The basis is the market price at the time of the event.",
@@ -2675,6 +2695,8 @@
     "taxfree_gain": "Tax free gain or loss",
     "taxfree_hint": "{amount} of the gain or loss is tax free and not included here.",
     "taxfree_legend": "Held past the tax free period",
+    "unpriced": "Unpriced",
+    "unpriced_portfolio": "A missing historical price prevents this calculation. Check prices for all assets held at the time.",
     "view_acquisition": "Go to the event that acquired this lot"
   },
   "create_account": {
@@ -5209,9 +5231,11 @@
         "account": "Account",
         "amount_disposed": "Amount disposed",
         "details": "Cost basis details",
+        "france_hint": "All digital assets across accounts share one EUR cost basis. Each row shows where the sale took place.",
         "global": "Global",
         "global_hint": "Wallets and exchanges share a cost basis per asset. Each row shows where the event took place.",
         "missing": "A wallet lacks cost basis for a spend. Check its incoming transfers and acquisitions. Lots in other wallets cannot cover this spend.",
+        "missing_france": "Some sales exceed your recorded holdings. Check for missing purchases or transfers across all accounts.",
         "missing_global": "Some spending exceeds the tracked lots across your accounts. Check for missing acquisitions.",
         "unpriced": "Missing prices",
         "view_account_events": "View account events",
@@ -5273,7 +5297,9 @@
         "inspect_data_issues": "Review data issues",
         "inspect_unpriced": "Inspect events",
         "missing_cost_basis": "event with missing cost basis. Only the uncovered amount was assigned zero cost | events with missing cost basis. Only the uncovered amounts were assigned zero cost",
+        "missing_cost_basis_france": "event exceeds recorded holdings. Missing acquisitions can affect the whole portfolio | events exceed recorded holdings. Missing acquisitions can affect the whole portfolio",
         "missing_prices": "open missing price issue, which can leave an event uncounted or at a cost of 0 | open missing price issues, which can leave events uncounted or at a cost of 0",
+        "missing_prices_france": "missing price can affect multiple disposals | missing prices can affect multiple disposals",
         "open_data_issues": "open data issue | open data issues",
         "other_data_issues": "other data issue | other data issues",
         "process_failed": "Could not start cost basis processing: {message}",

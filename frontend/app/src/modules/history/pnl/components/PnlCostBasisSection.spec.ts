@@ -7,6 +7,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it } from 'vitest';
 import PnlAccountAssets from '@/modules/history/pnl/components/PnlAccountAssets.vue';
 import PnlCostBasisSection from '@/modules/history/pnl/components/PnlCostBasisSection.vue';
+import { CostBasisMethod } from '@/modules/settings/types/user-settings';
 import { createRuiPlugin } from '@/plugins/rui';
 
 function mountSection(wallet = true, count = 2): VueWrapper {
@@ -119,6 +120,18 @@ describe('pnl cost basis details', () => {
     await assets.get('[aria-label="Next page"]').trigger('click');
     expect(assets.findAllComponents(RouterLinkStub)).toHaveLength(1);
     expect(assets.text()).toContain('11 asset-10');
+  });
+
+  it('should describe the whole French portfolio and link to the method rather than the wallet switch', async () => {
+    const wrapper = mountSection(false);
+    const summary = makePnlSummary({ method: CostBasisMethod.FRANCE, settings: makePnlSettings({ walletBasedCostTracking: false }) });
+    summary.breakdowns.byAccount = [{ ...makePnlBreakdownRow({ key: 'main' }), assets: [], location: 'kraken', locationLabel: null }];
+    summary.health.openDataIssues = { byKind: { missing_cost_basis: 1 }, total: 1 };
+    await wrapper.setProps({ summary });
+    expect(wrapper.text()).toContain('account_settings.cost_basis_method_settings.france');
+    expect(wrapper.text()).toContain('history.pnl.cost_basis.france_hint');
+    expect(wrapper.text()).toContain('history.pnl.cost_basis.missing_france');
+    expect(wrapper.getComponent(RouterLinkStub).props('to')).toEqual({ hash: '#setting-cost-basis-method', name: '/settings/accounting/' });
   });
 
   it('should scope missing basis links to the report period and point to the wallet setting', async () => {

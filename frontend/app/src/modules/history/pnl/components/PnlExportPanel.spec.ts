@@ -110,6 +110,11 @@ describe('pnlExportPanel', () => {
     openDirectory.mockResolvedValue('/tmp/out');
   });
 
+  it('should use the country name in the French report summary', () => {
+    const wrapper = mountPanel({ method: CostBasisMethod.FRANCE, profitCurrency: 'EUR' });
+    expect(wrapper.get('[data-testid=pnl-export-period-summary]').text()).toContain('account_settings.cost_basis_method_settings.france · EUR');
+  });
+
   it('should export the same protocol and account selection on web and desktop', async () => {
     const filter = { counterparties: ['gas'], locationLabels: ['alice'] };
     await mountPanel({ filter }).get('[data-testid="pnl-export-submit"]').trigger('click');

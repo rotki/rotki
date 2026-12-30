@@ -7,6 +7,7 @@ type CostBasicRef = ComputedRef<ActionDataEntry<CostBasisMethod>[]>;
 
 export function useCostBasisMethod(): {
   costBasisMethodData: CostBasicRef;
+  formatMethod: (method: string) => string;
 } {
   const { t } = useI18n({ useScope: 'global' });
   const costBasisMethodData: CostBasicRef = computed(() => [
@@ -26,10 +27,21 @@ export function useCostBasisMethod(): {
       identifier: CostBasisMethod.ACB,
       label: t('account_settings.cost_basis_method_settings.labels.acb'),
     },
+    {
+      identifier: CostBasisMethod.FRANCE,
+      label: t('account_settings.cost_basis_method_settings.labels.france'),
+    },
   ]);
+
+  function formatMethod(method: string): string {
+    return method === CostBasisMethod.FRANCE
+      ? t('account_settings.cost_basis_method_settings.france')
+      : method.toUpperCase();
+  }
 
   return {
     costBasisMethodData,
+    formatMethod,
   };
 }
 

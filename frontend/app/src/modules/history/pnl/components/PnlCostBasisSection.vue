@@ -15,7 +15,9 @@ import PnlActionLink from '@/modules/history/pnl/components/PnlActionLink.vue';
 import PnlHoldingPeriod from '@/modules/history/pnl/components/PnlHoldingPeriod.vue';
 import PnlTransfersNote from '@/modules/history/pnl/components/PnlTransfersNote.vue';
 import { useAccountMoneyColumns } from '@/modules/history/pnl/components/use-account-money-columns';
+import { useCostBasisMethod } from '@/modules/settings/accounting/use-cost-basis-method';
 import { SettingsHighlightIds } from '@/modules/settings/setting-highlight-ids';
+import { CostBasisMethod } from '@/modules/settings/types/user-settings';
 import LocationIcon from '@/modules/shell/components/display/LocationIcon.vue';
 
 const { disabled, filter, summary } = defineProps<{
@@ -25,12 +27,24 @@ const { disabled, filter, summary } = defineProps<{
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
+const { formatMethod } = useCostBasisMethod();
 
 const open = ref<boolean>(true);
 const active = ref<string>();
 const pagination = ref<TablePaginationData>({ limit: 10, page: 1, total: 0 });
 
 const wallet = computed<boolean>(() => summary.settings.walletBasedCostTracking);
+const france = computed<boolean>(() => summary.method === CostBasisMethod.FRANCE);
+const basisHint = computed<string>(() => {
+  if (get(france))
+    return t('history.pnl.cost_basis.france_hint');
+  return get(wallet) ? t('history.pnl.cost_basis.wallet_hint') : t('history.pnl.cost_basis.global_hint');
+});
+const missingHint = computed<string>(() => {
+  if (get(france))
+    return t('history.pnl.cost_basis.missing_france');
+  return get(wallet) ? t('history.pnl.cost_basis.missing') : t('history.pnl.cost_basis.missing_global');
+});
 const rows = computed<PnlAccount[]>(() => summary.breakdowns.byAccount ?? []);
 const expanded = computed<PnlAccount[]>(() => disabled ? [] : get(rows).filter(row => row.key === get(active)));
 const missing = computed<number>(() => summary.health.openDataIssues.byKind[IssueKind.MISSING_COST_BASIS] ?? 0);
@@ -81,11 +95,11 @@ watch(rows, (accounts) => {
         />
       </button>
       <PnlActionLink
-        :to="{ name: '/settings/accounting/', hash: `#${SettingsHighlightIds.WALLET_BASED_COST_TRACKING}` }"
+        :to="{ name: '/settings/accounting/', hash: `#${france ? SettingsHighlightIds.COST_BASIS_METHOD : SettingsHighlightIds.WALLET_BASED_COST_TRACKING}` }"
         :disabled="disabled"
         data-testid="pnl-cost-basis-settings"
       >
-        {{ [summary.method.toUpperCase(), wallet ? t('history.pnl.cost_basis.wallet') : t('history.pnl.cost_basis.global')].join(' · ') }}
+        {{ [formatMethod(summary.method), wallet ? t('history.pnl.cost_basis.wallet') : t('history.pnl.cost_basis.global')].join(' · ') }}
       </PnlActionLink>
     </div>
     <RuiDataTable
@@ -103,7 +117,7 @@ watch(rows, (accounts) => {
     >
       <template #toolbar>
         <span class="text-sm text-rui-text-secondary">
-          {{ wallet ? t('history.pnl.cost_basis.wallet_hint') : t('history.pnl.cost_basis.global_hint') }}
+          {{ basisHint }}
         </span>
       </template>
       <template
@@ -111,7 +125,7 @@ watch(rows, (accounts) => {
         #status
       >
         <RuiAlert type="warning">
-          {{ wallet ? t('history.pnl.cost_basis.missing') : t('history.pnl.cost_basis.missing_global') }}
+          {{ missingHint }}
           <PnlActionLink
             :to="issuesRoute"
             :disabled="disabled"

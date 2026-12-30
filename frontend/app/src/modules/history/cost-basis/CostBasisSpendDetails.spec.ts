@@ -64,6 +64,66 @@ describe('costBasisSpendDetails.vue', () => {
     set(shouldShowAmount, true);
   });
 
+  it('should explain the portfolio allocation separately from the net sale and omit individual lots', () => {
+    const wrapper = mountDetails({
+      basisRemaining: bigNumberify('625'),
+      basisRemoved: bigNumberify('375'),
+      grossProceeds: bigNumberify('450'),
+      method: 'france',
+      portfolioValue: bigNumberify('1200'),
+      proceeds: bigNumberify('440'),
+      realizedPnl: bigNumberify('65'),
+    });
+    expect(figure(wrapper, 'portfolio-value')).toBe('1200');
+    expect(figure(wrapper, 'gross-proceeds')).toBe('450');
+    expect(figure(wrapper, 'proceeds')).toBe('440');
+    expect(figure(wrapper, 'cost-value')).toBe('375');
+    expect(figure(wrapper, 'remaining')).toBe('625');
+    expect(figure(wrapper, 'gain')).toBe('65');
+    expect(wrapper.find('[data-testid=cost-basis-lots]').exists()).toBe(false);
+  });
+
+  it('should identify unpriced and deferred French transactions without showing a spurious gain', () => {
+    const unpriced = mountDetails({ basisRemaining: null, basisRemoved: null, method: 'france', portfolioValue: null, realizedPnl: null });
+    expect(unpriced.text()).toContain('cost_basis_overlay.unpriced_portfolio');
+    expect(figure(unpriced, 'gain')).toBeUndefined();
+    expect(figure(unpriced, 'cost-value')).toBeUndefined();
+    const deferred = mountDetails({ method: 'france', proceeds: null, realizedPnl: bigNumberify('0') });
+    expect(deferred.text()).toBe('cost_basis_overlay.source.deferred');
+  });
+
+  it('should show a standalone French expense without treating the inventory cost as an allocation', () => {
+    const expense = mountDetails({ method: 'france', proceeds: bigNumberify('10'), realizedPnl: bigNumberify('-10') });
+    expect(figure(expense, 'gain')).toBe('-10');
+    expect(figure(expense, 'cost-value')).toBeUndefined();
+    expect(figure(expense, 'remaining')).toBeUndefined();
+    expect(figure(expense, 'proceeds')).toBeUndefined();
+  });
+
+  it('should show a gift allocation without cash proceeds and explain an unpriced gift', () => {
+    const gift = mountDetails({
+      basisRemaining: bigNumberify('500'),
+      grossProceeds: bigNumberify('600'),
+      method: 'france',
+      portfolioValue: bigNumberify('1200'),
+      proceeds: null,
+      realizedPnl: bigNumberify('0'),
+    });
+    expect(gift.text()).toContain('cost_basis_overlay.gift_value');
+    expect(figure(gift, 'gross-proceeds')).toBe('600');
+    expect(figure(gift, 'cost-value')).toBe('500');
+    expect(figure(gift, 'proceeds')).toBeUndefined();
+    const unpriced = mountDetails({
+      basisRemaining: null,
+      basisRemoved: null,
+      method: 'france',
+      proceeds: null,
+      realizedPnl: bigNumberify('0'),
+    });
+    expect(unpriced.text()).toContain('cost_basis_overlay.unpriced_portfolio');
+    expect(unpriced.text()).not.toContain('cost_basis_overlay.source.deferred');
+  });
+
   it('should show a holding term only for classified lots', () => {
     const wrapper = mountDetails({ lots: [lot, { ...lot, holdingPeriod: 'long_term', lotId: '13' }] });
     const terms = wrapper.findAll('[data-testid="cost-basis-lot-term"]');

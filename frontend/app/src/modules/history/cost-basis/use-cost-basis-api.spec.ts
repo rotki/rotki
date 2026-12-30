@@ -9,6 +9,59 @@ const backendUrl = process.env.VITE_BACKEND_URL;
 const bucket = { asset: 'ETH', location: 'ethereum', location_label: '0xA', method: 'fifo', protocol: null };
 
 describe('useCostBasisApi', () => {
+  it('should distinguish the new portfolio cost from the mixed receipt rate', async () => {
+    server.use(http.post(`${backendUrl}/api/1/history/events/cost_basis`, () => HttpResponse.json({ message: '', result: {
+      entries: {
+        42: [{
+          ...bucket,
+          basis_per_unit: '3.2',
+          basis_source: 'price_oracle',
+          direction: 'receive',
+          lot_ids: ['1', '42'],
+          method: 'france',
+          portfolio_cost_added: '10',
+        }],
+      },
+      method: 'france',
+      stale: [],
+    } })));
+    const result = await useCostBasisApi().fetchEventsCostBasis([42]);
+    const [receipt] = result.entries['42'];
+    assert(receipt.direction === CostBasisDirection.RECEIVE);
+    expect(receipt.portfolioCostAdded?.toString()).toBe('10');
+  });
+
+  it('should keep the gross amount and null basis when a French portfolio quote is missing', async () => {
+    server.use(http.post(`${backendUrl}/api/1/history/events/cost_basis`, () => HttpResponse.json({ message: '', result: {
+      entries: {
+        42: [{
+          ...bucket,
+          basis_remaining: null,
+          basis_removed: null,
+          direction: 'spend',
+          gross_proceeds: '450',
+          lots: [],
+          method: 'france',
+          portfolio_value: null,
+          proceeds: '440',
+          realized_pnl: null,
+          taxfree_pnl: null,
+        }],
+      },
+      method: 'france',
+      stale: [],
+    } })));
+    const result = await useCostBasisApi().fetchEventsCostBasis([42]);
+    const [sale] = result.entries['42'];
+    assert(sale.direction === CostBasisDirection.SPEND);
+    expect(sale.grossProceeds?.toString()).toBe('450');
+    expect(sale.proceeds?.toString()).toBe('440');
+    expect(sale.portfolioValue).toBeNull();
+    expect(sale.basisRemoved).toBeNull();
+    expect(sale.basisRemaining).toBeNull();
+    expect(sale.realizedPnl).toBeNull();
+  });
+
   it('should send the event identifiers and parse both directions with decimal amounts', async () => {
     let capturedBody: DefaultBodyType = null;
     server.use(http.post(`${backendUrl}/api/1/history/events/cost_basis`, async ({ request }) => {

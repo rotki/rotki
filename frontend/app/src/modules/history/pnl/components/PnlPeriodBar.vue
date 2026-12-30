@@ -16,6 +16,7 @@ import {
   getRecentYears,
   isQuarterInFuture,
 } from '@/modules/history/pnl/pnl-period';
+import { useCostBasisMethod } from '@/modules/settings/accounting/use-cost-basis-method';
 import { Quarter } from '@/modules/settings/types/frontend-settings';
 import DateTimeRangePicker from '@/modules/shell/components/inputs/DateTimeRangePicker.vue';
 
@@ -45,6 +46,7 @@ const {
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
+const { formatMethod } = useCostBasisMethod();
 
 const recentYears: string[] = getRecentYears();
 const olderYears: string[] = getOlderYears();
@@ -58,7 +60,7 @@ const periodSummary = computed<string>(() => {
   if (!customRangeError)
     parts.push(utcRangeLabel ?? t('history.pnl.period.all_time_utc'));
   if (method && profitCurrency)
-    parts.push(method.toUpperCase(), profitCurrency);
+    parts.push(formatMethod(method), profitCurrency);
   if (method && walletBased !== undefined)
     parts.push(walletBased ? t('history.pnl.cost_basis.wallet') : t('history.pnl.cost_basis.global'));
   return parts.join(' · ');

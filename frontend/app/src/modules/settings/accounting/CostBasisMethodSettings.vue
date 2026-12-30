@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import type { ForwardedProps } from '@/modules/core/common/forwarded-props';
-import type { CostBasisMethod } from '@/modules/settings/types/user-settings';
 import { RuiMenuSelect } from '@rotki/ui-library';
 
 import { useCostBasisMethod } from '@/modules/settings/accounting/use-cost-basis-method';
+import { CostBasisMethod } from '@/modules/settings/types/user-settings';
 import ListItem from '@/modules/shell/components/ListItem.vue';
 
 interface Props {
   label: string;
+  franceRequirement: string;
   successMessages: string[];
   errorMessages: string[];
 }
@@ -20,7 +21,7 @@ const modelValue = defineModel<CostBasisMethod>({ required: true });
 
 defineProps<Props & /* @vue-ignore */ ForwardedProps<typeof RuiMenuSelect, Props>>();
 
-const { costBasisMethodData } = useCostBasisMethod();
+const { costBasisMethodData, formatMethod } = useCostBasisMethod();
 </script>
 
 <template>
@@ -31,17 +32,18 @@ const { costBasisMethodData } = useCostBasisMethod();
     :success-messages="successMessages"
     :error-messages="errorMessages"
     :options="costBasisMethodData"
+    data-testid="cost-basis-method-select"
     key-attr="identifier"
   >
     <template #selection="{ item }">
-      <span class="font-medium uppercase">{{ item.identifier }}</span>
+      <span class="font-medium">{{ formatMethod(item.identifier) }}</span>
     </template>
     <template #item="{ item }">
       <ListItem
         no-padding
         no-hover
-        :title="item.identifier.toUpperCase()"
-        :subtitle="item.label"
+        :title="formatMethod(item.identifier)"
+        :subtitle="item.identifier === CostBasisMethod.FRANCE && franceRequirement ? franceRequirement : item.label"
       />
     </template>
   </RuiMenuSelect>
