@@ -183,8 +183,8 @@ def _rpc_result(payload: dict[str, Any], chain_id: int, state: ChainState) -> An
     if method == 'eth_call':
         data = params[0].get('data', '0x') if params else '0x'
         raw = bytes.fromhex(data[2:]) if data.startswith('0x') else b''
-        known, payload = _call_result(raw, state, chain_id)
-        return '0x' + (payload if known else bytes(32)).hex()
+        known, call_payload = _call_result(raw, state, chain_id)
+        return '0x' + (call_payload if known else bytes(32)).hex()
     if method == 'eth_getTransactionByHash':
         # answered so the node-inquirer's pruned-node probe finds its tx
         return {
@@ -225,8 +225,8 @@ def _etherscan_response(query: dict[str, list[str]], state: ChainState) -> dict[
     if action == 'eth_call':  # proxy module: same contract-call logic as the rpc node
         data = query.get('data', ['0x'])[0]
         raw = bytes.fromhex(data[2:]) if data.startswith('0x') else b''
-        known, payload = _call_result(raw, state, chain_id)
-        return {'jsonrpc': '2.0', 'id': 1, 'result': '0x' + (payload if known else bytes(32)).hex()}  # noqa: E501
+        known, call_payload = _call_result(raw, state, chain_id)
+        return {'jsonrpc': '2.0', 'id': 1, 'result': '0x' + (call_payload if known else bytes(32)).hex()}  # noqa: E501
     if action == 'getblocknobytime':
         return {'status': '1', 'message': 'OK', 'result': str(MOCK_BLOCK_NUMBER)}
     # txlist, txlistinternal, tokentx, getLogs, ...: nothing found

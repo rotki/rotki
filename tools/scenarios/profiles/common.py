@@ -4,7 +4,7 @@ Profiles supply the distribution constants; this module turns them into real
 event-structure objects so all serialization stays in the production classes.
 """
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from eth_utils import to_checksum_address
 
@@ -222,6 +222,7 @@ def make_evm_tx_group(
         if kind == 'swap' and sequence_index + 1 >= size:
             kind = 'receive'  # no room left for a pair
 
+        counterparty: str | None
         if kind == 'swap':
             counterparty = factory.weighted_choice(pools.dex_counterparties, pools.dex_weights)
             receive_asset, receive_symbol = factory.weighted_choice(
@@ -415,7 +416,9 @@ def make_asset_movement(
         with_fee: bool,
 ) -> list[AssetMovement]:
     """An exchange deposit or withdrawal, optionally with a fee event"""
-    subtype = HistoryEventSubType.RECEIVE if is_deposit else HistoryEventSubType.SPEND
+    subtype: Literal[HistoryEventSubType.RECEIVE, HistoryEventSubType.SPEND] = (
+        HistoryEventSubType.RECEIVE if is_deposit else HistoryEventSubType.SPEND
+    )
     movements = [AssetMovement(
         timestamp=timestamp,
         location=location,

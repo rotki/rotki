@@ -123,7 +123,7 @@ class BackendRunner:
             'active': True,
         })
 
-    def request(self, method: str, path: str, json: dict | None = None) -> dict[str, Any]:
+    def request(self, method: str, path: str, json: dict | None = None) -> Any:
         """Perform an API call and return the response 'result'. Raises
         BenchError on transport errors or API-level errors so a failing
         operation can never be silently timed as fast."""
