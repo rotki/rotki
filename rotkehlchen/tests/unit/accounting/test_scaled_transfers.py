@@ -13,7 +13,7 @@ from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import IssueKind
 from rotkehlchen.history.events.structures.types import HistoryEventType
 from rotkehlchen.locations.constants import LOCATION_ETHEREUM
-from rotkehlchen.tasks.cost_basis import _CostBasisPass
+from rotkehlchen.tasks.cost_basis import _CostBasisPass, _PreparedEvents
 from rotkehlchen.tasks.historical_balances import Bucket
 from rotkehlchen.tests.utils.cost_basis_report import make_evm_event
 from rotkehlchen.types import CostBasisMethod, Timestamp
@@ -92,7 +92,7 @@ def test_scaled_transfer_materialization(database: DBHandler, held: int) -> None
         settings=DBSettings(),
         rules=CostBasisRules(database),
         from_ts=None,
-        stored_basis={},
+        prepared=_PreparedEvents(),
     )
     source = Bucket(LOCATION_ETHEREUM, None, None, A_DAI.identifier)
     destination = Bucket(LOCATION_ETHEREUM, None, None, A_USDC.identifier)

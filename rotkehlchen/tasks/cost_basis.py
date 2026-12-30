@@ -15,7 +15,7 @@ without a rule still moves lots, but realizes nothing.
 import json
 import logging
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import getcontext, localcontext
@@ -27,7 +27,12 @@ from rotkehlchen.accounting.cost_basis.bitcoin_fork import (
     exclude_shared_bitcoin_history,
     sync_bitcoin_lots,
 )
-from rotkehlchen.accounting.cost_basis.borrowing import Borrowing, Loan, is_debt_underlying
+from rotkehlchen.accounting.cost_basis.borrowing import (
+    Borrowing,
+    Loan,
+    explicit_interest_payments,
+    is_debt_underlying,
+)
 from rotkehlchen.accounting.cost_basis.canada import (
     LOSS_PRICE_LINK,
     POOL_PRICE_ORDER,
@@ -504,11 +509,7 @@ def _build_incomplete_swap_candidate(
         reason: IncompleteSwapReason,
         excluded_assets: Sequence[str],
         treat_eth2_as_eth: bool,
-        *,
-        swapped_asset_ids: Mapping[str, str] | None = None,
-        fiat_asset_ids: Mapping[str, bool] | None = None,
-        bucket_cache: EventBucketsCache | None = None,
-        single_exchange_labels: Mapping[str, str] | None = None,
+        prepared: _PreparedEvents,
 ) -> _IncompleteSwapCandidate | None:
     """Build the canonical `INCOMPLETE_SWAP` issue candidate for a swap slice."""
     candidates = present_legs if len(present_legs) > 0 else group_events
@@ -522,10 +523,10 @@ def _build_incomplete_swap_candidate(
     anchor_bucket = _event_issue_bucket(
         anchor,
         treat_eth2_as_eth=treat_eth2_as_eth,
-        swapped_asset_ids=swapped_asset_ids,
-        fiat_asset_ids=fiat_asset_ids,
-        bucket_cache=bucket_cache,
-        single_exchange_labels=single_exchange_labels,
+        swapped_asset_ids=prepared.swapped_asset_ids,
+        fiat_asset_ids=prepared.fiat_asset_ids,
+        bucket_cache=prepared.bucket_cache,
+        single_exchange_labels=prepared.single_exchange_labels,
     )
     sorted_legs = sorted(
         (ev for ev in present_legs if ev.identifier is not None),
@@ -555,6 +556,41 @@ def _build_incomplete_swap_candidate(
     return anchor_bucket, ts_start, ts_end, payload
 
 
+@dataclass(slots=True)
+class _PreparedEvents:
+    """Inputs for one replay attempt, shared by UK planning and materialization.
+
+    Checkpoint loading and event grouping populate these indexes before either walk.
+    During replay only the price, token metadata and bucket caches are filled lazily.
+    """
+    stored_basis: dict[int, tuple[FVal, BasisSource]] = field(default_factory=dict)
+    stored_pool_weights: dict[int, tuple[list[str], FVal]] = field(default_factory=dict)
+    stored_pool_proceeds: dict[int, FVal] = field(default_factory=dict)
+    stored_pool_fees: dict[int, FVal] = field(default_factory=dict)
+    eigenpods: EigenpodInventory = field(default_factory=lambda: EigenpodInventory(set(), {}))
+    harvest_principals: dict[int, FVal] = field(default_factory=dict)
+    prefork_transfers: dict[int, SharedBitcoinTransfer] = field(default_factory=dict)
+    prefork_payment_amounts: dict[int, FVal] = field(default_factory=dict)
+    receipt_tokens: ReceiptTokenMatcher = field(default_factory=ReceiptTokenMatcher)
+    wrapped_pairs: dict[int, HistoryBaseEntry] = field(default_factory=dict)
+    unruled_claims: set[int] = field(default_factory=set)
+    unresolved_wrapped: set[int] = field(default_factory=set)
+    paired_receipts: dict[int, int] = field(default_factory=dict)
+    reserved_leg_ids: set[int] = field(default_factory=set)
+    confirmed_standalone_ids: set[int] = field(default_factory=set)
+    skipped_endpoints: set[int] = field(default_factory=set)
+    pool_operations: dict[int, LiquidityPoolOperation] = field(default_factory=dict)
+    pending_exits: set[int] = field(default_factory=set)
+    suppressed_profit_exits: set[int] = field(default_factory=set)
+    suppressed_profit_event_ids: set[int] = field(default_factory=set)
+    explicit_interest: Counter[tuple[str, Loan, FVal]] = field(default_factory=Counter)
+    swapped_asset_ids: Mapping[str, str] | None = None
+    fiat_asset_ids: dict[str, bool] = field(default_factory=dict)
+    single_exchange_labels: Mapping[str, str] | None = None
+    bucket_cache: EventBucketsCache | None = None
+    prices: dict[tuple[str, Timestamp], Price | None] = field(default_factory=dict)
+
+
 class _CostBasisPass:
     """The state of one walk over the events.
 
@@ -569,12 +605,11 @@ class _CostBasisPass:
             settings: DBSettings,
             rules: _Rules,
             from_ts: TimestampMS | None,
-            stored_basis: dict[int, tuple[FVal, BasisSource]],
+            prepared: _PreparedEvents,
             tracked_eth_accounts: set[str] | None = None,
             validator_types: dict[int, ValidatorType] | None = None,
             ignored_asset_ids: set[str] | None = None,
             asset_movement_matches: AssetMovementMatches | None = None,
-            confirmed_standalone_ids: set[int] | None = None,
             uk_plan: UKMatching | None = None,
             issues_manager: DataIssuesManager | None = None,
     ) -> None:
@@ -583,13 +618,9 @@ class _CostBasisPass:
         self.settings = settings
         self.rules = rules
         self.from_ts = from_ts
-        self.stored_basis = stored_basis
+        self.prepared = prepared
         self.tracked_eth_accounts = tracked_eth_accounts
-        self.eigenpods = EigenpodInventory(set(), {})
         self.ignored_asset_ids: set[str] = set() if ignored_asset_ids is None else ignored_asset_ids  # noqa: E501
-        self._confirmed_standalone_ids: set[int] = (
-            set() if confirmed_standalone_ids is None else confirmed_standalone_ids
-        )
         self.method = settings.cost_basis_method.serialize()
         self.uk_plan = uk_plan
         self.uk = uk_plan
@@ -610,11 +641,8 @@ class _CostBasisPass:
             CanadianACB(self.lots)
             if settings.cost_basis_method == CostBasisMethod.CANADA else None
         )
-        self.harvest_principals: dict[int, FVal] = {}
         self._extrafi_reserves: defaultdict[Bucket, set[Bucket]] = defaultdict(set)
-        self.receipt_tokens = ReceiptTokenMatcher()
-        self.claims = ReceiptClaims(self.lots, self.receipt_tokens)
-        self.unresolved_wrapped: set[int] = set()
+        self.claims = ReceiptClaims(self.lots, prepared.receipt_tokens)
         self.rows: list[CostBasisRow] = []
         # A partial spend leaves every price in the average, even for fully consumed lots.
         self.acb_forks = {
@@ -623,8 +651,6 @@ class _CostBasisPass:
         self.acb_receipts: dict[Bucket, list[int]] = {}
         self.inherited_receipts: dict[Bucket, list[int]] = {}
         self.acb_resets: set[Bucket] = set()
-        self.prefork_transfers: dict[int, SharedBitcoinTransfer] = {}
-        self.prefork_payment_amounts: dict[int, FVal] = {}
         self.prefork_btc_lots: dict[Bucket, dict[str, FVal]] = {}
         self.blocked_buckets: set[Bucket] = set()
         self.invalid_amount_event_ids: set[int] = set()
@@ -632,7 +658,6 @@ class _CostBasisPass:
             kind: set() for kind in COST_BASIS_ISSUE_KINDS
         }
         self.pending_issues: list[_PendingIssue] = []
-        self._prices: dict[tuple[str, Timestamp], Price | None] = {}
         # What a swap gives to each of its sides, keyed by the identifier of the side's event.
         self._swap_basis: dict[int, _SwapBasis] = {}
         self._swap_proceeds: dict[int, _SwapSpend] = {}
@@ -642,26 +667,13 @@ class _CostBasisPass:
         # Receiving and fee legs already claimed by an applied swap or basis transfer (including
         # non-stale replays where `_price_swap` is skipped), so ignored OUT legs cannot steal them.
         self._claimed_pair_ids: set[int] = set()
-        self.wrapped_pairs: dict[int, HistoryBaseEntry] = {}
-        self.unruled_claims: set[int] = set()
-        self.paired_receipts: dict[int, int] = {}
-        self.reserved_leg_ids: set[int] = set()
-        self.pool_operations: dict[int, LiquidityPoolOperation] = {}
         self._pool_transfers: dict[int, _PoolTransfer] = {}
         self._suppressed_profit_exits: set[int] = set()
-        self._suppressed_profit_event_ids: set[int] = set()
         self._pending_exits: set[int] = set()
         self._waiting_profit: dict[int, list[HistoryBaseEntry]] = {}
-        self._stored_pool_weights: dict[int, tuple[list[str], FVal]] = {}
-        self._stored_pool_proceeds: dict[int, FVal] = {}
-        self._stored_pool_fees: dict[int, FVal] = {}
         # Surviving legs of a swap or basis-transfer group skipped due to an ignored asset.
         self._skipped_event_ids: set[int] = set()
         self._current_lot_order: int | None = None
-        self._swapped_asset_ids: Mapping[str, str] | None = None
-        self._fiat_asset_ids: Mapping[str, bool] | None = None
-        self._bucket_cache: EventBucketsCache | None = None
-        self._single_exchange_labels: Mapping[str, str] | None = None
         self.eth2 = Eth2StakingCostBasis(host=self, validator_types=validator_types)
         self.matched_transfers = MatchedTransferState(
             host=self,
@@ -669,21 +681,25 @@ class _CostBasisPass:
             claims=self.claims,
         )
 
-    def set_event_caches(
+    def start_replay(
             self,
-            swapped_asset_ids: Mapping[str, str] | None,
-            fiat_asset_ids: Mapping[str, bool] | None,
-            bucket_cache: EventBucketsCache | None,
-            single_exchange_labels: Mapping[str, str] | None = None,
+            events: Sequence[HistoryBaseEntry],
+            standalone: frozenset[str],
+            start_ts: TimestampMS,
     ) -> None:
-        """Attach pre-resolved asset maps and per-event bucket cache for this pass."""
-        self._swapped_asset_ids = swapped_asset_ids
-        self._fiat_asset_ids = fiat_asset_ids
-        self._bucket_cache = bucket_cache
-        self._single_exchange_labels = single_exchange_labels
+        """Initialize the state each walk consumes after checkpoint selection and grouping."""
+        self.borrowing.explicit_interest.update(self.prepared.explicit_interest)
+        self._pending_exits.update(self.prepared.pending_exits)
+        self._suppressed_profit_exits.update(self.prepared.suppressed_profit_exits)
+        for event_id in self.prepared.skipped_endpoints:
+            self.matched_transfers.skip_endpoint(event_id)
+        self.matched_transfers.index_events(
+            events, standalone, start_ts=start_ts, rules=self.rules,
+            transit_assets=self.france.transit_assets if self.france else None,
+        )
 
     def _is_fiat(self, asset: Asset) -> bool:
-        return is_fiat_asset(asset, self._fiat_asset_ids)
+        return is_fiat_asset(asset, self.prepared.fiat_asset_ids)
 
     def _event_buckets(
             self,
@@ -693,10 +709,10 @@ class _CostBasisPass:
         return event_buckets(
             event=event,
             treat_eth2_as_eth=treat_eth2_as_eth,
-            swapped_asset_ids=self._swapped_asset_ids,
-            fiat_asset_ids=self._fiat_asset_ids,
-            bucket_cache=self._bucket_cache,
-            single_exchange_labels=self._single_exchange_labels,
+            swapped_asset_ids=self.prepared.swapped_asset_ids,
+            fiat_asset_ids=self.prepared.fiat_asset_ids,
+            bucket_cache=self.prepared.bucket_cache,
+            single_exchange_labels=self.prepared.single_exchange_labels,
         )
 
     def is_event_suppressed(self, event_id: int) -> bool:
@@ -836,10 +852,10 @@ class _CostBasisPass:
         if self.france is not None and self.france.quote_timestamp != timestamp:
             # A full portfolio valuation per disposal would otherwise retain every quote
             # from every timestamp in memory until the pass finishes.
-            self._prices.clear()
+            self.prepared.prices.clear()
             self.france.quote_timestamp = timestamp
-        if (key := (asset.identifier, timestamp)) in self._prices:
-            return self._prices[key]
+        if (key := (asset.identifier, timestamp)) in self.prepared.prices:
+            return self.prepared.prices[key]
 
         try:
             price: Price | None = PriceHistorian().query_historical_price(
@@ -863,7 +879,7 @@ class _CostBasisPass:
             (not price.num.is_finite() or price <= ZERO)
         ):
             price = None
-        self._prices[key] = price
+        self.prepared.prices[key] = price
         return price
 
     def _event_price(self, event: HistoryBaseEntry, timestamp: Timestamp) -> Price | None:
@@ -881,9 +897,10 @@ class _CostBasisPass:
 
     def _pool_bucket(self, event: HistoryBaseEntry) -> Bucket:
         return _event_issue_bucket(
-            event, self.settings.treat_eth2_as_eth, swapped_asset_ids=self._swapped_asset_ids,
-            fiat_asset_ids=self._fiat_asset_ids, bucket_cache=self._bucket_cache,
-            single_exchange_labels=self._single_exchange_labels,
+            event, self.settings.treat_eth2_as_eth,
+            swapped_asset_ids=self.prepared.swapped_asset_ids,
+            fiat_asset_ids=self.prepared.fiat_asset_ids, bucket_cache=self.prepared.bucket_cache,
+            single_exchange_labels=self.prepared.single_exchange_labels,
         )
 
     def _apply_pool_profit(self, event: HistoryBaseEntry) -> None:
@@ -891,7 +908,7 @@ class _CostBasisPass:
         profit = (event.extra_data or {})[LP_PROFIT_EXTRA_DATA_KEY]
         exit_id = profit['exit_event_id']
         if (
-            _leg_id(event) in self._suppressed_profit_event_ids or
+            _leg_id(event) in self.prepared.suppressed_profit_event_ids or
             exit_id in self._suppressed_profit_exits or
             (rule := self.rules.get(event)) is None or not rule.taxable
         ):
@@ -926,7 +943,7 @@ class _CostBasisPass:
         ):
             if all(
                 isinstance(receipt, EvmEvent) and
-                is_redemption_pair(burn, receipt, self.receipt_tokens) and
+                is_redemption_pair(burn, receipt, self.prepared.receipt_tokens) and
                 self._carry_conversion(burn, receipt)
                 for receipt in operation.in_events
             ):
@@ -1041,8 +1058,8 @@ class _CostBasisPass:
         """
         assert self.canada is not None
         if replay is not None:
-            self._prices = replay.prices
-        for operation in self.pool_operations.values():
+            self.prepared.prices = replay.prices
+        for operation in self.prepared.pool_operations.values():
             if (
                 not operation.in_events or operation.ignored_legs or
                 (treatment := self._pool_treatment(operation)) is None
@@ -1116,7 +1133,7 @@ class _CostBasisPass:
         """Reserve all legs before the ordinary pair lookup can value a subset of them."""
         ids = {_leg_id(leg) for leg in operation.legs}
         self._claimed_pair_ids.update(ids)
-        if ids & self._confirmed_standalone_ids:
+        if ids & self.prepared.confirmed_standalone_ids:
             return
         if operation.ignored_legs:
             self._skipped_event_ids.update(ids)
@@ -1133,7 +1150,7 @@ class _CostBasisPass:
         legs = outputs if exit_pool else inputs
         if not is_stale and not carry:
             self._skip_pool_purchases(
-                [ev for ev in outputs if _leg_id(ev) not in self.stored_basis],
+                [ev for ev in outputs if _leg_id(ev) not in self.prepared.stored_basis],
                 inputs, legs, carry,
             )
             return  # receive() restores the exact materialized rates
@@ -1149,7 +1166,7 @@ class _CostBasisPass:
             lp_value = lp.amount * lp_rate
 
         if not is_stale:
-            if (stored := self._stored_pool_weights.get(_leg_id(outputs[0]))) is None:
+            if (stored := self.prepared.stored_pool_weights.get(_leg_id(outputs[0]))) is None:
                 self._skip_pool_purchases(outputs, inputs, legs, carry)
                 return
             stored_weights, fees = stored
@@ -1377,7 +1394,7 @@ class _CostBasisPass:
         if joining and carry:
             fees = (
                 self._pool_fees(operation, identifier)
-                if is_stale else self._stored_pool_fees.get(identifier, ZERO)
+                if is_stale else self.prepared.stored_pool_fees.get(identifier, ZERO)
             )
             transfer = _PoolTransfer(legs, [], [], fees, fee_ids, position=position)
             for leg in legs:
@@ -1396,10 +1413,10 @@ class _CostBasisPass:
             if joining:
                 weights = []
                 for i, leg in enumerate(legs):
-                    if (stored_proceeds := self._stored_pool_proceeds.get(_leg_id(leg))) is None:
+                    if (proceeds := self.prepared.stored_pool_proceeds.get(_leg_id(leg))) is None:
                         return
-                    weights.append(((leg.asset.identifier, i), stored_proceeds))
-                fees = self._stored_pool_fees.get(identifier, ZERO)
+                    weights.append(((leg.asset.identifier, i), proceeds))
+                fees = self.prepared.stored_pool_fees.get(identifier, ZERO)
                 old = self.lots.extract(bucket, Asset(position.token), ONE, anchor)
                 if len(old) == 0:
                     return
@@ -1413,20 +1430,21 @@ class _CostBasisPass:
                 )
             else:
                 self._skip_pool_purchases(
-                    [ev for ev in legs if _leg_id(ev) not in self.stored_basis], (), legs, False,
+                    [ev for ev in legs if _leg_id(ev) not in self.prepared.stored_basis],
+                    (), legs, False,
                 )
             return
 
         fees = self._pool_fees(operation, identifier) if is_stale else ZERO
         if not is_stale and carry:
-            if (saved := self._stored_pool_weights.get(identifier)) is not None:
+            if (saved := self.prepared.stored_pool_weights.get(identifier)) is not None:
                 saved_weights, fees = saved
                 weights = [
                     ((leg.asset.identifier, i), FVal(saved_weights[i]))
                     for i, leg in enumerate(legs)
                 ]
             elif len(legs) == 1 and position.fraction != ZERO:
-                fees = self._stored_pool_fees.get(identifier, ZERO)
+                fees = self.prepared.stored_pool_fees.get(identifier, ZERO)
                 weights = [((anchor.asset.identifier, 0), ONE)]
             else:
                 self._skip_pool_purchases(legs, (), legs, True)
@@ -1778,9 +1796,9 @@ class _CostBasisPass:
                 bucket=_event_issue_bucket(
                     missing,
                     treat_eth2_as_eth=treat_eth2_as_eth,
-                    swapped_asset_ids=self._swapped_asset_ids,
-                    fiat_asset_ids=self._fiat_asset_ids,
-                    bucket_cache=self._bucket_cache,
+                    swapped_asset_ids=self.prepared.swapped_asset_ids,
+                    fiat_asset_ids=self.prepared.fiat_asset_ids,
+                    bucket_cache=self.prepared.bucket_cache,
                 ),
                 direction='swap',
             )
@@ -1835,9 +1853,9 @@ class _CostBasisPass:
                             bucket=_event_issue_bucket(
                                 fee_event,
                                 treat_eth2_as_eth=treat_eth2_as_eth,
-                                swapped_asset_ids=self._swapped_asset_ids,
-                                fiat_asset_ids=self._fiat_asset_ids,
-                                bucket_cache=self._bucket_cache,
+                                swapped_asset_ids=self.prepared.swapped_asset_ids,
+                                fiat_asset_ids=self.prepared.fiat_asset_ids,
+                                bucket_cache=self.prepared.bucket_cache,
                             ),
                             direction='fee',
                         )
@@ -1893,9 +1911,9 @@ class _CostBasisPass:
                     bucket=_event_issue_bucket(
                         fee_event,
                         treat_eth2_as_eth=treat_eth2_as_eth,
-                        swapped_asset_ids=self._swapped_asset_ids,
-                        fiat_asset_ids=self._fiat_asset_ids,
-                        bucket_cache=self._bucket_cache,
+                        swapped_asset_ids=self.prepared.swapped_asset_ids,
+                        fiat_asset_ids=self.prepared.fiat_asset_ids,
+                        bucket_cache=self.prepared.bucket_cache,
                     ),
                     direction='fee',
                 )
@@ -1925,8 +1943,8 @@ class _CostBasisPass:
             # The receipt includes any capitalized fees. Only the gross one-to-one
             # exchange rate measures the value of the newly earned units.
             reward_rate=(
-                out_rate if taxable and priced and out_event.identifier in self.claims.exchanges
-                else None
+                out_rate if taxable and priced and
+                out_event.identifier in self.claims.tokens.exchanges else None
             ),
         )
         self._swap_proceeds[out_event.identifier] = _SwapSpend(
@@ -2148,7 +2166,7 @@ class _CostBasisPass:
 
         assert event.identifier is not None
         lots_json: str | None
-        payment_amount = self.prefork_payment_amounts.get(event.identifier)
+        payment_amount = self.prepared.prefork_payment_amounts.get(event.identifier)
         inherited_sources = self.claims.inherited_receipts.pop(event.identifier, None)
         if direction == CostBasisDirection.RECEIVE:
             assert lots_consumed is None
@@ -2505,7 +2523,7 @@ class _CostBasisPass:
         Reuse the mixed withdrawal metadata used by ETH2 so checkpoint replay and exports
         can distinguish the reward price from the blended basis of the incoming transfer.
         """
-        claim_return = out_event_id is not None or event.identifier in self.claims.exchanges
+        claim_return = out_event_id is not None or event.identifier in self.claims.tokens.exchanges
         protocol = (
             event.counterparty if claim_return and isinstance(event, EvmEvent) else source.protocol
         )
@@ -2758,7 +2776,7 @@ class _CostBasisPass:
         assert event.identifier is not None
         if (
             not is_stale and
-            (stored := self.stored_basis.get(event.identifier)) is not None
+            (stored := self.prepared.stored_basis.get(event.identifier)) is not None
         ):
             return stored
         if swap_basis is not None:
@@ -2857,7 +2875,6 @@ class _CostBasisPass:
             events: list[HistoryBaseEntry],
             groups: Mapping[str, list[HistoryBaseEntry]],
             wrapped_indices: list[int],
-            confirmed_standalone_ids: set[int],
             mark_unresolved: Callable[[Sequence[HistoryBaseEntry]], None],
     ) -> None:
         """Reserve supplies and redemptions after pool and debt operations claim their legs."""
@@ -2866,7 +2883,8 @@ class _CostBasisPass:
             ev = events[idx]
             if (
                 not isinstance(ev, EvmEvent) or not ev.counterparty or ev.amount <= ZERO or
-                ev.identifier in self.reserved_leg_ids or ev.identifier in confirmed_standalone_ids
+                ev.identifier in self.prepared.reserved_leg_ids or
+                ev.identifier in self.prepared.confirmed_standalone_ids
             ):
                 continue
             joining = ev.event_subtype in (
@@ -2895,27 +2913,27 @@ class _CostBasisPass:
             if len(indices) == 1 and self.rules.has_event_override(_leg_id(events[indices[0]])):
                 continue
             pairs, unresolved = split_conversions(
-                events, indices, self.receipt_tokens, groups[group_id],
+                events, indices, self.prepared.receipt_tokens, groups[group_id],
             )
             if strict:
                 mark_unresolved(unresolved)
             for outgoing, incoming in pairs:
                 out_id, in_id = _leg_id(outgoing), _leg_id(incoming)
                 if protocol in BALANCE_ACCRUING_PROTOCOLS:
-                    self.claims.exchanges[out_id] = incoming
+                    self.claims.tokens.exchanges[out_id] = incoming
                 if self._carry_conversion(outgoing, incoming):
-                    self.wrapped_pairs[out_id] = incoming
-                    self.reserved_leg_ids.update((out_id, in_id))
+                    self.prepared.wrapped_pairs[out_id] = incoming
+                    self.prepared.reserved_leg_ids.update((out_id, in_id))
                     if self.canada is not None:
                         self.canada.register_transfer((outgoing, incoming), self.ignored_asset_ids)
                 elif (
                     (rule := self.rules.get(outgoing)) is not None and
                     rule.accounting_treatment == TxAccountingTreatment.SWAP
                 ):
-                    self.paired_receipts[in_id] = out_id
+                    self.prepared.paired_receipts[in_id] = out_id
                 else:
                     # A deposit's carry rule must not bypass a conflicting receipt override.
-                    self.reserved_leg_ids.update((out_id, in_id))
+                    self.prepared.reserved_leg_ids.update((out_id, in_id))
 
     def index_standalone_claim(self, event: HistoryBaseEntry) -> None:
         """Only infer a missing leg when the effective rule permits carrying principal."""
@@ -2926,18 +2944,18 @@ class _CostBasisPass:
             if self.france is None and self.canada is None:
                 # With no rule, cash-only entries are priced independently. They still
                 # establish the wallet's supply history for subsequent interest.
-                self.unruled_claims.add(event.identifier)
+                self.prepared.unruled_claims.add(event.identifier)
                 return
         elif (
             rule.taxable or rule.count_entire_amount_spend or rule.count_cost_basis_pnl or
             rule.accounting_treatment != TxAccountingTreatment.BASIS_TRANSFER
         ):
             if event.event_type == HistoryEventType.WITHDRAWAL:
-                self.claims.repriced_returns.add(event.identifier)
+                self.claims.tokens.repriced_returns.add(event.identifier)
                 return
             if self.france is None or rule.taxable:
                 return
-        self.claims.exchanges[event.identifier] = None
+        self.claims.tokens.exchanges[event.identifier] = None
 
     def _transfer_claim(
             self,
@@ -2946,7 +2964,7 @@ class _CostBasisPass:
             is_stale: bool,
     ) -> bool:
         """Reconcile a standalone deposit or withdrawal with the wallet's reserve."""
-        if event.identifier in self.claims.repriced_returns:
+        if event.identifier in self.claims.tokens.repriced_returns:
             # Even without a decoded burn, retire the principal before pricing the receipt.
             claim, debit, principal = self.claims.custom_return(
                 event, claim_reserve(event, bucket),
@@ -2968,8 +2986,8 @@ class _CostBasisPass:
             return False
 
         if (
-            event.identifier not in self.claims.exchanges or
-            self.claims.exchanges[event.identifier] is not None
+            event.identifier not in self.claims.tokens.exchanges or
+            self.claims.tokens.exchanges[event.identifier] is not None
         ):
             return False
 
@@ -2995,7 +3013,7 @@ class _CostBasisPass:
         ):
             return None
 
-        if event.identifier in self.unruled_claims:
+        if event.identifier in self.prepared.unruled_claims:
             _, _, interest = self.claims.redeem(claim_reserve(event, bucket), event.amount)
             return interest
         return self.claims.interest.get(_leg_id(event))
@@ -3055,7 +3073,7 @@ class _CostBasisPass:
             self.france is not None and
             swap_basis is None and event.identifier not in self.france.taxed_returns and
             ((split and interest == ZERO) or (
-                not taxable and event.identifier in self.receipt_tokens.supply_mints
+                not taxable and event.identifier in self.prepared.receipt_tokens.supply_mints
             ))
         )
         # Resolving a standalone bridge withdrawal as external income changes it to RECEIVE.
@@ -3165,9 +3183,9 @@ class _CostBasisPass:
             if source not in self.blocked_buckets and self.lots.has_bucket(source):
                 self.sync_prefork_bitcoin(source, child)
 
-        if event.identifier in self.unruled_claims:
+        if event.identifier in self.prepared.unruled_claims:
             self.claims.exchange(event, bucket)
-        if (receipt := self.claims.exchanges.get(event.identifier)) is None:
+        if (receipt := self.claims.tokens.exchanges.get(event.identifier)) is None:
             debit, requested = self.claims.debit(event, bucket)
         else:
             bucket, debit, requested = self.claims.custom_return(
@@ -3451,7 +3469,7 @@ class _CostBasisPass:
             self.uk_plan.scaled_receipts.add(in_event.identifier)
         principal = covered = event.amount
         reward = ZERO
-        if self.claims.exchanges.get(event.identifier) is in_event:
+        if self.claims.tokens.exchanges.get(event.identifier) is in_event:
             source, destination, covered, reward = self.claims.exchange(
                 event, source, in_event, destination,
             )
@@ -3729,7 +3747,7 @@ class _CostBasisPass:
                 BaseEventSettings | None,
                 TxAccountingTreatment | None,
             ] | None = None
-            if (paired := self.wrapped_pairs.get(event.identifier)) is not None or (
+            if (paired := self.prepared.wrapped_pairs.get(event.identifier)) is not None or (
                 self.matched_transfers.has_deferred_state and
                 not self.is_event_suppressed(event.identifier)
             ):
@@ -3749,7 +3767,7 @@ class _CostBasisPass:
                     rule=rule,
                     bucket_directions=bucket_directions,
                     next_buckets=next_buckets,
-                    fiat_asset_ids=self._fiat_asset_ids,
+                    fiat_asset_ids=self.prepared.fiat_asset_ids,
                 )
                 if (
                     paired is not None and self.france is not None and
@@ -3803,7 +3821,7 @@ class _CostBasisPass:
             isinstance(event, EthBlockEvent | EthWithdrawalEvent) and
             self.tracked_eth_accounts is not None and
             event.location_label not in self.tracked_eth_accounts and
-            event.identifier not in self.eigenpods.withdrawals
+            event.identifier not in self.prepared.eigenpods.withdrawals
         ) or (
             self.settings.eth_staking_taxable_after_withdrawal_enabled and
             event.location == LOCATION_KRAKEN and
@@ -3836,13 +3854,13 @@ class _CostBasisPass:
             return
         if isinstance(self.lots, UKInventory) and self.lots.matching.gaps.additions:
             self.lots.matching.gaps.activate(event.identifier)
-        if (operation := self.pool_operations.pop(event.identifier, None)) is not None:
+        if (operation := self.prepared.pool_operations.get(event.identifier)) is not None:
             self._start_pool_operation(operation, is_stale)
         if (transfer := self._pool_transfers.pop(event.identifier, None)) is not None:
             self._apply_pool_transfer(transfer, event, is_stale)
             return
 
-        if event.identifier in self.unresolved_wrapped or (
+        if event.identifier in self.prepared.unresolved_wrapped or (
             self.canada is not None and event.identifier in self.canada.suppressed
         ):
             return
@@ -3894,13 +3912,13 @@ class _CostBasisPass:
                 rule=rule,
                 bucket_directions=bucket_directions,
                 next_buckets=next_buckets,
-                fiat_asset_ids=self._fiat_asset_ids,
+                fiat_asset_ids=self.prepared.fiat_asset_ids,
             )
         if treatment is not None:
             assert next_event is not None
-            if (
-                event.identifier in self._confirmed_standalone_ids or
-                (next_event.identifier is not None and next_event.identifier in self._confirmed_standalone_ids)  # noqa: E501
+            standalone = self.prepared.confirmed_standalone_ids
+            if event.identifier in standalone or (
+                next_event.identifier is not None and next_event.identifier in standalone
             ):
                 treatment = None
             elif self._should_skip_ignored_group(
@@ -3937,7 +3955,7 @@ class _CostBasisPass:
                 self.blocked_buckets.add(validator_eth2_bucket(event.validator_index))
             return
 
-        shared = self.prefork_transfers.get(event.identifier)
+        shared = self.prepared.prefork_transfers.get(event.identifier)
         if self.prefork_btc_lots and timestamp < BTC_BCH_FORK_TS:
             # Commit purchases before the debit so BCH can use replacement lots even
             # when the surviving event was decoded on the other chain.
@@ -4100,7 +4118,7 @@ class _CostBasisPass:
             source not in self.blocked_buckets and
             destination not in self.blocked_buckets
         ):
-            if (move := self.eigenpods.moves.get(event.identifier)) is not None:
+            if (move := self.prepared.eigenpods.moves.get(event.identifier)) is not None:
                 self._move_eigenpod_lots(event, move, source, destination, is_stale)
             elif (
                 source.protocol == CPT_THEGRAPH and
@@ -4122,7 +4140,7 @@ class _CostBasisPass:
                 principal = self.lots.amount_remaining(source)
                 if (reward := staking_reward(
                     event, source, principal, self.settings.negative_balance_dust_threshold,
-                    self.harvest_principals,
+                    self.prepared.harvest_principals,
                 )) > ZERO:
                     self._withdraw_with_reward(event, source, destination, reward, is_stale)
                 elif principal > event.amount and is_harvest_exit(event, source):
@@ -4598,12 +4616,6 @@ def _handle_ignored_swap_slice(
         standalone_resolutions: _StandaloneSwapResolutions,
         treat_eth2_as_eth: bool,
         cost_basis_pass: _CostBasisPass,
-        confirmed_standalone_ids: set[int],
-        *,
-        swapped_asset_ids: Mapping[str, str] | None = None,
-        fiat_asset_ids: Mapping[str, bool] | None = None,
-        bucket_cache: EventBucketsCache | None = None,
-        single_exchange_labels: Mapping[str, str] | None = None,
 ) -> bool:
     """Detect ignored-asset INCOMPLETE_SWAP issues; return True if any leg was ignored."""
     ignored_legs = [ev for ev in slice_events if ev.asset.identifier in ignored_asset_ids]
@@ -4620,10 +4632,7 @@ def _handle_ignored_swap_slice(
         reason='ignored_asset',
         excluded_assets=[ev.asset.identifier for ev in ignored_legs],
         treat_eth2_as_eth=treat_eth2_as_eth,
-        swapped_asset_ids=swapped_asset_ids,
-        fiat_asset_ids=fiat_asset_ids,
-        bucket_cache=bucket_cache,
-        single_exchange_labels=single_exchange_labels,
+        prepared=cost_basis_pass.prepared,
     )
     slice_is_stale = (
         cost_basis_pass.from_ts is None or
@@ -4644,7 +4653,7 @@ def _handle_ignored_swap_slice(
         candidate is not None and
         _matches_standalone_swap_resolution(candidate, standalone_resolutions)
     ):
-        confirmed_standalone_ids.update(
+        cost_basis_pass.prepared.confirmed_standalone_ids.update(
             ev.identifier for ev in active_legs if ev.identifier is not None
         )
     return True
@@ -4715,16 +4724,13 @@ def _detect_incomplete_swaps(
         *,
         user_pool_addresses: UserPoolsInput | None = None,
         positions: Mapping[int, PositionChange] | None = None,
-        swapped_asset_ids: Mapping[str, str] | None = None,
-        fiat_asset_ids: Mapping[str, bool] | None = None,
-        bucket_cache: EventBucketsCache | None = None,
-        single_exchange_labels: Mapping[str, str] | None = None,
-) -> set[int]:
-    """Reserve pool and redemption legs, record incomplete swaps and return standalone IDs.
+) -> None:
+    """Reserve pool and redemption legs, record incomplete swaps and mark standalone IDs.
 
     Order adjacent matched redemptions and delay early receipt token mints for replay.
     """
     canada = cost_basis_pass.canada
+    prepared = cost_basis_pass.prepared
     groups: dict[str, list[HistoryBaseEntry]] = {}
     wrapped_indices: list[int] = []
     for idx, ev in enumerate(events):
@@ -4743,13 +4749,13 @@ def _detect_incomplete_swaps(
         ):
             wrapped_indices.append(idx)
 
-    confirmed_standalone_ids: set[int] = set()
+    confirmed_standalone_ids = prepared.confirmed_standalone_ids
     pool_legs = group_liquidity_pool_operations(
         events, ignored_asset_ids, user_pool_addresses or set(), positions,
     )
     for group_events in groups.values():
         if len(group_events) > 1:
-            cost_basis_pass.borrowing.index_interest(group_events, rules)
+            prepared.explicit_interest.update(explicit_interest_payments(group_events, rules))
             confirmed_standalone_ids.update(_debt_repayment_burn_ids(group_events))
 
     for idx, operation in pool_legs.items():
@@ -4760,14 +4766,14 @@ def _detect_incomplete_swaps(
             # Match reserves and validate WETH payouts before assuming an LP exit.
             continue
         anchor = _leg_id(events[idx])
-        if anchor in cost_basis_pass.reserved_leg_ids or anchor in confirmed_standalone_ids:
+        if anchor in prepared.reserved_leg_ids or anchor in confirmed_standalone_ids:
             continue
         legs = operation.legs
         leg_ids = {_leg_id(leg) for leg in legs}
         if leg_ids & confirmed_standalone_ids:
             continue
-        cost_basis_pass.reserved_leg_ids.update(leg_ids)
-        cost_basis_pass.pool_operations[anchor] = operation
+        prepared.reserved_leg_ids.update(leg_ids)
+        prepared.pool_operations[anchor] = operation
         if operation.is_complete:
             continue
 
@@ -4783,18 +4789,13 @@ def _detect_incomplete_swaps(
                     standalone_resolutions=standalone_resolutions,
                     treat_eth2_as_eth=treat_eth2_as_eth,
                     cost_basis_pass=cost_basis_pass,
-                    confirmed_standalone_ids=confirmed_standalone_ids,
-                    swapped_asset_ids=swapped_asset_ids, fiat_asset_ids=fiat_asset_ids,
-                    bucket_cache=bucket_cache, single_exchange_labels=single_exchange_labels,
                 )
         elif (
             (cost_basis_pass.from_ts is None or
              events[idx].timestamp >= cost_basis_pass.from_ts) and
             (candidate := _build_incomplete_swap_candidate(
                 group_events=legs, present_legs=legs, reason='missing_counterpart_leg',
-                excluded_assets=[], treat_eth2_as_eth=treat_eth2_as_eth,
-                swapped_asset_ids=swapped_asset_ids, fiat_asset_ids=fiat_asset_ids,
-                bucket_cache=bucket_cache, single_exchange_labels=single_exchange_labels,
+                excluded_assets=[], treat_eth2_as_eth=treat_eth2_as_eth, prepared=prepared,
             )) is not None
         ):
             bucket, start, end, payload = candidate
@@ -4815,9 +4816,7 @@ def _detect_incomplete_swaps(
         if not active or (candidate := _build_incomplete_swap_candidate(
             group_events=legs, present_legs=active,
             reason='ignored_asset' if excluded else 'missing_counterpart_leg',
-            excluded_assets=excluded, treat_eth2_as_eth=treat_eth2_as_eth,
-            swapped_asset_ids=swapped_asset_ids, fiat_asset_ids=fiat_asset_ids,
-            bucket_cache=bucket_cache, single_exchange_labels=single_exchange_labels,
+            excluded_assets=excluded, treat_eth2_as_eth=treat_eth2_as_eth, prepared=prepared,
         )) is None:
             return
 
@@ -4831,19 +4830,19 @@ def _detect_incomplete_swaps(
         if _matches_standalone_swap_resolution(candidate, standalone_resolutions):
             confirmed_standalone_ids.update(ids)
         else:
-            cost_basis_pass.reserved_leg_ids.update(ids)
+            prepared.reserved_leg_ids.update(ids)
             if canada is None:
-                cost_basis_pass.unresolved_wrapped.update(ids)
+                prepared.unresolved_wrapped.update(ids)
             else:
                 canada.suppressed.update(ids)
 
     if wrapped_indices:
         cost_basis_pass.index_wrapped_pairs(
-            events, groups, wrapped_indices, confirmed_standalone_ids, mark_unresolved,
+            events, groups, wrapped_indices, mark_unresolved,
         )
 
-    reserved_ids = confirmed_standalone_ids | cost_basis_pass.reserved_leg_ids
-    tokens = cost_basis_pass.receipt_tokens
+    reserved_ids = confirmed_standalone_ids | prepared.reserved_leg_ids
+    tokens = prepared.receipt_tokens
     supply_groups = {
         events[i].group_identifier for i in wrapped_indices if (
             events[i].event_subtype == HistoryEventSubType.DEPOSIT_FOR_WRAPPED and
@@ -4861,7 +4860,7 @@ def _detect_incomplete_swaps(
         if implicit:
             # A missing mint must not consume an unrelated same-transaction receive.
             reserved_ids.update(implicit)
-            cost_basis_pass.reserved_leg_ids.update(implicit)
+            prepared.reserved_leg_ids.update(implicit)
         blocked_deposits: set[int] = set()
         for deposit in group_events:
             if (
@@ -4889,22 +4888,22 @@ def _detect_incomplete_swaps(
                 ))
             ):
                 reserved_ids.update((deposit_id, mint.identifier))
-                cost_basis_pass.reserved_leg_ids.update((deposit_id, mint.identifier))
+                prepared.reserved_leg_ids.update((deposit_id, mint.identifier))
 
-    cost_basis_pass.paired_receipts.update(tokens.supply_mints)
+    prepared.paired_receipts.update(tokens.supply_mints)
     for group_events in groups.values():
         swap_slices, basis_transfer_slices, unpaired_swap_slice, other_events = (
             _partition_group_slices(
                 group_events=group_events,
                 standalone_ids=reserved_ids,
-                paired_receipts=cost_basis_pass.paired_receipts,
+                paired_receipts=prepared.paired_receipts,
                 rules=rules,
                 ignored_asset_ids=ignored_asset_ids,
                 treat_eth2_as_eth=treat_eth2_as_eth,
-                swapped_asset_ids=swapped_asset_ids,
-                fiat_asset_ids=fiat_asset_ids,
-                bucket_cache=bucket_cache,
-                single_exchange_labels=single_exchange_labels,
+                swapped_asset_ids=prepared.swapped_asset_ids,
+                fiat_asset_ids=prepared.fiat_asset_ids,
+                bucket_cache=prepared.bucket_cache,
+                single_exchange_labels=prepared.single_exchange_labels,
             )
         )
         if canada is not None:
@@ -4917,15 +4916,10 @@ def _detect_incomplete_swaps(
                 standalone_resolutions=standalone_resolutions,
                 treat_eth2_as_eth=treat_eth2_as_eth,
                 cost_basis_pass=cost_basis_pass,
-                confirmed_standalone_ids=confirmed_standalone_ids,
-                swapped_asset_ids=swapped_asset_ids,
-                fiat_asset_ids=fiat_asset_ids,
-                bucket_cache=bucket_cache,
-                single_exchange_labels=single_exchange_labels,
             ):
                 for leg in slice_events:
                     if (leg_id := _leg_id(leg)) not in confirmed_standalone_ids:
-                        cost_basis_pass.matched_transfers.skip_endpoint(leg_id)
+                        prepared.skipped_endpoints.add(leg_id)
                         if cost_basis_pass.canada is not None:
                             cost_basis_pass.canada.excluded.add(leg_id)
 
@@ -4937,11 +4931,6 @@ def _detect_incomplete_swaps(
                 standalone_resolutions=standalone_resolutions,
                 treat_eth2_as_eth=treat_eth2_as_eth,
                 cost_basis_pass=cost_basis_pass,
-                confirmed_standalone_ids=confirmed_standalone_ids,
-                swapped_asset_ids=swapped_asset_ids,
-                fiat_asset_ids=fiat_asset_ids,
-                bucket_cache=bucket_cache,
-                single_exchange_labels=single_exchange_labels,
             ) and
             not _has_zero_amount_counterpart_leg(unpaired_swap_slice, other_events) and
             not _is_standalone_non_swap_slice(unpaired_swap_slice)
@@ -4955,11 +4944,7 @@ def _detect_incomplete_swaps(
                 present_legs=[ev for ev in unpaired_swap_slice if ev.amount > ZERO],
                 reason='missing_counterpart_leg',
                 excluded_assets=[],
-                treat_eth2_as_eth=treat_eth2_as_eth,
-                swapped_asset_ids=swapped_asset_ids,
-                fiat_asset_ids=fiat_asset_ids,
-                bucket_cache=bucket_cache,
-                single_exchange_labels=single_exchange_labels,
+                treat_eth2_as_eth=treat_eth2_as_eth, prepared=prepared,
             )) is not None:
                 anchor_bucket, ts_start, ts_end, payload = candidate
                 cost_basis_pass.record_issue(
@@ -4972,7 +4957,6 @@ def _detect_incomplete_swaps(
                 )
 
     tokens.order_supply_mints(events)
-    return confirmed_standalone_ids
 
 
 def _detect_unmatched_exchange_transfer_issues(
@@ -5559,6 +5543,8 @@ def _process_cost_basis(
             ) is not None and earlier_ts < from_ts:
                 from_ts = earlier_ts
 
+        prepared = _PreparedEvents(single_exchange_labels=single_exchange_labels)
+
         def _make_pass(
                 pass_from_ts: TimestampMS | None,
                 uk_plan: UKMatching | None = None,
@@ -5568,7 +5554,7 @@ def _process_cost_basis(
                 uk_plan=uk_plan,
                 rules=rules,
                 from_ts=pass_from_ts,
-                stored_basis={},
+                prepared=prepared,
                 tracked_eth_accounts=tracked_eth_accounts,
                 validator_types=validator_types,
                 ignored_asset_ids=ignored_asset_ids,
@@ -5654,7 +5640,6 @@ def _process_cost_basis(
 
             cost_basis_pass.from_ts = from_ts
 
-            stored_basis: dict[int, tuple[FVal, BasisSource]] = {}
             if from_ts is not None:
                 if cost_basis_pass.france is not None:
                     cost_basis_pass.france.load_retained_rows(cursor, start_ts, from_ts)
@@ -5674,11 +5659,11 @@ def _process_cost_basis(
                         if raw_lots_json and ('pool_weights' in raw_lots_json or POOL_FEES in raw_lots_json):  # noqa: E501
                             pool_data = json.loads(raw_lots_json)
                             if 'pool_weights' in pool_data:
-                                cost_basis_pass._stored_pool_weights[event_identifier] = (
+                                prepared.stored_pool_weights[event_identifier] = (
                                     pool_data['pool_weights'], FVal(pool_data.get(POOL_FEES, 0)),
                                 )
                             elif POOL_FEES in pool_data:
-                                cost_basis_pass._stored_pool_fees[event_identifier] = FVal(
+                                prepared.stored_pool_fees[event_identifier] = FVal(
                                     pool_data[POOL_FEES],
                                 )
                         continue
@@ -5691,8 +5676,7 @@ def _process_cost_basis(
                         raw_reward_basis != ''
                     ):
                         basis = FVal(raw_reward_basis)
-                    stored_basis[event_identifier] = (basis, basis_source)
-                cost_basis_pass.stored_basis = stored_basis
+                    prepared.stored_basis[event_identifier] = (basis, basis_source)
                 if cost_basis_pass.uk is not None:
                     cost_basis_pass.uk.retained_sales = {
                         event_id for event_id, in cursor.execute(
@@ -5718,7 +5702,7 @@ def _process_cost_basis(
                     ),
                 ):
                     if raw_proceeds is not None:
-                        cost_basis_pass._stored_pool_proceeds[event_identifier] = FVal(
+                        prepared.stored_pool_proceeds[event_identifier] = FVal(
                             raw_proceeds,
                         )
                     if (
@@ -5729,7 +5713,7 @@ def _process_cost_basis(
                         spend_lots and isinstance(spend_lots[0], dict)
                     ):
                         if isinstance(raw_fee := spend_lots[0].get(POOL_FEES), str):
-                            cost_basis_pass._stored_pool_fees[event_identifier] = FVal(raw_fee)
+                            prepared.stored_pool_fees[event_identifier] = FVal(raw_fee)
                         if (
                             (canada := cost_basis_pass.canada) is not None and
                             spend_lots[0].get(LOSS_PRICE_LINK)
@@ -5759,7 +5743,7 @@ def _process_cost_basis(
         if start_ts != 0:
             event_filter.timestamp_filter.from_ts = Timestamp(start_ts)
             event_filter.timestamp_filter.scaling_factor = None
-        raw_events, cost_basis_pass.eigenpods = get_accounting_events(
+        raw_events, prepared.eigenpods = get_accounting_events(
             cursor, events_db, event_filter,
         )
 
@@ -5767,8 +5751,8 @@ def _process_cost_basis(
             raw_events = exclude_shared_bitcoin_history(
                 cursor=cursor,
                 events=raw_events,
-                transfers=cost_basis_pass.prefork_transfers,
-                payment_amounts=cost_basis_pass.prefork_payment_amounts,
+                transfers=prepared.prefork_transfers,
+                payment_amounts=prepared.prefork_payment_amounts,
             )
 
         # A checkpoint contains the NFT lots but liquidity is denominated in pool
@@ -5799,7 +5783,7 @@ def _process_cost_basis(
                 # Remove invalid tags only on this pass's deserialized events.
                 ev.extra_data.pop(LP_PROFIT_EXTRA_DATA_KEY, None)
                 continue
-            cost_basis_pass.reserved_leg_ids.add(_leg_id(ev))
+            prepared.reserved_leg_ids.add(_leg_id(ev))
             lp_profit_events.append(ev)
 
         raw_events_by_id = {ev.identifier: ev for ev in raw_events if ev.identifier is not None}
@@ -5854,22 +5838,22 @@ def _process_cost_basis(
                          exit_id in positions) and
                         _lp_operation_matches_profit(exit_lp_op, expected_op_id)
                     ):
-                        cost_basis_pass._pending_exits.add(exit_id)
+                        prepared.pending_exits.add(exit_id)
                         in_window_profit_events.append(ev)
                         if (
                             from_ts is not None and
                             exit_ev.timestamp < from_ts <= ev.timestamp and
                             _persisted_exit_suppresses_profit(cursor, exit_id, from_ts)
                         ):
-                            cost_basis_pass._suppressed_profit_exits.add(exit_id)
+                            prepared.suppressed_profit_exits.add(exit_id)
                     elif not is_customized:
-                        cost_basis_pass._suppressed_profit_event_ids.add(ev_id)
+                        prepared.suppressed_profit_event_ids.add(ev_id)
                     continue
 
                 persisted = persisted_exits.get(exit_id)
                 if persisted is None:
                     if not is_customized:
-                        cost_basis_pass._suppressed_profit_event_ids.add(ev_id)
+                        prepared.suppressed_profit_event_ids.add(ev_id)
                     continue
 
                 (
@@ -5908,43 +5892,36 @@ def _process_cost_basis(
                 )
                 if not is_valid_pre_checkpoint:
                     if not is_customized:
-                        cost_basis_pass._suppressed_profit_event_ids.add(ev_id)
+                        prepared.suppressed_profit_event_ids.add(ev_id)
                     continue
                 if (
                     from_ts is not None and
                     ev.timestamp >= from_ts and
                     _persisted_exit_suppresses_profit(cursor, exit_id, from_ts)
                 ):
-                    cost_basis_pass._suppressed_profit_exits.add(exit_id)
+                    prepared.suppressed_profit_exits.add(exit_id)
 
     treat_eth2_as_eth = settings.treat_eth2_as_eth
     events = raw_events
-    swapped_asset_ids = resolve_bucket_asset_ids(
+    prepared.swapped_asset_ids = resolve_bucket_asset_ids(
         events=events,
         treat_eth2_as_eth=treat_eth2_as_eth,
     )
-    cost_basis_pass.harvest_principals = harvest_exit_principals(database, swapped_asset_ids)
-    fiat_asset_ids: dict[str, bool] = {}
+    prepared.harvest_principals = harvest_exit_principals(database, prepared.swapped_asset_ids)
     for ev in events:
         asset_id = ev.asset.identifier
-        if asset_id not in fiat_asset_ids:
+        if asset_id not in prepared.fiat_asset_ids:
             # For France, custom assets (e.g. shares) are non-digital consideration.
             # Like fiat, value them on exchange without carrying them as inventory.
-            fiat_asset_ids[asset_id] = (
+            prepared.fiat_asset_ids[asset_id] = (
                 not ev.asset.is_crypto() if cost_basis_pass.france is not None
                 else ev.asset.is_fiat()
             )
-    bucket_cache: EventBucketsCache = {
+    prepared.bucket_cache = {
         event_id: Bucket.eigenpod_transfer(move)
-        for event_id, move in cost_basis_pass.eigenpods.moves.items()
+        for event_id, move in prepared.eigenpods.moves.items()
     }
-    cost_basis_pass.set_event_caches(
-        swapped_asset_ids=swapped_asset_ids,
-        fiat_asset_ids=fiat_asset_ids,
-        bucket_cache=bucket_cache,
-        single_exchange_labels=single_exchange_labels,
-    )
-    cost_basis_pass._confirmed_standalone_ids = _detect_incomplete_swaps(
+    _detect_incomplete_swaps(
         user_pool_addresses=user_pool_addresses,
         positions=positions,
         events=events,
@@ -5953,14 +5930,10 @@ def _process_cost_basis(
         standalone_resolutions=standalone_resolutions,
         treat_eth2_as_eth=treat_eth2_as_eth,
         cost_basis_pass=cost_basis_pass,
-        swapped_asset_ids=swapped_asset_ids,
-        fiat_asset_ids=fiat_asset_ids,
-        bucket_cache=bucket_cache,
-        single_exchange_labels=single_exchange_labels,
     )
     if in_window_profit_events:
         exit_id_to_op: dict[int, LiquidityPoolOperation] = {}
-        for operation in cost_basis_pass.pool_operations.values():
+        for operation in prepared.pool_operations.values():
             if operation.operation_type == 'exit':
                 for leg in operation.out_events or operation.in_events:
                     exit_id_to_op[_leg_id(leg)] = operation
@@ -5977,11 +5950,11 @@ def _process_cost_basis(
                 not exit_op.is_complete or
                 (isinstance(expected_op_id, str) and exit_op.operation_id != expected_op_id)
             ):
-                cost_basis_pass._suppressed_profit_event_ids.add(ev_id)
+                prepared.suppressed_profit_event_ids.add(ev_id)
 
     with database.conn.read_ctx() as cursor:
-        if cost_basis_pass.pool_operations and (ambiguous := order_pool_cost_basis_events(
-            cursor, events, cost_basis_pass.pool_operations.values(),
+        if prepared.pool_operations and (ambiguous := order_pool_cost_basis_events(
+            cursor, events, prepared.pool_operations.values(),
         )):
             msg_aggregator.add_warning(
                 'Could not verify the transaction order for simultaneous liquidity pool events. '
@@ -5990,10 +5963,8 @@ def _process_cost_basis(
             )
         order_evm_blocks(cursor, events)
 
-    cost_basis_pass.matched_transfers.index_events(
-        events, frozenset(standalone), start_ts=start_ts, rules=rules,
-        transit_assets=cost_basis_pass.france.transit_assets if cost_basis_pass.france else None,
-    )
+    standalone_matches = frozenset(standalone)
+    cost_basis_pass.start_replay(events, standalone_matches, start_ts)
     forks = pending_forks(start_ts, ignored_asset_ids)
     if cost_basis_pass.canada is not None:
         try:
@@ -6011,7 +5982,7 @@ def _process_cost_basis(
             events=events,
             validators=cost_basis_pass.eth2,
             claims=cost_basis_pass.claims,
-            harvest_principals=cost_basis_pass.harvest_principals,
+            harvest_principals=prepared.harvest_principals,
             ignore_staking_receipt=cost_basis_pass._ignore_staking_receipt,
             event_buckets=cost_basis_pass._event_buckets,
             treat_eth2_as_eth=treat_eth2_as_eth,
@@ -6031,13 +6002,13 @@ def _process_cost_basis(
     pair_lookup = (
         IgnoredAwarePairLookup(
             events=events,
-            paired_receipts=cost_basis_pass.paired_receipts,
+            paired_receipts=prepared.paired_receipts,
             ignored_asset_ids=ignored_asset_ids,
             treat_eth2_as_eth=treat_eth2_as_eth,
-            swapped_asset_ids=swapped_asset_ids,
-            fiat_asset_ids=fiat_asset_ids,
-            bucket_cache=bucket_cache,
-            single_exchange_labels=single_exchange_labels,
+            swapped_asset_ids=prepared.swapped_asset_ids,
+            fiat_asset_ids=prepared.fiat_asset_ids,
+            bucket_cache=prepared.bucket_cache,
+            single_exchange_labels=prepared.single_exchange_labels,
         )
         if total_events != 0 else None
     )
@@ -6086,16 +6057,16 @@ def _process_cost_basis(
             actor.eth2.prebuffer_requests(events, idx)
 
         lookahead_pair = resolve_pair_lookahead(
-            reserved_ids=actor.reserved_leg_ids,
+            reserved_ids=prepared.reserved_leg_ids,
             events=events,
             idx=idx,
             rules=rules,
             treat_eth2_as_eth=treat_eth2_as_eth,
             pair_lookup=pair_lookup,
-            swapped_asset_ids=swapped_asset_ids,
-            fiat_asset_ids=fiat_asset_ids,
-            bucket_cache=bucket_cache,
-            single_exchange_labels=single_exchange_labels,
+            swapped_asset_ids=prepared.swapped_asset_ids,
+            fiat_asset_ids=prepared.fiat_asset_ids,
+            bucket_cache=prepared.bucket_cache,
+            single_exchange_labels=prepared.single_exchange_labels,
         )
         actor.apply(
             event=event,
@@ -6105,43 +6076,12 @@ def _process_cost_basis(
         )
 
     def plan_uk_matches() -> _CostBasisInterruption | dict[str, TimestampMS] | None:
-        """Resolve the same pairs, transfers, rules and prices as the writing pass.
-
-        Keep this walk read-only. Share immutable event inputs and the price cache, but
-        use a separate inventory so a sale can identify a purchase that has yet to occur.
-        """
+        """Identify future purchases using a separate inventory before writing any rows."""
         assert cost_basis_pass.uk is not None
         planner = _make_pass(from_ts, uk_plan=cost_basis_pass.uk)
         if restored_state is not None:
             planner.restore_checkpoint(restored_state)
-        planner._prices = cost_basis_pass._prices
-        planner.stored_basis = cost_basis_pass.stored_basis
-        planner._stored_pool_weights = cost_basis_pass._stored_pool_weights
-        planner._stored_pool_proceeds = cost_basis_pass._stored_pool_proceeds
-        planner._stored_pool_fees = cost_basis_pass._stored_pool_fees
-        planner.eigenpods = cost_basis_pass.eigenpods
-        planner.harvest_principals = cost_basis_pass.harvest_principals
-        planner.prefork_transfers = cost_basis_pass.prefork_transfers
-        planner.prefork_payment_amounts = cost_basis_pass.prefork_payment_amounts
-        planner.wrapped_pairs = cost_basis_pass.wrapped_pairs
-        planner.unruled_claims = cost_basis_pass.unruled_claims
-        planner.receipt_tokens = planner.claims.tokens = cost_basis_pass.receipt_tokens
-        planner.claims.exchanges = cost_basis_pass.claims.exchanges
-        planner.claims.repriced_returns = cost_basis_pass.claims.repriced_returns
-        planner.borrowing.explicit_interest = cost_basis_pass.borrowing.explicit_interest.copy()
-        planner.unresolved_wrapped = cost_basis_pass.unresolved_wrapped
-        planner.reserved_leg_ids = cost_basis_pass.reserved_leg_ids
-        planner.pool_operations = cost_basis_pass.pool_operations.copy()
-        planner._pending_exits = cost_basis_pass._pending_exits.copy()
-        planner._suppressed_profit_exits = cost_basis_pass._suppressed_profit_exits.copy()
-        planner._suppressed_profit_event_ids = cost_basis_pass._suppressed_profit_event_ids.copy()
-        planner._confirmed_standalone_ids = cost_basis_pass._confirmed_standalone_ids
-        planner.set_event_caches(
-            swapped_asset_ids, fiat_asset_ids, bucket_cache, single_exchange_labels,
-        )
-        planner.matched_transfers.index_events(
-            events, frozenset(standalone), start_ts=start_ts, rules=rules,
-        )
+        planner.start_replay(events, standalone_matches, start_ts)
         for idx, event in enumerate(events):
             if idx % MIN_EVENTS_PROCESSED_TO_SLEEP == 0:
                 checkpoint()
@@ -6194,7 +6134,7 @@ def _process_cost_basis(
             if retained_acb and event.identifier is not None:
                 # A shared transfer processes both rows at the surviving event.
                 retained_ids = (event.identifier,) if (
-                    shared := cost_basis_pass.prefork_transfers.get(event.identifier)
+                    shared := prepared.prefork_transfers.get(event.identifier)
                 ) is None else shared.event_ids()
                 for retained_id in retained_ids:
                     for bucket, direction, depleted in retained_acb.pop(retained_id, ()):
@@ -6295,7 +6235,7 @@ def _process_cost_basis(
                 canada.unpriced_joins.update(replay.missing)
             record_failure = False
             return _UnpricedJoins(
-                canada.unpriced_joins, cost_basis_pass._prices, modification_ts_at_start,
+                canada.unpriced_joins, prepared.prices, modification_ts_at_start,
             )
 
         # A terminal checkpoint may follow the last real event. Date it after the last

@@ -15,7 +15,7 @@ from rotkehlchen.serialization.deserialize import deserialize_evm_address
 from rotkehlchen.types import CHAINID_TO_SUPPORTED_BLOCKCHAIN
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
     from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
     from rotkehlchen.assets.asset import EvmToken
@@ -80,26 +80,30 @@ def _loan(event: EvmEvent) -> Loan | None:
     return Loan(event.location, account, event.asset.identifier, CPT_AAVE_V2, '')
 
 
+def explicit_interest_payments(
+        group: Sequence[HistoryBaseEntry],
+        rules: CostBasisRules,
+) -> Iterator[tuple[str, Loan, FVal]]:
+    for event in group:
+        if (
+            event.event_type == HistoryEventType.SPEND and
+            event.event_subtype in (
+                HistoryEventSubType.INTEREST, HistoryEventSubType.INTEREST_PAYMENT,
+                HistoryEventSubType.FEE,
+            ) and event.amount > ZERO and isinstance(event, EvmEvent) and
+            (loan := _loan(event)) is not None and
+            (rule := rules.get(event)) is not None and rule.taxable and
+            rule.count_entire_amount_spend
+        ):
+            yield event.group_identifier, loan, event.amount
+
+
 class Borrowing:
     """Track principal independently of transferable wallet lots across incremental passes."""
 
     def __init__(self) -> None:
         self.principal: dict[Loan, FVal] = {}
         self.explicit_interest: Counter[tuple[str, Loan, FVal]] = Counter()
-
-    def index_interest(self, group: Sequence[HistoryBaseEntry], rules: CostBasisRules) -> None:
-        for event in group:
-            if (
-                event.event_type == HistoryEventType.SPEND and
-                event.event_subtype in (
-                    HistoryEventSubType.INTEREST, HistoryEventSubType.INTEREST_PAYMENT,
-                    HistoryEventSubType.FEE,
-                ) and event.amount > ZERO and isinstance(event, EvmEvent) and
-                (loan := _loan(event)) is not None and
-                (rule := rules.get(event)) is not None and rule.taxable and
-                rule.count_entire_amount_spend
-            ):
-                self.explicit_interest[event.group_identifier, loan, event.amount] += 1
 
     def apply(self, event: HistoryBaseEntry) -> FVal:
         """Return only the excess paid beyond observed principal. An unmatched payment
