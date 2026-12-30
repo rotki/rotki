@@ -1,10 +1,11 @@
 import re
 from contextlib import nullcontext
 from typing import TYPE_CHECKING
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import call, patch
 
 import pytest
 
+from rotkehlchen.chain.bitcoin.btc.constants import BLOCKSTREAM_BASE_URL, MEMPOOL_SPACE_BASE_URL
 from rotkehlchen.chain.bitcoin.hdkey import HDKey, XpubType
 from rotkehlchen.chain.bitcoin.secp256k1 import PublicKey
 from rotkehlchen.chain.bitcoin.utils import (
@@ -510,6 +511,7 @@ BLOCKCHAIN_INFO_RESULT = {
 }
 
 
+@pytest.mark.usefixtures('inquirer')
 def test_bitcoin_balance_api_resolver(
         network_mocking: bool,
         bitcoin_manager: BitcoinManager,
@@ -541,44 +543,41 @@ def test_bitcoin_balance_api_resolver(
         balances = bitcoin_manager.query_balances(addresses)
     check_balances(balances)
 
-    def mock_query_blockstream_or_mempool(only_blockstream: bool, **kwargs):
-        if only_blockstream and 'blockstream' in kwargs['url']:
-            raise RemoteError('Fatality', cause=FailureCause.NETWORK)
+    def fail_blockstream(**kwargs):
+        if kwargs['url'].startswith(BLOCKSTREAM_BASE_URL):
+            raise RemoteError('Blockstream unavailable', cause=FailureCause.NETWORK)
 
         return request_get_dict(**kwargs)
 
-    # First source fails
-    with patch(
-            'rotkehlchen.chain.bitcoin.btc.manager.BitcoinManager._query_blockchain_info',
-            MagicMock(side_effect=KeyError('someProperty')),
+    with (
+        patch.object(bitcoin_manager, '_query_blockchain_info', side_effect=KeyError('addresses')),
+        blockstream_mempool_mock as http,
     ):
-        with blockstream_mempool_mock:
-            balances = bitcoin_manager.query_balances(addresses)
-        check_balances(balances)
+        check_balances(bitcoin_manager.query_balances(addresses))
+        if http is not None:
+            assert http.call_args.kwargs['url'].startswith(BLOCKSTREAM_BASE_URL)
 
-        # Second source fails
         with patch(
-            'rotkehlchen.chain.bitcoin.btc.manager.request_get_dict',
-            new=lambda *args, **kwargs: mock_query_blockstream_or_mempool(
-                only_blockstream=True,
-                **kwargs,
-            ),
+            'rotkehlchen.chain.bitcoin.utils.request_get_dict',
+            side_effect=fail_blockstream,
         ):
-            with blockstream_mempool_mock:
-                balances = bitcoin_manager.query_balances(addresses)
-            check_balances(balances)
+            check_balances(bitcoin_manager.query_balances(addresses))
+            if http is not None:
+                assert http.call_args.kwargs['url'].startswith(MEMPOOL_SPACE_BASE_URL)
 
-            # Third source fails - FATALITY!!!
-            with patch(
-                'rotkehlchen.chain.bitcoin.btc.manager.request_get_dict',
-                new=lambda *args, **kwargs: mock_query_blockstream_or_mempool(
-                    only_blockstream=False,
-                    **kwargs,
-                ),
-            ):
-                bitcoin_manager.query_balances(addresses)
+        with (
+            patch(
+                'rotkehlchen.chain.bitcoin.utils.request_get_dict',
+                side_effect=RemoteError('Explorer unavailable', cause=FailureCause.NETWORK),
+            ),
+            pytest.raises(RemoteError, match='failed for all available APIs') as exc_info,
+        ):
+            bitcoin_manager.query_balances(addresses)
+        for source in ('blockchain.info', 'blockstream.info', 'mempool.space'):
+            assert source in str(exc_info.value)
 
 
+@pytest.mark.usefixtures('inquirer')
 def test_local_bitcoin_mempool_api(
         network_mocking: bool,
         bitcoin_manager: BitcoinManager,
@@ -613,22 +612,15 @@ def test_local_bitcoin_mempool_api(
         side_effect=_mock_blockstream_or_mempool_query,
     ) if network_mocking else nullcontext()
 
-    find_usd_price_mock = patch(
-        'rotkehlchen.inquirer.Inquirer.find_usd_price',
-        return_value=90_000,
-    ) if network_mocking else nullcontext()
-
-    # Test balances are returned properly if first source works
     with blockstream_mempool_mock as mock_mempool:
-        with find_usd_price_mock:
-            bitcoin_manager.query_balances(addresses)
+        balances = bitcoin_manager.query_balances(addresses)
+        assert set(balances) == set(addresses)
 
-        expected_calls = [
-            call(url=f'https://localhost:4080/api/address/{address}', timeout=5)
-            for address in addresses
-        ]
-
-        mock_mempool.assert_has_calls(expected_calls)  # type: ignore
+        if mock_mempool is not None:
+            mock_mempool.assert_has_calls([
+                call(url=f'{endpoint}/api/address/{address}', timeout=5)
+                for address in addresses
+            ])
 
 
 def _mock_blockstream_or_mempool_query(url, **kwargs):  # pylint: disable=unused-argument
