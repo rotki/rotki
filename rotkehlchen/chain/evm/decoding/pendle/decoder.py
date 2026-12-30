@@ -13,6 +13,7 @@ from rotkehlchen.chain.evm.constants import (
     SWAPPED_TOPIC,
     ZERO_ADDRESS,
 )
+from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
 from rotkehlchen.chain.evm.decoding.interfaces import (
     EvmDecoderInterface,
     ReloadableDecoderMixin,
@@ -497,6 +498,24 @@ class PendleCommonDecoder(EvmDecoderInterface, ReloadableDecoderMixin):
         if len(in_events) == 0 or len(out_events) == 0:
             log.error(f'Could not retrieve either out events or in events in pendle {direction} transaction {context.transaction}')  # noqa: E501
             return DEFAULT_EVM_DECODING_OUTPUT
+
+        # RedeemPyToToken indexes the YT. At maturity the wallet returns only PT,
+        # which the YT contract burns even if the wallet acquired it outside Pendle.
+        if (
+            context.tx_log.topics[0] == REDEEM_PT_YT_TO_TOKEN_TOPIC and
+            len(out_events) == len(in_events) == 1 and
+            (spend := out_events[0]).address == token_out_address and
+            spend.asset != token_out and spend.asset.is_evm_token() and
+            (pt := spend.asset.resolve_to_evm_token()).protocol is None and
+            pt.symbol.startswith('PT-') and any(
+                entry.address == pt.evm_address and
+                entry.log_index < context.tx_log.log_index and
+                entry.topics == [ERC20_OR_ERC721_TRANSFER, context.tx_log.topics[3], bytes(32)] and
+                entry.data == context.tx_log.data[32:64]
+                for entry in context.all_logs
+            )
+        ):
+            GlobalDBHandler.set_tokens_protocol_if_missing(tokens=[pt], new_protocol=CPT_PENDLE)
 
         maybe_reshuffle_events(
             ordered_events=out_events + in_events,
