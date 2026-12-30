@@ -714,8 +714,9 @@ class AverageCostBasisMethod(BaseCostBasisMethod):
 
 
 def create_cost_basis_method(method: CostBasisMethod) -> BaseCostBasisMethod:
+    """Choose the order of inventory lots. France prices disposals in FrancePortfolio."""
     match method:
-        case CostBasisMethod.FIFO:
+        case CostBasisMethod.FIFO | CostBasisMethod.FRANCE:
             return FIFOCostBasisMethod()
         case CostBasisMethod.LIFO:
             return LIFOCostBasisMethod()

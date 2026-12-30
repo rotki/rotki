@@ -3,7 +3,7 @@ import logging
 import re
 from collections.abc import Collection, Mapping, Sequence
 from contextvars import ContextVar
-from dataclasses import MISSING, dataclass, field, fields
+from dataclasses import MISSING, dataclass, field, fields, replace
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NamedTuple
 
 from rotkehlchen.api.websockets.typedefs import UserMessageEntry
@@ -16,7 +16,7 @@ from rotkehlchen.chain.evm.types import (
 )
 from rotkehlchen.connections.types import ConnectionIdentifier
 from rotkehlchen.constants import HOUR_IN_SECONDS
-from rotkehlchen.constants.assets import A_USD
+from rotkehlchen.constants.assets import A_EUR, A_USD
 from rotkehlchen.constants.timing import YEAR_IN_SECONDS
 from rotkehlchen.data_migrations.constants import LAST_USERDB_DATA_MIGRATION
 from rotkehlchen.db.constants import UpdateType
@@ -337,6 +337,21 @@ class DBSettings:
     nft_media_policy: str = DEFAULT_NFT_MEDIA_POLICY
     nft_media_whitelist: Sequence[str] = ()
 
+    def for_cost_basis(self) -> DBSettings:
+        """Return the effective accounting settings without changing saved preferences."""
+        if self.cost_basis_method != CostBasisMethod.FRANCE:
+            return self
+
+        return replace(
+            self,
+            main_currency=A_EUR,
+            wallet_based_cost_tracking=False,
+            include_crypto2crypto=False,
+            include_fees_in_cost_basis=True,
+            taxfree_after_period=None,
+            holding_period_enabled=False,
+        )
+
     def serialize(self) -> dict[str, Any]:
         settings_dict = {}
         for field_entry in fields(self):
@@ -427,6 +442,17 @@ class ModifiableDBSettings(NamedTuple):
     ipfs_gateway: str | None = None
     nft_media_policy: str | None = None
     nft_media_whitelist: Sequence[str] | None = None
+
+    def cost_basis_currency_error(self, current: DBSettings) -> str | None:
+        if (
+            (self.cost_basis_method or current.cost_basis_method) == CostBasisMethod.FRANCE and
+            (self.main_currency or current.main_currency) != A_EUR
+        ):
+            reason = 'The France cost basis method requires EUR as the main currency.'
+            if current.cost_basis_method == CostBasisMethod.FRANCE:
+                return f'{reason} Select another cost basis method before switching currencies.'
+            return f'{reason} Set the main currency to EUR first or update both settings together.'
+        return None
 
     def validate_holding_periods(self, current: DBSettings) -> None:
         """Check both effective values, including the -1 sentinel for removing the exemption."""

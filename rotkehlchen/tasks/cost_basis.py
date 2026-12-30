@@ -150,6 +150,7 @@ from rotkehlchen.exchanges.constants import ALL_SUPPORTED_EXCHANGES
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
 from rotkehlchen.history.data_issues.manager import (
+    CostBasisMethodChanged,
     DataIssuesManager,
     EventIssueKey,
     event_issue_key,
@@ -525,7 +526,10 @@ class _CostBasisPass:
             ignored_asset_ids: set[str] | None = None,
             asset_movement_matches: AssetMovementMatches | None = None,
             confirmed_standalone_ids: set[int] | None = None,
+            issues_manager: DataIssuesManager | None = None,
     ) -> None:
+        self.issues_manager = issues_manager
+        settings = settings.for_cost_basis()
         self.settings = settings
         self.rules = rules
         self.from_ts = from_ts
@@ -3427,7 +3431,7 @@ def _write_cost_basis_issues(
     if len(cost_basis_pass.pending_issues) == 0:
         return
 
-    issues_manager = DataIssuesManager(database)
+    issues_manager = cost_basis_pass.issues_manager or DataIssuesManager(database)
     for pending in cost_basis_pass.pending_issues:
         issues_manager.write_issue(
             kind=pending.kind,
@@ -3457,13 +3461,19 @@ def _resolve_cost_basis_issues(
         to_ts: TimestampMS | None = None,
 ) -> None:
     """Resolve unseen cost-basis data issues in the committed `[from_ts, to_ts)` window."""
-    issues_manager = DataIssuesManager(database)
+    issues_manager = cost_basis_pass.issues_manager or DataIssuesManager(database)
     for kind, active_keys in cost_basis_pass.issue_keys.items():
         issues_manager.resolve_event_issues_except(
             kind=kind,
             still_active_keys=active_keys,
             from_ts=from_ts,
             to_ts=to_ts,
+        )
+
+    if to_ts is None:
+        issues_manager.resolve_event_issues_except(
+            kind=IssueKind.INVALID_EVENT_AMOUNT,
+            still_active_ids=cost_basis_pass.invalid_amount_event_ids,
         )
 
 
@@ -4404,10 +4414,18 @@ def process_cost_basis(
             reconcile_streams(database, cursor)
     DBHistoryEvents(database).apply_manual_price_changes()
     standalone: dict[str, TimestampMS] = {}
+    retried_method = False
     while True:
-        result = _process_cost_basis(
-            database, msg_aggregator, standalone, on_checkpoint_restored,
-        )
+        try:
+            result = _process_cost_basis(
+                database, msg_aggregator, standalone, on_checkpoint_restored,
+            )
+        except CostBasisMethodChanged:
+            if retried_method:
+                return False
+            retried_method = True
+            standalone.clear()
+            continue
         if isinstance(result, bool):
             return result and _check_due_transfers(database)
         standalone.update(result)
@@ -4466,6 +4484,7 @@ def _process_cost_basis(
             return False
         revision = refreshed.processed_revision
 
+    issues_manager = DataIssuesManager(database, track_cost_basis=True)
     with database.conn.read_ctx() as cursor:
         if lp_profit_revision(cursor) != revision:
             return False
@@ -4573,6 +4592,7 @@ def _process_cost_basis(
                 validator_types=validator_types,
                 ignored_asset_ids=ignored_asset_ids,
                 asset_movement_matches=asset_movement_matches,
+                issues_manager=issues_manager,
             )
 
         cost_basis_pass = _make_pass(from_ts)
@@ -5109,6 +5129,7 @@ def _process_cost_basis(
             ):
                 processed_ts: TimestampMS | None = None
                 with database.user_write() as write_cursor:
+                    issues_manager.check_cost_basis_method()
                     _write_rows(
                         write_cursor=write_cursor,
                         rows=cost_basis_pass.rows,
@@ -5160,6 +5181,7 @@ def _process_cost_basis(
             max_seen_ts = max(max_seen_ts, apply_forks(ASSET_FORKS[-1].timestamp))
 
         with database.user_write() as write_cursor:  # also when empty, to drop the replaced rows
+            issues_manager.check_cost_basis_method()
             _write_rows(
                 write_cursor=write_cursor,
                 rows=cost_basis_pass.rows,
@@ -5195,10 +5217,6 @@ def _process_cost_basis(
                 from_ts=resolved_from_ts,
                 to_ts=None,
             )
-            DataIssuesManager(database).resolve_event_issues_except(
-                kind=IssueKind.INVALID_EVENT_AMOUNT,
-                still_active_ids=cost_basis_pass.invalid_amount_event_ids,
-            )
             _detect_unmatched_exchange_transfer_issues(
                 database=database,
                 ignored_asset_ids=ignored_asset_ids,
@@ -5215,9 +5233,11 @@ def _process_cost_basis(
             serialized_single_exchange_labels=serialized_single_exchange_labels,
         )
         record_failure = False
-    except StaleHistoryError:
+    except StaleHistoryError as e:
         _abort_stale_pass(database, from_ts)
         record_failure = False
+        if isinstance(e, CostBasisMethodChanged):
+            raise
         return False
     except TaskCancelledError:
         record_failure = False  # what the pass committed is resumed as it is

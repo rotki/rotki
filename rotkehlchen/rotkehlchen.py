@@ -1551,11 +1551,15 @@ class Rotkehlchen:
 
     def _apply_settings(self, settings: ModifiableDBSettings) -> tuple[bool, str]:
         if (
+            settings.main_currency is not None or settings.cost_basis_method is not None or
             settings.holding_period_enabled is not None or
             settings.taxfree_after_period is not None
         ):
             with self.data.db.conn.read_ctx() as cursor:
-                settings.validate_holding_periods(self.data.db.get_settings(cursor))
+                current = self.data.db.get_settings(cursor)
+                settings.validate_holding_periods(current)
+                if error := settings.cost_basis_currency_error(current):
+                    return False, error
 
         # TODO: https://github.com/orgs/rotki/projects/11?pane=issue&itemId=52425560
         # For those rpc endpoints improve the logic and make it similar to EVM rpc endpoints
@@ -1601,15 +1605,24 @@ class Rotkehlchen:
         if settings.active_modules is not None:
             self.chains_aggregator.process_new_modules_list(settings.active_modules)
 
-        with self.data.db.user_write() as cursor:
-            self.data.db.set_settings(cursor, settings)
-            if settings.premium_should_sync is False:
-                PremiumSyncManager.delete_failure_streak(write_cursor=cursor)
-            if settings.disabled_chain_queries is not None:
-                self.data.db.delete_balances_query_ts_for_disabled_chains(
-                    write_cursor=cursor,
-                    disabled_chain_queries=settings.disabled_chain_queries,
-                )
+        try:
+            with self.data.db.user_write() as cursor:
+                # A concurrent request can change the omitted field after the preflight check.
+                if (settings.main_currency is None) != (settings.cost_basis_method is None) and (
+                    error := settings.cost_basis_currency_error(self.data.db.get_settings(cursor))
+                ):
+                    raise InputError(error)
+                self.data.db.set_settings(cursor, settings)
+                if settings.premium_should_sync is False:
+                    PremiumSyncManager.delete_failure_streak(write_cursor=cursor)
+                if settings.disabled_chain_queries is not None:
+                    self.data.db.delete_balances_query_ts_for_disabled_chains(
+                        write_cursor=cursor,
+                        disabled_chain_queries=settings.disabled_chain_queries,
+                    )
+        except InputError as e:
+            return False, str(e)
+
         if settings.submit_usage_analytics is not None and self.indexer_stats is not None:
             self.indexer_stats.discard()
 

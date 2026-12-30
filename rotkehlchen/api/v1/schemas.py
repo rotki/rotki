@@ -2314,10 +2314,13 @@ class NewUserSchema(BaseUserSchema, AsyncQueryArgumentSchema):
     initial_settings = fields.Nested(ModifiableSettingsSchema, load_default=None)
 
     @validates_schema
-    def validate_holding_period(self, data: dict[str, Any], **_kwargs: Any) -> None:
+    def validate_initial_settings(self, data: dict[str, Any], **_kwargs: Any) -> None:
         if (settings := data.get('initial_settings')) is not None:
+            defaults = DBSettings()
+            if error := settings.cost_basis_currency_error(defaults):
+                raise ValidationError(error, field_name='initial_settings')
             try:
-                settings.validate_holding_periods(DBSettings())
+                settings.validate_holding_periods(defaults)
             except InputError as e:
                 raise ValidationError(str(e)) from e
 

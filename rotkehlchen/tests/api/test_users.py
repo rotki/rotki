@@ -416,6 +416,14 @@ def test_user_creation_errors(
     with ExitStack() as stack:
         patch_no_op_unlock(rotki, stack)
 
+        assert_error_response(
+            requests.put(api_url_for(rotkehlchen_api_server, 'usersresource'), json={
+                'name': 'hania', 'password': '1234',
+                'initial_settings': {'cost_basis_method': 'france'},
+            }),
+            contained_in_msg='France cost basis method requires EUR',
+        )
+
         # Missing username
         username = 'hania'
         data: dict[str, str | float | int | bool] = {'password': '1234'}
