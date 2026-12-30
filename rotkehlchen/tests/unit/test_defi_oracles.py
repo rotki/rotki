@@ -1,20 +1,23 @@
-import itertools
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
+from eth_abi import encode as abi_encode
+from eth_utils import to_checksum_address
 
-from rotkehlchen.assets.asset import Asset, EvmToken
-from rotkehlchen.assets.resolver import AssetResolver
+from rotkehlchen.assets.asset import Asset, AssetWithOracles, EvmToken
 from rotkehlchen.chain.ethereum.oracles.constants import (
-    A_ARBITRUM_USDC,
-    A_BASE_USDC,
     A_BSC_USDT,
     A_OPTIMISM_USDC,
     A_OPTIMISM_USDT,
     A_POLYGON_USDC,
+    POOL_PROBE_DEPLOYED_BLOCKS,
+    POOL_PROBE_SENTINEL_DECIMALS,
+    POOL_PROBE_TOKEN_CHUNK_SIZE,
+    SINGLE_SIDE_USD_POOL_LIMIT,
+    UNISWAP_FACTORY_ADDRESSES,
 )
-from rotkehlchen.chain.ethereum.oracles.uniswap import PoolPrice
+from rotkehlchen.chain.evm.node_inquirer import RPCNode
 from rotkehlchen.chain.evm.types import (
     DEFAULT_EVM_INDEXER_ORDER,
     EvmIndexer,
@@ -26,24 +29,28 @@ from rotkehlchen.chain.evm.types import (
 from rotkehlchen.constants import ONE
 from rotkehlchen.constants.assets import (
     A_1INCH,
-    A_BSC_BNB,
     A_BTC,
+    A_DAI,
     A_DOGE,
     A_ETH,
     A_LINK,
-    A_OPTIMISM_ETH,
+    A_OP,
     A_POL,
+    A_USD,
     A_USDC,
     A_WETH,
+    A_WETH_ARB,
+    A_WETH_BASE,
 )
 from rotkehlchen.constants.prices import ZERO_PRICE
-from rotkehlchen.errors.defi import DefiPoolError
+from rotkehlchen.errors.cause import FailureCause
+from rotkehlchen.errors.misc import RemoteError
 from rotkehlchen.errors.price import NoPriceForGivenTimestamp, PriceQueryUnsupportedAsset
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.history.types import HistoricalPriceOracle
 from rotkehlchen.inquirer import CurrentPriceOracle
 from rotkehlchen.tests.utils.ethereum import INFURA_ETH_NODE
-from rotkehlchen.tests.utils.mock import MockResponse
 from rotkehlchen.types import (
     ChainID,
     ChecksumEvmAddress,
@@ -57,274 +64,53 @@ if TYPE_CHECKING:
     from rotkehlchen.inquirer import Inquirer
 
 
+def _make_pool_address(index: int) -> ChecksumEvmAddress:
+    return string_to_evm_address(f'0x{index:040x}')
+
+
+def _v3_sqrt_price(raw_token1_per_token0: FVal) -> int:
+    """Compute sqrtPriceX96 for a desired raw token1/token0 ratio."""
+    ratio_q192 = raw_token1_per_token0 * FVal(1 << 192)
+    return int(ratio_q192.num.sqrt())
+
+
 @pytest.mark.vcr(filter_query_parameters=['apikey'])
 @pytest.mark.parametrize('use_clean_caching_directory', [True])
 @pytest.mark.parametrize('should_mock_current_price_queries', [False])
-def test_uniswap_oracles_asset_to_asset(inquirer_defi, socket_enabled):  # pylint: disable=unused-argument
-    """
-    Test that the uniswap oracles return a price close to the one reported by
-    coingecko.
-    """
+def test_onchain_oracle_asset_to_asset(inquirer_defi: Inquirer, socket_enabled) -> None:  # pylint: disable=unused-argument
+    """Onchain oracle returns current prices close to Coingecko for tokens and Asset instances."""
     inch_price = inquirer_defi.find_usd_price(A_1INCH)
     link_price = inquirer_defi.find_usd_price(A_LINK)
 
-    for oracle in (CurrentPriceOracle.UNISWAPV2, CurrentPriceOracle.UNISWAPV3):
-        if oracle == CurrentPriceOracle.UNISWAPV2:
-            price_instance = inquirer_defi._uniswapv2
-        else:
-            price_instance = inquirer_defi._uniswapv3
-        inquirer_defi.set_oracles_order(oracles=[oracle])
-        price = price_instance.query_current_price(A_1INCH, A_LINK)
-        assert price != ZERO_PRICE
-        assert (inch_price / link_price).is_close(price, max_diff='0.01')
-        defi_price = inquirer_defi.find_usd_price(A_LINK, ignore_cache=True)
-        assert abs(defi_price - link_price) / link_price < FVal(0.1), f'{defi_price=} and {link_price=} have more than 10% difference'  # noqa: E501
+    assert (oracle := inquirer_defi._onchain) is not None
+    inquirer_defi.set_oracles_order(oracles=[CurrentPriceOracle.ONCHAIN])
+    price = oracle.query_current_price(
+        A_1INCH.resolve_to_asset_with_oracles(),
+        A_LINK.resolve_to_asset_with_oracles(),
+    )
+    assert price != ZERO_PRICE
+    assert (inch_price / link_price).is_close(price, max_diff='0.05')
 
-        # test with ethereum tokens but as assets instead of instance of the EvmToken class
-        a1inch = Asset(A_1INCH.identifier)
-        alink = Asset(A_LINK.identifier)
-        price_as_assets = price_instance.query_current_price(a1inch, alink)
-        assert price_as_assets.is_close(price, max_diff='0.01')
+    defi_price = inquirer_defi.find_usd_price(A_LINK, ignore_cache=True)
+    assert abs(defi_price - link_price) / link_price < FVal('0.1'), (
+        f'{defi_price=} and {link_price=} have more than 10% difference'
+    )
 
-
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
-@pytest.mark.parametrize('use_clean_caching_directory', [True])
-@pytest.mark.parametrize('should_mock_current_price_queries', [False])
-@pytest.mark.parametrize('ethereum_manager_connect_at_start', [(INFURA_ETH_NODE,)])
-def test_uniswap_oracles_historic_price(inquirer_defi, socket_enabled):  # pylint: disable=unused-argument
-    """Test that the uniswap oracles return correct historical prices."""
-    inquirer_defi.set_oracles_order(oracles=[CurrentPriceOracle.UNISWAPV3])
-    assert inquirer_defi._uniswapv3.query_historical_price(
-        from_asset=A_1INCH,
-        to_asset=A_LINK,
-        timestamp=1653454800,
-    ) == Price(FVal('0.138028273714701208394300881476926660441297470010798769978393676678931896933043'))  # noqa: E501
-
-    with pytest.raises(NoPriceForGivenTimestamp):
-        inquirer_defi._uniswapv3.query_historical_price(
-            from_asset=A_WETH,
-            to_asset=A_USDC,
-            timestamp=1601557200,  # before V3 contract was created
-        )
-
-    inquirer_defi.set_oracles_order(oracles=[CurrentPriceOracle.UNISWAPV2])
-    assert inquirer_defi._uniswapv2.query_historical_price(
-        from_asset=A_WETH,
-        to_asset=A_USDC,
-        timestamp=1610150400,
-    ) == Price(FVal('1218.87080719990345367447708023135690417334776916278271419773639287665690749300'))  # noqa: E501
-
-    with pytest.raises(NoPriceForGivenTimestamp):
-        inquirer_defi._uniswapv2.query_historical_price(
-            from_asset=A_WETH,
-            to_asset=A_USDC,
-            timestamp=1571230800,  # before V2 contract was created
-        )
-
-    with pytest.raises(PriceQueryUnsupportedAsset):
-        inquirer_defi._uniswapv2.query_historical_price(
-            from_asset=A_BTC,  # non eth tokens
-            to_asset=A_DOGE,
-            timestamp=1653454800,
-        )
+    price_as_assets = oracle.query_current_price(
+        Asset(A_1INCH.identifier).resolve_to_asset_with_oracles(),
+        Asset(A_LINK.identifier).resolve_to_asset_with_oracles(),
+    )
+    assert price_as_assets.is_close(price, max_diff='0.01')
 
 
 @pytest.mark.vcr(filter_query_parameters=['apikey'])
-@pytest.mark.parametrize('db_settings', [{
-    'evm_indexers_order': SerializableChainIndexerOrder(
-        order={
-            ChainID.BASE: [EvmIndexer.BLOCKSCOUT],
-            ChainID.OPTIMISM: list(DEFAULT_EVM_INDEXER_ORDER),  # the order of the cassette
-        },
-    ),
-}])
 @pytest.mark.parametrize('use_clean_caching_directory', [True])
 @pytest.mark.parametrize('should_mock_current_price_queries', [False])
 @pytest.mark.parametrize('base_manager_connect_at_start', [(WeightedNode(node_info=NodeName(name='base mainnet', endpoint='https://mainnet.base.org', owned=False, blockchain=SupportedBlockchain.BASE), active=True, weight=ONE),)])  # noqa: E501
-@pytest.mark.parametrize('polygon_pos_manager_connect_at_start', [(WeightedNode(node_info=NodeName(name='polygon', endpoint='https://polygon.drpc.org', owned=True, blockchain=SupportedBlockchain.POLYGON_POS), active=True, weight=ONE),)])  # noqa: E501
-def test_uniswap_oracles_evm(inquirer_defi: Inquirer) -> None:
-    """Test that Uniswap V2 and V3 oracles return correct prices in evm chains"""
-    assert inquirer_defi._uniswapv2 is not None
-    assert inquirer_defi._uniswapv3 is not None
-
-    # v2 historical on base
-    assert inquirer_defi._uniswapv2.query_historical_price(
-        from_asset=A_ETH,
-        to_asset=A_BASE_USDC,
-        timestamp=Timestamp(1725944400),
-    ) == Price(FVal('2340.829327449607'))
-
-    # v2 current on arbitrum
-    assert inquirer_defi._uniswapv2.query_current_price(
-        from_asset=A_ETH,
-        to_asset=A_ARBITRUM_USDC,
-    ) == Price(FVal('2068.8461045351073'))
-
-    # v3 historical on polygon
-    assert inquirer_defi._uniswapv3.query_historical_price(
-        from_asset=A_POL,
-        to_asset=A_POLYGON_USDC,
-        timestamp=Timestamp(1725944400),
-    ) == Price(FVal('0.3785896756190174'))
-
-    # v3 current on optimism
-    assert inquirer_defi._uniswapv3.query_current_price(
-        from_asset=A_ETH,
-        to_asset=A_OPTIMISM_USDT,
-    ) == Price(FVal('2072.002613849234'))
-
-    # v3 current on bsc
-    assert inquirer_defi._uniswapv3.query_current_price(
-        from_asset=A_BSC_USDT,
-        to_asset=A_BSC_BNB,
-    ) == Price(FVal('0.0015756749034228114'))
-
-
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
-def test_uniswap_oracles_routing_assets(
-        inquirer_defi: Inquirer,
-        globaldb: GlobalDBHandler,
-        allow_optimism_routescan: None,
-) -> None:
-    """Test that the Uniswap oracle correctly handles a missing routing asset."""
-    assert inquirer_defi._uniswapv3 is not None
-    globaldb.delete_asset_by_identifier(A_OPTIMISM_USDC.identifier)
-    assert inquirer_defi._uniswapv3.query_current_price(
-        from_asset=A_OPTIMISM_ETH,
-        to_asset=A_OPTIMISM_USDT,
-    ) != ZERO_PRICE
-    assert globaldb.get_evm_token(
-        address=string_to_evm_address(A_OPTIMISM_USDC.identifier.split(':')[-1]),
-        chain_id=ChainID.OPTIMISM,
-    ) == A_OPTIMISM_USDC
-
-
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
-@pytest.mark.parametrize('use_clean_caching_directory', [True])
-@pytest.mark.parametrize('should_mock_current_price_queries', [False])
-def test_uniswap_oracles_special_cases(inquirer_defi, socket_enabled):  # pylint: disable=unused-argument
-    """
-    Test special cases for the uniswap oracles
-    """
-    # ETH/WETH is handled correctly
-    for oracle in (CurrentPriceOracle.UNISWAPV2, CurrentPriceOracle.UNISWAPV3):
-        inquirer_defi.set_oracles_order(oracles=[oracle])
-        inch_weth = inquirer_defi._uniswapv2.query_current_price(A_1INCH, A_WETH)
-        inch_eth = inquirer_defi._uniswapv2.query_current_price(A_1INCH, A_ETH)
-        assert inch_eth.is_close(inch_weth)
-        # Non eth tokens
-        with pytest.raises(PriceQueryUnsupportedAsset):
-            inquirer_defi._uniswapv2.query_current_price(A_BTC, A_DOGE)
-        # Same asset
-        assert inquirer_defi._uniswapv2.query_current_price(A_ETH, A_WETH) == Price(ONE)
-
-
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
-@pytest.mark.parametrize('use_clean_caching_directory', [True])
-@pytest.mark.parametrize('should_mock_current_price_queries', [False])
-def test_uniswap_no_decimals(inquirer_defi: Inquirer):
-    """Test that if a token has no information about the number of decimals a proper error
-    is raised"""
-    original_getter = AssetResolver.resolve_asset
-    original_resolver_to_class = AssetResolver.resolve_asset_to_class
-    resolved_weth = A_WETH.resolve_to_evm_token()
-    resolved_usdc = A_USDC.resolve_to_evm_token()
-
-    def mocked_asset_getter(identifier, **kwargs):
-        if identifier == resolved_weth.identifier:
-            return EvmToken.initialize(
-                address=resolved_weth.evm_address,
-                chain_id=resolved_weth.chain_id,
-                token_kind=resolved_weth.token_kind,
-                decimals=None,
-                name=resolved_weth.name,
-                symbol=resolved_weth.symbol,
-                started=resolved_weth.started,
-                forked=resolved_weth.forked.identifier if resolved_weth.forked is not None else None,  # noqa: E501
-                swapped_for=resolved_weth.swapped_for.identifier if resolved_weth.swapped_for is not None else None,  # noqa: E501
-                coingecko=resolved_weth.coingecko,
-                cryptocompare=resolved_weth.cryptocompare,
-                protocol=resolved_weth.protocol,
-            )
-
-        if len(kwargs) == 0:
-            return original_getter(identifier, **kwargs)
-        return original_resolver_to_class(identifier, **kwargs)
-
-    with (
-        patch.object(AssetResolver, 'resolve_asset', wraps=mocked_asset_getter),
-        patch.object(AssetResolver, 'resolve_asset_to_class', wraps=mocked_asset_getter),
-    ):
-        weth = EvmToken(A_WETH.identifier)
-        assert weth.decimals is None
-        assert inquirer_defi._uniswapv2 is not None
-        assert inquirer_defi._uniswapv3 is not None
-        with pytest.raises(DefiPoolError):
-            inquirer_defi._uniswapv2.query_current_price(weth, resolved_usdc)
-        with pytest.raises(DefiPoolError):
-            inquirer_defi._uniswapv3.query_current_price(weth, resolved_usdc)
-
-
-@pytest.mark.parametrize('use_clean_caching_directory', [True])
-def test_pool_with_no_liquidity(inquirer_defi: Inquirer):
-    """
-    Test that a pool with no liquidity on range is skipped when using uni-v3 oracle
-    """
-    old_stream = EvmToken('eip155:1/erc20:0x0Cf0Ee63788A0849fE5297F3407f701E122cC023')
-
-    def mock_requests_get(*args, **kwargs):  # pylint: disable=unused-argument
-        response = """{"jsonrpc":"2.0","id":1,"result":"0x0000000000000000000000000000000000000000000000000000000000f2aa4700000000000000000000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000000000000000000003000000000000000000000000000000000000000000000000000000000000006000000000000000000000000000000000000000000000000000000000000000a000000000000000000000000000000000000000000000000000000000000000e0000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000000"}"""  # noqa: E501
-        return MockResponse(200, response)
-
-    ethereum_inquirer = inquirer_defi.get_evm_manager(chain_id=ChainID.ETHEREUM).node_inquirer
-    assert ethereum_inquirer is not None
-    assert inquirer_defi._uniswapv3 is not None
-
-    etherscan_patch = patch.object(
-        target=ethereum_inquirer.etherscan.session,
-        attribute='get',
-        wraps=mock_requests_get,
-    )
-    with etherscan_patch:
-        path = inquirer_defi._uniswapv3.get_pool(old_stream, A_USDC.resolve_to_evm_token())
-    assert path == []
-
-
-@pytest.mark.parametrize('use_clean_caching_directory', [True])
-def test_invalid_token_kind_price_query(inquirer_defi: Inquirer):
-    """
-    Test that if we pass something that is not an ERC20 the inquirer raises an error
-    """
-    nft_token = EvmToken.initialize(
-        address=string_to_evm_address('0xC36442b4a4522E871399CD717aBDD847Ab11FE88'),
-        chain_id=ChainID.ETHEREUM,
-        name='Uniswap V3: Positions NFT',
-        symbol='UNI-V3-POS',
-        decimals=18,
-        token_kind=TokenKind.ERC721,
-    )
-    GlobalDBHandler().add_asset(nft_token)
-    ethereum_inquirer = inquirer_defi.get_evm_manager(chain_id=ChainID.ETHEREUM).node_inquirer
-    assert ethereum_inquirer is not None
-    assert inquirer_defi._uniswapv3 is not None
-
-    with pytest.raises(PriceQueryUnsupportedAsset):
-        inquirer_defi._uniswapv3.query_current_price(
-            from_asset=nft_token,
-            to_asset=A_USDC.resolve_to_evm_token(),
-        )
-
-
-@pytest.mark.vcr(filter_query_parameters=['apikey'])
-@pytest.mark.parametrize('use_clean_caching_directory', [True])
-@pytest.mark.parametrize('should_mock_current_price_queries', [False])
-def test_uniswap_oracle_query_multiple_handles_exceptions(inquirer_defi):
-    """
-    Regression test for query_multiple_current_prices to ensure it properly handles
-    exceptions without failing the entire batch. This prevents the issue where
-    a single non-ERC20 token would cause all price queries to fail.
-    """
-    # Create an NFT token that should raise PriceQueryUnsupportedAsset
+@pytest.mark.parametrize('binance_sc_manager_connect_at_start', [(WeightedNode(node_info=NodeName(name='bsc publicnode', endpoint='https://bsc-rpc.publicnode.com', owned=True, blockchain=SupportedBlockchain.BINANCE_SC), active=True, weight=ONE),)])  # noqa: E501
+def test_onchain_oracle_multichain_batch_and_warm_cache(inquirer_defi: Inquirer) -> None:
+    """Batch USD queries resolve across all 6 chains, skip unsupported assets, and warm-cache."""
+    assert (oracle := inquirer_defi._onchain) is not None
     GlobalDBHandler().add_asset(nft_token := EvmToken.initialize(
         address=string_to_evm_address('0xC36442b4a4522E871399CD717aBDD847Ab11FE88'),
         chain_id=ChainID.ETHEREUM,
@@ -334,53 +120,438 @@ def test_uniswap_oracle_query_multiple_handles_exceptions(inquirer_defi):
         token_kind=TokenKind.ERC721,
     ))
 
-    # This should not raise an exception despite containing an NFT
-    # Instead, it should skip the NFT and return prices for valid tokens
-    assert inquirer_defi._uniswapv3 is not None
-    prices = inquirer_defi._uniswapv3.query_multiple_current_prices(
-        from_assets=(from_assets := [
-            A_WETH.resolve_to_evm_token(),
-            A_LINK.resolve_to_evm_token(),
-            nft_token,
-            A_1INCH.resolve_to_evm_token(),
-        ]),
-        to_asset=A_USDC.resolve_to_evm_token(),
+    eth = A_ETH.resolve_to_asset_with_oracles()
+    btc = A_BTC.resolve_to_asset_with_oracles()
+    usd = A_USD.resolve_to_asset_with_oracles()
+    assets: list[AssetWithOracles] = [
+        A_LINK.resolve_to_evm_token(),
+        A_1INCH.resolve_to_evm_token(),
+        eth,
+        A_OP.resolve_to_evm_token(),
+        A_OPTIMISM_USDT.resolve_to_evm_token(),
+        A_BSC_USDT.resolve_to_evm_token(),
+        A_POL.resolve_to_evm_token(),
+        A_WETH_BASE.resolve_to_evm_token(),
+        A_WETH_ARB.resolve_to_evm_token(),
+        btc,
+        nft_token,
+    ]
+    prices = oracle.query_multiple_current_prices(from_assets=assets, to_asset=usd)
+
+    assert btc not in prices
+    assert nft_token not in prices
+    for supported in (
+        A_LINK.resolve_to_evm_token(),
+        A_1INCH.resolve_to_evm_token(),
+        eth,
+        A_OP.resolve_to_evm_token(),
+        A_BSC_USDT.resolve_to_evm_token(),
+        A_POL.resolve_to_evm_token(),
+        A_WETH_BASE.resolve_to_evm_token(),
+        A_WETH_ARB.resolve_to_evm_token(),
+    ):
+        assert prices[supported] > ZERO_PRICE
+
+    # Warm refresh should use read_pools instead of probe
+    original_probe = oracle._probe_chunk
+    with patch.object(oracle, '_probe_chunk', wraps=original_probe) as probe_spy:
+        warm_prices = oracle.query_multiple_current_prices(
+            from_assets=[
+                A_LINK.resolve_to_evm_token(),
+                A_WETH_BASE.resolve_to_evm_token(),
+            ],
+            to_asset=usd,
+        )
+    assert probe_spy.call_count == 0
+    assert warm_prices[A_LINK.resolve_to_evm_token()] > ZERO_PRICE
+    assert warm_prices[A_WETH_BASE.resolve_to_evm_token()] > ZERO_PRICE
+
+
+@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+@pytest.mark.parametrize('should_mock_current_price_queries', [False])
+@pytest.mark.parametrize('ethereum_manager_connect_at_start', [(INFURA_ETH_NODE,)])
+def test_onchain_oracle_historic_multicall_and_cutoff(
+        inquirer_defi: Inquirer,
+        socket_enabled,  # pylint: disable=unused-argument
+) -> None:
+    """Blocks before min_historical_block fail fast; blocks in [min, PoolProbe) use Multicall2."""
+    assert (oracle := inquirer_defi._onchain) is not None
+
+    # Pre-Uniswap V3 / Multicall2 block is skipped immediately without RPC calls
+    assert oracle.can_query_history(A_WETH, A_USDC, Timestamp(1601557200)) is False
+    with pytest.raises(NoPriceForGivenTimestamp):
+        oracle.query_historical_price(
+            from_asset=A_WETH,
+            to_asset=A_USDC,
+            timestamp=Timestamp(1601557200),
+        )
+
+    # Between min_historical_block and PoolProbe deployment uses 2-call Multicall2
+    price = oracle.query_historical_price(
+        from_asset=A_1INCH,
+        to_asset=A_LINK,
+        timestamp=Timestamp(1653454800),
     )
+    assert FVal('0.10') < price < FVal('0.20')
 
-    assert len(prices) > 1
-    assert nft_token not in prices  # NFT should be skipped
-    # At least some valid tokens should have prices (assuming pools exist)
-    valid_erc20_tokens = [asset for asset in from_assets if asset != nft_token]
-    assert any(token in prices for token in valid_erc20_tokens)
+    with pytest.raises(PriceQueryUnsupportedAsset):
+        oracle.query_historical_price(
+            from_asset=A_BTC,
+            to_asset=A_DOGE,
+            timestamp=Timestamp(1653454800),
+        )
 
 
-@pytest.mark.parametrize('pools_in_route', [1, 2, 3])
-def test_uniswap_route_pool_orientation(inquirer_defi: Inquirer, pools_in_route: int) -> None:
-    """Every pool of a route is priced from the token entering it, whatever its token order.
+@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.parametrize('db_settings', [{
+    'evm_indexers_order': SerializableChainIndexerOrder(
+        order={
+            ChainID.OPTIMISM: [EvmIndexer.BLOCKSCOUT, *DEFAULT_EVM_INDEXER_ORDER],
+        },
+    ),
+}])
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+@pytest.mark.parametrize('should_mock_current_price_queries', [False])
+@pytest.mark.parametrize('optimism_manager_connect_at_start', [(WeightedNode(node_info=NodeName(name='optimism drpc', endpoint='https://optimism.drpc.org', owned=True, blockchain=SupportedBlockchain.OPTIMISM), active=True, weight=ONE),)])  # noqa: E501
+@pytest.mark.parametrize('polygon_pos_manager_connect_at_start', [(WeightedNode(node_info=NodeName(name='polygon', endpoint='https://polygon.drpc.org', owned=True, blockchain=SupportedBlockchain.POLYGON_POS), active=True, weight=ONE),)])  # noqa: E501
+def test_onchain_oracle_evm_historical(inquirer_defi: Inquirer) -> None:
+    """Historical queries on L2s work via Multicall2 fallback and PoolProbe."""
+    assert (oracle := inquirer_defi._onchain) is not None
 
-    Regression test for the intermediate pools of a route being oriented against the
-    wrong neighbour, which gave a wrong price for routes of three or more pools.
-    """
-    assert (oracle := inquirer_defi._uniswapv3) is not None
-    tokens = [asset.resolve_to_evm_token() for asset in (A_1INCH, A_LINK, A_WETH, A_USDC)]
-    forward_prices = [FVal(2), FVal(3), FVal(5)][:pools_in_route]
-    pools = [string_to_evm_address(f'0x{idx:040x}') for idx in range(1, pools_in_route + 1)]
-    expected_price = FVal(1)
-    for forward_price in forward_prices:
-        expected_price *= forward_price
+    assert oracle.query_historical_price(
+        from_asset=A_ETH,
+        to_asset=A_OPTIMISM_USDC,
+        timestamp=Timestamp(1725944400),
+    ).is_close(FVal('2340'), max_diff='50')
 
-    pool_prices: dict[ChecksumEvmAddress, PoolPrice] = {}
-    for reversed_pools in itertools.product((False, True), repeat=pools_in_route):
-        for idx, (pool, forward_price, is_reversed) in enumerate(zip(pools, forward_prices, reversed_pools, strict=True)):  # noqa: E501
-            pool_price = PoolPrice(price=forward_price, token_0=tokens[idx], token_1=tokens[idx + 1])  # noqa: E501
-            pool_prices[pool] = pool_price.swap_tokens() if is_reversed else pool_price
+    assert oracle.query_historical_price(
+        from_asset=A_POL,
+        to_asset=A_POLYGON_USDC,
+        timestamp=Timestamp(1725944400),
+    ).is_close(FVal('0.378'), max_diff='0.02')
 
-        with (
-            patch.object(oracle, 'find_route', return_value=pools),
-            patch.object(oracle, 'get_pool_price', side_effect=lambda pool_addr, **_: pool_prices[pool_addr]),  # noqa: E501
-        ):
-            assert oracle.get_price(
-                from_token=tokens[0],
-                to_token=tokens[pools_in_route],
-                block_identifier='latest',
-            ) == expected_price, f'wrong price with reversed pools {reversed_pools}'
+
+@pytest.mark.vcr(filter_query_parameters=['apikey'])
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+@pytest.mark.parametrize('should_mock_current_price_queries', [False])
+def test_onchain_oracle_historic_post_poolprobe_vcr(inquirer_defi: Inquirer) -> None:
+    """Post-PoolProbe historical block queries PoolProbe.probe at that block_number."""
+    assert (oracle := inquirer_defi._onchain) is not None
+    eth_inquirer = inquirer_defi.get_evm_manager(ChainID.ETHEREUM).node_inquirer
+    post_block = POOL_PROBE_DEPLOYED_BLOCKS[ChainID.ETHEREUM] + 150
+
+    with (
+        patch.object(eth_inquirer, 'get_blocknumber_by_time', return_value=post_block),
+        patch.object(eth_inquirer, 'call_contract', wraps=eth_inquirer.call_contract) as call_spy,
+    ):
+        price = oracle.query_historical_price(
+            from_asset=A_LINK,
+            to_asset=A_USD,
+            timestamp=Timestamp(1798649000),
+        )
+
+    assert price > ZERO_PRICE
+    assert call_spy.call_count == 1
+    assert call_spy.call_args.kwargs['method_name'] == 'probe'
+    assert call_spy.call_args.kwargs['block_identifier'] == post_block
+
+
+@pytest.mark.parametrize('use_clean_caching_directory', [True])
+def test_onchain_oracle_special_cases_and_unsupported(inquirer_defi: Inquirer) -> None:
+    """A_ETH/A_WETH identity and unsupported assets behave consistently."""
+    assert (oracle := inquirer_defi._onchain) is not None
+    assert oracle.query_current_price(
+        A_ETH.resolve_to_asset_with_oracles(),
+        A_WETH.resolve_to_asset_with_oracles(),
+    ) == Price(ONE)
+    assert oracle.query_current_price(
+        A_USDC.resolve_to_asset_with_oracles(),
+        A_USD.resolve_to_asset_with_oracles(),
+    ) == Price(ONE)
+
+    with pytest.raises(PriceQueryUnsupportedAsset):
+        oracle.query_current_price(
+            A_BTC.resolve_to_asset_with_oracles(),
+            A_DOGE.resolve_to_asset_with_oracles(),
+        )
+
+    nft_token = EvmToken.initialize(
+        address=string_to_evm_address('0xC36442b4a4522E871399CD717aBDD847Ab11FE88'),
+        chain_id=ChainID.ETHEREUM,
+        name='Uniswap V3: Positions NFT',
+        symbol='UNI-V3-POS',
+        decimals=18,
+        token_kind=TokenKind.ERC721,
+    )
+    GlobalDBHandler().add_asset(nft_token)
+    with pytest.raises(PriceQueryUnsupportedAsset):
+        oracle.query_current_price(nft_token, A_USDC.resolve_to_evm_token())
+
+
+def test_onchain_oracle_depth_ranking_and_deduplication(inquirer_defi: Inquirer) -> None:
+    """Ranks V2 and V3 by hub-side USD depth, ignores raw liquidity, and handles deduplication."""
+    assert (oracle := inquirer_defi._onchain) is not None
+    eth_inquirer = inquirer_defi.get_evm_manager(ChainID.ETHEREUM).node_inquirer
+    link = A_LINK.resolve_to_evm_token()
+    dai = A_DAI.resolve_to_evm_token()
+    usdc = A_USDC.resolve_to_evm_token()
+    weth = A_WETH.resolve_to_evm_token()
+    usd = A_USD.resolve_to_asset_with_oracles()
+    link_addr = link.evm_address  # 0x5149...
+    dai_addr = dai.evm_address  # 0x6B17... < WETH 0xC02a...
+    usdc_addr = usdc.evm_address
+    weth_addr = weth.evm_address
+
+    def fake_probe(contract_address, abi, method_name, arguments=None, **kwargs):
+        assert method_name == 'probe'
+        tokens, hubs, _sources = arguments
+        t_link = tokens.index(link_addr)
+        t_dai = tokens.index(dai_addr)
+        h_usdc = hubs.index(usdc_addr)
+        h_weth = hubs.index(weth_addr)
+
+        decimals_arr = [18 if addr != usdc_addr else 6 for addr in [*tokens, *hubs]]
+        # PoolProbe deduplicates (WETH, DAI) into (DAI, WETH) because DAI < WETH.
+        # WETH = $2000 -> 1 DAI (1e18) = 0.0005 WETH (5e14) -> raw token1/token0 = 0.0005
+        dai_weth_sqrt = _v3_sqrt_price(FVal('0.0005'))
+        # LINK = $10 -> in LINK/USDC (LINK < USDC): 1 LINK (1e18) = 10 USDC (10e6) -> ratio 1e-11
+        link_usdc_sqrt_thin = _v3_sqrt_price(FVal('1e-11'))
+        # LINK/USDC 100bps pool with deeper hub balance -> LINK = $12
+        link_usdc_sqrt_100bps = _v3_sqrt_price(FVal('1.2e-11'))
+        # LINK/WETH V2 pool with 100 WETH ($200k depth) -> LINK = $15 (0.0075 WETH)
+        # LINK < WETH: r0 = 100 / 0.0075 * 1e18, r1 = 100 * 1e18
+        r0_link = (100 * 10**18 * 10000) // 75
+        r1_weth = 100 * 10**18
+
+        hits = [
+            # Deduplicated (DAI, WETH) hit: hub_balance is WETH balance = 1000 WETH ($2M depth)
+            (t_dai | (h_weth << 8) | (1 << 16) | (500 << 24), _make_pool_address(1), dai_weth_sqrt, 10**18, 1000 * 10**18),  # noqa: E501
+            # Thin V3 LINK/USDC pool with huge raw liquidity() but only $100 hub_balance (< $5000 limit)  # noqa: E501
+            (t_link | (h_usdc << 8) | (1 << 16) | (3000 << 24), _make_pool_address(2), link_usdc_sqrt_thin, 10**30, 100 * 10**6),  # noqa: E501
+            # Deeper 100bps V3 LINK/USDC pool with $10k hub_balance ($10k >= $5000)
+            (t_link | (h_usdc << 8) | (1 << 16) | (100 << 24), _make_pool_address(3), link_usdc_sqrt_100bps, 10**15, 10_000 * 10**6),  # noqa: E501
+            # Deepest V2 LINK/WETH pool with 100 WETH ($200k depth) -> should win!
+            (t_link | (h_weth << 8) | (0 << 16), _make_pool_address(4), r0_link, r1_weth, 0),
+        ]
+        return (100, 26744200, False, decimals_arr, hits)
+
+    with patch.object(eth_inquirer, 'call_contract', side_effect=fake_probe):
+        prices = oracle.query_multiple_current_prices(
+            from_assets=[link, dai, usdc, weth],
+            to_asset=usd,
+        )
+
+    assert prices[usdc] == Price(ONE)
+    assert prices[weth].is_close(FVal('2000'), max_diff='1')
+    assert prices[link].is_close(FVal('15'), max_diff='0.1')
+
+
+def test_onchain_oracle_filters_all_thin_pools_and_warm_fallback(inquirer_defi: Inquirer) -> None:
+    """Pools below SINGLE_SIDE_USD_POOL_LIMIT are filtered; thin warm pool triggers probe."""
+    assert (oracle := inquirer_defi._onchain) is not None
+    eth_inquirer = inquirer_defi.get_evm_manager(ChainID.ETHEREUM).node_inquirer
+    link = A_LINK.resolve_to_evm_token()
+    usd = A_USD.resolve_to_asset_with_oracles()
+    link_addr = link.evm_address
+    usdc_addr = A_USDC.resolve_to_evm_token().evm_address
+
+    call_log: list[str] = []
+
+    def fake_call(contract_address, abi, method_name, arguments=None, **kwargs):
+        call_log.append(method_name)
+        if method_name == 'probe':
+            tokens, hubs, _ = arguments
+            t_link = tokens.index(link_addr)
+            h_usdc = hubs.index(usdc_addr)
+            decimals_arr = [18 if addr != usdc_addr else 6 for addr in [*tokens, *hubs]]
+            # Return thin LINK pool on first probe unless call_log has >1 probe
+            depth_usdc = (
+                (SINGLE_SIDE_USD_POOL_LIMIT - 1) * 10**6
+                if call_log.count('probe') > 2
+                else 20_000 * 10**6
+            )
+            hits = [
+                (t_link | (h_usdc << 8) | (1 << 16) | (3000 << 24), _make_pool_address(10), _v3_sqrt_price(FVal('1.5e-11')), 10**18, depth_usdc),  # noqa: E501
+            ]
+            return (100, 26744200, False, decimals_arr, hits)
+
+        # Warm read_pools returns a pool whose liquidity dried up (< limit)
+        refs = arguments[0]
+        return (100, 26744205, False, [], [
+            (refs[0][4], refs[0][1], _v3_sqrt_price(FVal('1.5e-11')), 10**18, 100 * 10**6),
+        ])
+
+    with patch.object(eth_inquirer, 'call_contract', side_effect=fake_call):
+        first = oracle.query_multiple_current_prices([link], usd)
+        assert first[link].is_close(FVal('15'), max_diff='0.1')
+        assert call_log == ['probe']
+
+        # Warm read_pools fails depth threshold -> evicts cache and falls back to probe
+        second = oracle.query_multiple_current_prices([link], usd)
+        assert second[link].is_close(FVal('15'), max_diff='0.1')
+        assert call_log == ['probe', 'read_pools', 'probe']
+
+        # Uncached bypasses read_pools completely, and if probe only finds thin pool -> omitted
+        third = oracle.query_multiple_current_prices_uncached([link], usd)
+        assert link not in third
+        assert call_log == ['probe', 'read_pools', 'probe', 'probe']
+
+
+def test_onchain_oracle_chunking_truncation_and_sentinel_decimals(inquirer_defi: Inquirer) -> None:
+    """Large batches chunk below MAX_TOKENS, split when truncated, and skip 255-decimal tokens."""
+    assert (oracle := inquirer_defi._onchain) is not None
+    eth_inquirer = inquirer_defi.get_evm_manager(ChainID.ETHEREUM).node_inquirer
+    usdc_addr = A_USDC.resolve_to_evm_token().evm_address
+
+    tokens: list[AssetWithOracles] = []
+    for idx in range(1, 30):
+        tok = EvmToken.initialize(
+            address=to_checksum_address(f'0x{idx + 0x1000:040x}'),
+            chain_id=ChainID.ETHEREUM,
+            name=f'Token {idx}',
+            symbol=f'TK{idx}',
+            decimals=None if idx == 1 else 18,
+            token_kind=TokenKind.ERC20,
+        )
+        GlobalDBHandler().add_asset(tok)
+        tokens.append(tok)
+
+    probe_sizes: list[int] = []
+
+    def fake_probe(contract_address, abi, method_name, arguments=None, **kwargs):
+        probe_tokens, hubs, _ = arguments
+        probe_sizes.append(len(probe_tokens))
+        # Simulate truncation on the very first chunk to verify binary split
+        if len(probe_tokens) > 12 and len(probe_sizes) == 1:
+            return (100, 26744200, True, [], [])
+
+        first_token_addr = tokens[0].resolve_to_evm_token().evm_address
+        h_usdc = hubs.index(usdc_addr)
+        decimals_arr = [
+            POOL_PROBE_SENTINEL_DECIMALS if addr == first_token_addr else (6 if addr == usdc_addr else 18)  # noqa: E501
+            for addr in [*probe_tokens, *hubs]
+        ]
+        hits = [
+            (t_idx | (h_usdc << 8) | (1 << 16) | (3000 << 24), _make_pool_address(100 + t_idx), _v3_sqrt_price(FVal('2e-12')), 10**18, 20_000 * 10**6)  # noqa: E501
+            for t_idx in range(len(probe_tokens))
+        ]
+        return (100, 26744200, False, decimals_arr, hits)
+
+    with patch.object(eth_inquirer, 'call_contract', side_effect=fake_probe):
+        prices = oracle.query_multiple_current_prices(
+            tokens,
+            A_USD.resolve_to_asset_with_oracles(),
+        )
+
+    assert all(size <= POOL_PROBE_TOKEN_CHUNK_SIZE for size in probe_sizes)
+    assert len(probe_sizes) >= 3  # 1st truncated + 2 split halves + remaining chunk
+    assert tokens[0] not in prices  # SENTINEL_DECIMALS=255 and decimals=None skipped cleanly
+    assert len(prices) == 28
+
+
+@pytest.mark.parametrize('should_mock_price_queries', [False])
+def test_onchain_oracle_historical_cutoffs_and_pruned_fail_fast(
+        inquirer_defi: Inquirer,
+        price_historian,
+        globaldb: GlobalDBHandler,
+) -> None:
+    """Verify historical cutoff blocks, 2-call Multicall2 routing, PoolProbe routing, and pruned node miss caching."""  # noqa: E501
+    assert (oracle := inquirer_defi._onchain) is not None
+    # Arbitrum has UniV3 factory at 165 but Multicall2 at 7654707 -> cutoff is 7654707
+    arb_inquirer = inquirer_defi.get_evm_manager(ChainID.ARBITRUM_ONE).node_inquirer
+    arb_min = oracle._min_historical_block(ChainID.ARBITRUM_ONE, arb_inquirer)
+    assert arb_min == arb_inquirer.contract_multicall.deployed_block == 7654707
+
+    # 1) Block < min_historical_block fails immediately with zero RPC calls
+    with (
+        patch.object(arb_inquirer, 'get_blocknumber_by_time', return_value=arb_min - 1),
+        patch.object(arb_inquirer, 'multicall_2') as mc_spy,
+        patch.object(arb_inquirer, 'call_contract') as cc_spy,
+    ):
+        assert oracle.can_query_history(A_WETH_ARB, A_USD, Timestamp(1650000000)) is False
+        with pytest.raises(NoPriceForGivenTimestamp):
+            oracle.query_historical_price(A_WETH_ARB, A_USD, Timestamp(1650000000))
+        mc_spy.assert_not_called()
+        cc_spy.assert_not_called()
+
+    # 2) Block in [min_historical_block, POOL_PROBE_DEPLOYED_BLOCKS[ARB]) uses 2 multicall_2 calls
+    mid_block = arb_min + 1000
+    assert mid_block < POOL_PROBE_DEPLOYED_BLOCKS[ChainID.ARBITRUM_ONE]
+    v3_factory = UNISWAP_FACTORY_ADDRESSES[3][ChainID.ARBITRUM_ONE]
+    fake_pool = _make_pool_address(999)
+
+    def fake_multicall_2(calls, require_success=True, block_identifier='latest', **kwargs):
+        assert require_success is False
+        assert block_identifier == mid_block
+        if len(calls) > 3:  # Call 1: discovery
+            out = []
+            for target, calldata in calls:
+                # Return a V3 pool for the first getPool call on v3_factory
+                if target == v3_factory and calldata.startswith('0x1698ee82') and all(o[0] is False for o in out):  # noqa: E501
+                    out.append((True, abi_encode(['address'], [fake_pool])))
+                else:
+                    out.append((False, b''))
+            return out
+        # Call 2: state (slot0, liquidity, hub.balanceOf)
+        # WETH_ARB < ARBITRUM_USDC? Compare addresses: 0x82aF... < 0xaf88... -> True (token0=WETH)
+        # 1 WETH = 2500 USDC -> ratio = 2500e6 / 1e18 = 2.5e-9
+        return [
+            (True, abi_encode(['uint160'], [_v3_sqrt_price(FVal('2.5e-9'))])),
+            (True, abi_encode(['uint128'], [10**18])),
+            (True, abi_encode(['uint256'], [50_000 * 10**6])),
+        ]
+
+    with (
+        patch.object(arb_inquirer, 'get_blocknumber_by_time', return_value=mid_block),
+        patch.object(arb_inquirer, 'multicall_2', side_effect=fake_multicall_2) as mc_spy,
+    ):
+        assert oracle.can_query_history(A_WETH_ARB, A_USD, Timestamp(1700000000)) is True
+        hist_price = oracle.query_historical_price(A_WETH_ARB, A_USD, Timestamp(1700000000))
+    assert mc_spy.call_count == 2
+    assert hist_price.is_close(FVal('2500'), max_diff='1')
+
+    # 3) Pruned-node / missing-trie error fails fast and PriceHistorian records the miss
+    pruned_node = WeightedNode(
+        node_info=NodeName(
+            name='pruned arb',
+            endpoint='https://pruned-arb.example.com',
+            owned=True,
+            blockchain=SupportedBlockchain.ARBITRUM_ONE,
+        ),
+        active=True,
+        weight=ONE,
+    )
+    arb_inquirer.rpc_mapping[pruned_node.node_info] = RPCNode(
+        rpc_client=object(),  # type: ignore[arg-type]
+        is_pruned=True,
+        is_archive=False,
+    )
+    arb_test_token = EvmToken.initialize(
+        address=to_checksum_address('0x0000000000000000000000000000000000009999'),
+        chain_id=ChainID.ARBITRUM_ONE,
+        name='Arbitrum Only Test',
+        symbol='ARBONLY',
+        decimals=18,
+        token_kind=TokenKind.ERC20,
+    )
+    globaldb.add_asset(arb_test_token)
+    price_historian._onchain = oracle
+    price_historian.set_oracles_order([HistoricalPriceOracle.ONCHAIN])
+    miss_ts = Timestamp(1700000100)
+    with (
+        patch.object(arb_inquirer, 'get_blocknumber_by_time', return_value=mid_block),
+        patch.object(
+            arb_inquirer,
+            'multicall_2',
+            side_effect=RemoteError('missing trie node', cause=FailureCause.UNSUPPORTED),
+        ),
+        pytest.raises(NoPriceForGivenTimestamp) as exc_info,
+    ):
+        price_historian.query_historical_price(arb_test_token, A_USD, miss_ts)
+
+    assert exc_info.value.remote_error is False
+    assert (HistoricalPriceOracle.ONCHAIN, miss_ts) in globaldb.get_historical_price_misses(
+        arb_test_token,
+        (miss_ts,),
+    )

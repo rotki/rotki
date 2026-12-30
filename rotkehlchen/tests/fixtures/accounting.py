@@ -250,8 +250,7 @@ def fixture_current_price_oracles_order():
     return (
         CurrentPriceOracle.COINGECKO,
         CurrentPriceOracle.DEFILLAMA,
-        CurrentPriceOracle.UNISWAPV2,
-        CurrentPriceOracle.UNISWAPV3,
+        CurrentPriceOracle.ONCHAIN,
     )
 
 
@@ -262,8 +261,7 @@ def fixture_cryptocompare_current_price_oracles_order():
         CurrentPriceOracle.CRYPTOCOMPARE,
         CurrentPriceOracle.COINGECKO,
         CurrentPriceOracle.DEFILLAMA,
-        CurrentPriceOracle.UNISWAPV2,
-        CurrentPriceOracle.UNISWAPV3,
+        CurrentPriceOracle.ONCHAIN,
     )
 
 

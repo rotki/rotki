@@ -74,6 +74,7 @@ const sourceBrandColors: Record<string, string> = {
   [PriceOracle.DEFILLAMA]: '#2172e5',
   [PriceOracle.FIAT]: '#85bb65',
   [PriceOracle.MORALIS]: '#1ac6ff',
+  [PriceOracle.ONCHAIN]: '#627eea',
   [PriceOracle.UNISWAP2]: '#ff007a',
   [PriceOracle.UNISWAP3]: '#e50887',
 };

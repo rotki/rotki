@@ -1962,7 +1962,7 @@ def test_upgrade_v18_v19(
             (A_USDT.identifier, AssetFlag.REBASING),
         )
         assert write_cursor.execute(
-            "SELECT COUNT(*) FROM price_history_source_types WHERE type IN ('L', 'M')",
+            "SELECT COUNT(*) FROM price_history_source_types WHERE type IN ('L', 'M', 'N')",
         ).fetchone()[0] == 0
         assert not table_exists(write_cursor, 'historical_price_misses')
         assert not table_exists(write_cursor, 'nft_metadata')
@@ -2065,8 +2065,8 @@ def test_upgrade_v18_v19(
     assert A_USDT.identifier in GlobalDBHandler.get_asset_ids_with_flag(AssetFlag.REBASING)
     with globaldb.conn.read_ctx() as cursor:
         assert cursor.execute(
-            "SELECT seq FROM price_history_source_types WHERE type IN ('L', 'M') ORDER BY seq",
-        ).fetchall() == [(12,), (13,)]
+            "SELECT seq FROM price_history_source_types WHERE type IN ('L', 'M', 'N') ORDER BY seq",  # noqa: E501
+        ).fetchall() == [(12,), (13,), (14,)]
         assert cursor.execute(
             "SELECT seq FROM token_kinds WHERE token_kind='F'",
         ).fetchone() == (6,)

@@ -1,4 +1,4 @@
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.evm.types import string_to_evm_address
@@ -23,7 +23,110 @@ from rotkehlchen.constants.assets import (
 )
 from rotkehlchen.types import ChainID
 
+if TYPE_CHECKING:
+    from eth_typing.abi import ABI
+
 SINGLE_SIDE_USD_POOL_LIMIT: Final = 5000
+POOL_PROBE_ADDRESS: Final = string_to_evm_address('0x72B23ccd0c1B57b7F80535c4b898CEc945802359')
+POOL_PROBE_DEPLOYED_BLOCKS: Final[dict[ChainID, int]] = {
+    ChainID.ETHEREUM: 26744192,
+    ChainID.OPTIMISM: 161524265,
+    ChainID.BINANCE_SC: 142398991,
+    ChainID.POLYGON_POS: 99961439,
+    ChainID.BASE: 77286481,
+    ChainID.ARBITRUM_ONE: 538099629,
+}
+POOL_PROBE_MAX_TOKENS: Final = 48
+POOL_PROBE_TOKEN_CHUNK_SIZE: Final = 24
+POOL_PROBE_MAX_POOL_REFS: Final = 256
+POOL_PROBE_SENTINEL_DECIMALS: Final = 255
+POOL_PROBE_KIND_V2: Final = 0
+POOL_PROBE_KIND_V3: Final = 1
+POOL_PROBE_V3_FEES: Final = (100, 500, 3000, 10000)
+
+POOL_PROBE_ABI: Final[ABI] = [
+    {'name': 'version', 'type': 'function', 'inputs': [], 'outputs': [{'name': '', 'type': 'uint16'}], 'stateMutability': 'view'},  # noqa: E501
+    {
+        'name': 'probe',
+        'type': 'function',
+        'inputs': [
+            {'name': 'tokens', 'type': 'address[]'},
+            {'name': 'hubs', 'type': 'address[]'},
+            {
+                'name': 'sources',
+                'type': 'tuple[]',
+                'components': [
+                    {'name': 'kind', 'type': 'uint8'},
+                    {'name': 'factory', 'type': 'address'},
+                    {'name': 'pool_selector', 'type': 'bytes4'},
+                    {'name': 'has_param', 'type': 'bool'},
+                    {'name': 'state_selector', 'type': 'bytes4'},
+                    {'name': 'params', 'type': 'uint24[]'},
+                ],
+            },
+        ],
+        'outputs': [{
+            'name': '',
+            'type': 'tuple',
+            'components': [
+                {'name': 'version', 'type': 'uint16'},
+                {'name': 'block_number', 'type': 'uint256'},
+                {'name': 'truncated', 'type': 'bool'},
+                {'name': 'decimals', 'type': 'uint8[]'},
+                {
+                    'name': 'hits',
+                    'type': 'tuple[]',
+                    'components': [
+                        {'name': 'meta', 'type': 'uint256'},
+                        {'name': 'pool', 'type': 'address'},
+                        {'name': 'w0', 'type': 'uint256'},
+                        {'name': 'w1', 'type': 'uint256'},
+                        {'name': 'hub_balance', 'type': 'uint256'},
+                    ],
+                },
+            ],
+        }],
+        'stateMutability': 'view',
+    },
+    {
+        'name': 'read_pools',
+        'type': 'function',
+        'inputs': [{
+            'name': 'refs',
+            'type': 'tuple[]',
+            'components': [
+                {'name': 'kind', 'type': 'uint8'},
+                {'name': 'pool', 'type': 'address'},
+                {'name': 'hub', 'type': 'address'},
+                {'name': 'state_selector', 'type': 'bytes4'},
+                {'name': 'tag', 'type': 'uint256'},
+            ],
+        }],
+        'outputs': [{
+            'name': '',
+            'type': 'tuple',
+            'components': [
+                {'name': 'version', 'type': 'uint16'},
+                {'name': 'block_number', 'type': 'uint256'},
+                {'name': 'truncated', 'type': 'bool'},
+                {'name': 'decimals', 'type': 'uint8[]'},
+                {
+                    'name': 'hits',
+                    'type': 'tuple[]',
+                    'components': [
+                        {'name': 'meta', 'type': 'uint256'},
+                        {'name': 'pool', 'type': 'address'},
+                        {'name': 'w0', 'type': 'uint256'},
+                        {'name': 'w1', 'type': 'uint256'},
+                        {'name': 'hub_balance', 'type': 'uint256'},
+                    ],
+                },
+            ],
+        }],
+        'stateMutability': 'view',
+    },
+]
+
 UNISWAP_ASSET_TO_EVM_ASSET: Final = {
     A_USD: A_USDC,
     A_EUR: A_ETH_EURE,
@@ -42,6 +145,23 @@ A_BASE_USDC: Final = Asset('eip155:8453/erc20:0x833589fCD6eDb6E08f4c7C32D4f71b54
 A_BSC_USDC: Final = Asset('eip155:56/erc20:0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d')
 A_BSC_USDT: Final = Asset('eip155:56/erc20:0x55d398326f99059fF775485246999027B3197955')
 A_BSC_ETH: Final = Asset('eip155:56/erc20:0x2170Ed0880ac9A755fd29B2688956BD959F933F8')
+
+CHAIN_PRIMARY_USDC: Final[dict[ChainID, Asset]] = {
+    ChainID.ETHEREUM: A_USDC,
+    ChainID.POLYGON_POS: A_POLYGON_USDC,
+    ChainID.ARBITRUM_ONE: A_ARBITRUM_USDC,
+    ChainID.OPTIMISM: A_OPTIMISM_USDC,
+    ChainID.BASE: A_BASE_USDC,
+    ChainID.BINANCE_SC: A_BSC_USDC,
+}
+CHAIN_USD_HUBS: Final[dict[ChainID, tuple[Asset, ...]]] = {
+    ChainID.ETHEREUM: (A_USDC, A_USDT, A_DAI),
+    ChainID.POLYGON_POS: (A_POLYGON_USDC, A_POLYGON_POS_USDT),
+    ChainID.ARBITRUM_ONE: (A_ARBITRUM_USDC, A_ARBITRUM_USDT),
+    ChainID.OPTIMISM: (A_OPTIMISM_USDC, A_OPTIMISM_USDT),
+    ChainID.BASE: (A_BASE_USDC,),
+    ChainID.BINANCE_SC: (A_BSC_USDC, A_BSC_USDT),
+}
 
 UNISWAP_ETH_ASSETS: Final = {
     ChainID.ETHEREUM: A_WETH,

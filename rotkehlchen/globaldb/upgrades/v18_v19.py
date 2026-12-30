@@ -43,11 +43,11 @@ def migrate_to_v19(
     This upgrade takes place in v1.45
     """
 
-    @progress_step('Adding Birdeye and ECB to price_history_source_types')
+    @progress_step('Adding Birdeye, ECB, and Onchain to price_history_source_types')
     def _add_price_sources(write_cursor: DBCursor) -> None:
         write_cursor.executemany(
             'INSERT OR IGNORE INTO price_history_source_types(type, seq) VALUES (?, ?)',
-            [('L', 12), ('M', 13)],
+            [('L', 12), ('M', 13), ('N', 14)],
         )
 
     @progress_step('Adding the ERC1155 token kind')

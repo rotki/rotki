@@ -3,7 +3,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from rotkehlchen.chain.ethereum.oracles.uniswap import UniswapV2Oracle, UniswapV3Oracle
+from rotkehlchen.chain.ethereum.oracles.onchain import OnchainPriceOracle
 from rotkehlchen.externalapis.alchemy import Alchemy
 from rotkehlchen.externalapis.birdeye import Birdeye
 from rotkehlchen.externalapis.coingecko import Coingecko
@@ -92,14 +92,9 @@ def fixture_defillama():
     return Defillama(database=None)
 
 
-@pytest.fixture(name='uniswapv2_inquirer')
-def fixture_uniswapv2():
-    return UniswapV2Oracle()
-
-
-@pytest.fixture(name='uniswapv3_inquirer')
-def fixture_uniswapv3():
-    return UniswapV3Oracle()
+@pytest.fixture(name='onchain_inquirer')
+def fixture_onchain():
+    return OnchainPriceOracle()
 
 
 @pytest.fixture(name='historical_price_oracles_order')
@@ -107,8 +102,7 @@ def fixture_historical_price_oracles_order():
     return (
         HistoricalPriceOracle.COINGECKO,
         HistoricalPriceOracle.DEFILLAMA,
-        HistoricalPriceOracle.UNISWAPV3,
-        HistoricalPriceOracle.UNISWAPV2,
+        HistoricalPriceOracle.ONCHAIN,
     )
 
 
@@ -119,8 +113,7 @@ def fixture_cryptocompare_historical_price_oracles_order():
         HistoricalPriceOracle.CRYPTOCOMPARE,
         HistoricalPriceOracle.COINGECKO,
         HistoricalPriceOracle.DEFILLAMA,
-        HistoricalPriceOracle.UNISWAPV3,
-        HistoricalPriceOracle.UNISWAPV2,
+        HistoricalPriceOracle.ONCHAIN,
     )
 
 
@@ -146,8 +139,7 @@ def price_historian(
         moralis,
         birdeye,
         defillama,
-        uniswapv2_inquirer,
-        uniswapv3_inquirer,
+        onchain_inquirer,
         default_mock_price_value,
         historical_price_oracles_order,
         dont_mock_price_for,
@@ -164,8 +156,7 @@ def price_historian(
         moralis=moralis,
         birdeye=birdeye,
         defillama=defillama,
-        uniswapv2=uniswapv2_inquirer,
-        uniswapv3=uniswapv3_inquirer,
+        onchain=onchain_inquirer,
     )
     historian.set_oracles_order(historical_price_oracles_order)
     maybe_mock_historical_price_queries(

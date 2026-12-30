@@ -25,6 +25,7 @@ const knownLabels: Record<string, string> = {
   cryptocompare: 'CryptoCompare',
   defillama: 'DefiLlama',
   gnosis: 'Gnosis',
+  onchain: 'Onchain prices',
   polygon_pos: 'Polygon PoS',
   uniswapv2: 'Uniswap v2',
   uniswapv3: 'Uniswap v3',

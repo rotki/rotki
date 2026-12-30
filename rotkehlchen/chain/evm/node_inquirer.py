@@ -1399,6 +1399,22 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                 f'Error doing call on contract {contract_address}: {e!s}',
             ) from e
         except (Web3Exception, ValueError) as e:
+            msg = str(e).lower()
+            if block_identifier != 'latest' and any(
+                pattern in msg
+                for pattern in (
+                    'missing trie node',
+                    'historical state pruned',
+                    'state not available',
+                    'state is not available',
+                    'header not found',
+                    'distance to target block',
+                )
+            ):
+                raise RemoteError(
+                    f'Error doing historical call on contract {contract_address}: {e!s}',
+                    cause=FailureCause.UNSUPPORTED,
+                ) from e
             raise BlockchainQueryError(
                 f'Error doing call on contract {contract_address}: {e!s}',
             ) from e

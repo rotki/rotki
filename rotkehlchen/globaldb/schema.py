@@ -261,6 +261,8 @@ INSERT OR IGNORE INTO price_history_source_types(type, seq) VALUES ('K', 11);
 INSERT OR IGNORE INTO price_history_source_types(type, seq) VALUES ('L', 12);
 /* ECB */
 INSERT OR IGNORE INTO price_history_source_types(type, seq) VALUES ('M', 13);
+/* ONCHAIN */
+INSERT OR IGNORE INTO price_history_source_types(type, seq) VALUES ('N', 14);
 """
 
 DB_CREATE_PRICE_HISTORY = """

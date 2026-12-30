@@ -38,8 +38,7 @@ export function useOracleInfo(options: OracleInfoOptions): OracleInfoReturn {
     const oracleKey = getAssetPriceOracle(toValue(priceAsset));
     const mapping: Record<string, string> = {
       [PriceOracle.MANUALCURRENT]: t('oracles.manual_current'),
-      [PriceOracle.UNISWAP2]: t('oracles.uniswap_v2'),
-      [PriceOracle.UNISWAP3]: t('oracles.uniswap_v3'),
+      [PriceOracle.ONCHAIN]: t('oracles.onchain'),
     };
 
     return mapping[oracleKey] || oracleKey;

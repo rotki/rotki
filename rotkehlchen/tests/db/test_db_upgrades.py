@@ -84,7 +84,6 @@ from rotkehlchen.locations.legacy_chars import (
     location_to_v53_char,
     v53_char,
 )
-from rotkehlchen.oracles.structures import CurrentPriceOracle
 from rotkehlchen.tests.utils.constants import A_LTC
 from rotkehlchen.tests.utils.database import (
     _use_prepared_db,
@@ -1893,9 +1892,10 @@ def test_upgrade_db_38_to_39(user_data_dir):  # pylint: disable=unused-argument
         )
 
     # get current oracles and check that saddle was removed and all others remain as they were.
-    settings = db.get_settings(cursor=cursor)
-    expected_oracles = [CurrentPriceOracle.deserialize(oracle) for oracle in oracles if oracle != 'saddle']  # noqa: E501
-    assert settings.current_price_oracles == expected_oracles
+    stored_oracles = json.loads(cursor.execute(
+        "SELECT value FROM settings WHERE name='current_price_oracles'",
+    ).fetchone()[0])
+    assert stored_oracles == [oracle for oracle in oracles if oracle != 'saddle']
     db.logout()
 
 
@@ -2444,8 +2444,10 @@ def test_upgrade_db_41_to_42(user_data_dir, messages_aggregator):
         ] == [SupportedBlockchain.POLYGON_POS, SupportedBlockchain.GNOSIS]
 
         # get current oracles and check that manualcurrent was removed and all others remain.
-        settings = db.get_settings(cursor=cursor)
-        assert CurrentPriceOracle.MANUALCURRENT not in settings.current_price_oracles
+        stored_oracles = json.loads(cursor.execute(
+            "SELECT value FROM settings WHERE name='current_price_oracles'",
+        ).fetchone()[0])
+        assert 'manualcurrent' not in stored_oracles
 
         # the evm events with the exception of 17987 don't have a transaction
         # in the db, and should have been deleted
@@ -6464,4 +6466,61 @@ def test_upgrade_db_53_to_54_history_events_hwm_and_data_issues(
         )
         assert cursor.lastrowid == first_new_id + 1
 
+    db.logout()
+
+
+@pytest.mark.parametrize(('before', 'expected'), [
+    (['coingecko', 'uniswapv2', 'uniswapv3'], ['coingecko', 'onchain']),
+    (['coingecko', 'uniswapv3', 'defillama', 'uniswapv2'], ['coingecko', 'onchain', 'defillama']),
+    (['coingecko', 'uniswapv2'], ['coingecko', 'onchain']),
+    (['uniswapv3', 'coingecko'], ['onchain', 'coingecko']),
+    (['coingecko', 'defillama'], ['coingecko', 'defillama']),
+    (['coingecko', 'uniswapv2', 'onchain'], ['coingecko', 'onchain']),
+    (None, None),
+])
+def test_upgrade_db_53_to_54_replace_uniswap_oracles(
+        user_data_dir: Path,
+        messages_aggregator: MessagesAggregator,
+        before: list[str] | None,
+        expected: list[str] | None,
+) -> None:
+    """v53->v54 replaces uniswapv2/uniswapv3 with onchain in both oracle order settings."""
+    _use_prepared_db(user_data_dir, 'v50_rotkehlchen.db')
+    db_v53 = _init_db_with_target_version(
+        target_version=53,
+        user_data_dir=user_data_dir,
+        msg_aggregator=messages_aggregator,
+        resume_from_backup=False,
+    )
+    with db_v53.conn.write_ctx() as write_cursor:
+        for setting_name in ('current_price_oracles', 'historical_price_oracles'):
+            if before is None:
+                write_cursor.execute('DELETE FROM settings WHERE name=?', (setting_name,))
+            else:
+                write_cursor.execute(
+                    'INSERT OR REPLACE INTO settings(name, value) VALUES (?, ?)',
+                    (setting_name, json.dumps(before)),
+                )
+    db_v53.logout()
+
+    db = _init_db_with_target_version(
+        target_version=54,
+        user_data_dir=user_data_dir,
+        msg_aggregator=messages_aggregator,
+        resume_from_backup=False,
+    )
+    with db.conn.read_ctx() as cursor:
+        for setting_name in ('current_price_oracles', 'historical_price_oracles'):
+            row = cursor.execute(
+                'SELECT value FROM settings WHERE name=?',
+                (setting_name,),
+            ).fetchone()
+            if expected is None:
+                assert row is None
+            else:
+                assert json.loads(row[0]) == expected
+        # Deserializing full settings must succeed without errors
+        settings = db.get_settings(cursor)
+        assert settings.current_price_oracles is not None
+        assert settings.historical_price_oracles is not None
     db.logout()

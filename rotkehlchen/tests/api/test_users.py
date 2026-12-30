@@ -731,8 +731,7 @@ def test_user_logout(
     assert requests.get(
         api_url_for(rotkehlchen_api_server, 'specific_async_tasks_resource', task_id=task_id),
     ).json()['result']['status'] == 'not-found'
-    assert Inquirer._uniswapv2 is None
-    assert Inquirer._uniswapv3 is None
+    assert Inquirer._onchain is None
     with pytest.raises(AssertionError):
         PriceHistorian()  # raises error because we don't have any instance and we aren't providing the init arguments here.  # noqa: E501
 

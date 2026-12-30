@@ -13,6 +13,7 @@ export const PriceOracle = {
   MANUAL: 'manual',
   MANUALCURRENT: 'manualcurrent',
   MORALIS: 'moralis',
+  ONCHAIN: 'onchain',
   UNISWAP2: 'uniswapv2',
   UNISWAP3: 'uniswapv3',
 } as const;

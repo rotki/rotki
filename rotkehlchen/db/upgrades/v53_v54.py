@@ -1414,4 +1414,45 @@ CREATE TABLE IF NOT EXISTS cost_basis_checkpoints (
     def _add_margin_events(write_cursor: DBCursor) -> None:
         _convert_margin_positions(db, write_cursor)
 
+    @progress_step(description='Replace Uniswap V2 and V3 price oracles with onchain prices.')
+    def _replace_uniswap_oracles(write_cursor: DBCursor) -> None:
+        for setting_name in ('current_price_oracles', 'historical_price_oracles'):
+            if (row := write_cursor.execute(
+                'SELECT value FROM settings WHERE name=?',
+                (setting_name,),
+            ).fetchone()) is None:
+                continue
+
+            try:
+                oracles = json.loads(row[0])
+            except (TypeError, json.JSONDecodeError) as e:
+                log.warning('Leaving %s that cannot be parsed as it is: %s', setting_name, e)
+                continue
+
+            if not isinstance(oracles, list):
+                continue
+
+            if not any(oracle in ('uniswapv2', 'uniswapv3') for oracle in oracles):
+                continue
+
+            new_oracles: list[str] = []
+            inserted = False
+            for oracle in oracles:
+                if oracle in ('uniswapv2', 'uniswapv3'):
+                    if not inserted:
+                        if 'onchain' not in new_oracles:
+                            new_oracles.append('onchain')
+                        inserted = True
+                elif oracle == 'onchain':
+                    if 'onchain' not in new_oracles:
+                        new_oracles.append('onchain')
+                    inserted = True
+                elif oracle not in new_oracles:
+                    new_oracles.append(oracle)
+
+            write_cursor.execute(
+                'UPDATE settings SET value=? WHERE name=?',
+                (json.dumps(new_oracles), setting_name),
+            )
+
     perform_userdb_upgrade_steps(db=db, progress_handler=progress_handler, should_vacuum=True)

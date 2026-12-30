@@ -6841,6 +6841,7 @@
   },
   "oracles": {
     "manual_current": "Custom price",
+    "onchain": "Onchain prices",
     "uniswap_v2": "Uniswap V2",
     "uniswap_v3": "Uniswap V3"
   },

@@ -19,7 +19,7 @@ from rotkehlchen.chain.ethereum.modules.yearn.constants import (
     CPT_YEARN_V2,
     CPT_YEARN_V3,
 )
-from rotkehlchen.chain.ethereum.oracles.uniswap import UniswapV2Oracle, UniswapV3Oracle
+from rotkehlchen.chain.ethereum.oracles.onchain import OnchainPriceOracle
 from rotkehlchen.chain.evm.decoding.balancer.constants import BALANCER_CACHE_TYPE_MAPPING
 from rotkehlchen.chain.evm.decoding.uniswap.constants import CPT_UNISWAP_V2, CPT_UNISWAP_V3
 from rotkehlchen.chain.evm.decoding.uniswap.v3.constants import UNISWAP_V3_NFT_MANAGER_ADDRESSES
@@ -128,8 +128,7 @@ def fixture_fake_price_historian(
         alchemy=MagicMock(spec=Alchemy),
         moralis=MagicMock(spec=Moralis),
         birdeye=MagicMock(spec=Birdeye),
-        uniswapv2=MagicMock(spec=UniswapV2Oracle),
-        uniswapv3=MagicMock(spec=UniswapV3Oracle),
+        onchain=MagicMock(spec=OnchainPriceOracle),
     )
     price_historian.set_oracles_order(historical_price_oracles_order)
     yield price_historian
@@ -146,10 +145,8 @@ def test_all_common_methods_implemented():
             instance = Cryptocompare
         elif oracle == HistoricalPriceOracle.DEFILLAMA:
             instance = Defillama
-        elif oracle == HistoricalPriceOracle.UNISWAPV2:
-            instance = UniswapV2Oracle
-        elif oracle == HistoricalPriceOracle.UNISWAPV3:
-            instance = UniswapV3Oracle
+        elif oracle == HistoricalPriceOracle.ONCHAIN:
+            instance = OnchainPriceOracle
         elif oracle == HistoricalPriceOracle.ALCHEMY:
             instance = Alchemy
         else:
@@ -1362,28 +1359,22 @@ def test_historical_price_misses_selective_recording_recency_and_ttl(
     fake_price_historian.set_oracles_order([
         HistoricalPriceOracle.DEFILLAMA,
         HistoricalPriceOracle.COINGECKO,
-        HistoricalPriceOracle.UNISWAPV3,
-        HistoricalPriceOracle.UNISWAPV2,
+        HistoricalPriceOracle.ONCHAIN,
         HistoricalPriceOracle.ALCHEMY,
         HistoricalPriceOracle.MORALIS,
     ])
-    defillama, coingecko, uniswapv3, uniswapv2, alchemy, moralis = (
+    defillama, coingecko, onchain, alchemy, moralis = (
         fake_price_historian._oracle_instances
     )
     ts = Timestamp(1611595466)
     daystart_ts = timestamp_to_daystart_timestamp(ts)
 
-    for oracle in (defillama, uniswapv3, uniswapv2, alchemy, moralis):
+    for oracle in (defillama, onchain, alchemy, moralis):
         oracle.can_query_history.return_value = True
     coingecko.can_query_history.return_value = False
 
     defillama.query_historical_price.side_effect = _make_miss(A_BTC, ts, A_GBP)
-    uniswapv3.query_historical_price.side_effect = RemoteError(
-        'rate limited',
-        cause=FailureCause.RATE_LIMITED,
-        error_code=HTTPStatus.TOO_MANY_REQUESTS,
-    )
-    uniswapv2.query_historical_price.side_effect = _make_miss(A_USD, ts, A_GBP)
+    onchain.query_historical_price.side_effect = _make_miss(A_USD, ts, A_GBP)
     alchemy.query_historical_price.side_effect = _make_miss(A_BTC, ts, A_GBP, rate_limited=True)
     moralis.query_historical_price.side_effect = PriceQueryUnsupportedAsset(A_BTC.identifier)
 
