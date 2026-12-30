@@ -14221,7 +14221,9 @@ until you reopen them.
 
 Paired non-taxable supplies and withdrawals on Aave V2, Aave V3, Spark, Compound V2,
 Compound V3 and Morpho preserve invested capital even when a custom rule omits the
-basis transfer treatment. A separate reward adds its value when recognized.
+basis transfer treatment. Multiple redemptions in a transaction can carry principal
+through separate burn and payout pairs. Ambiguous groups require review.
+A separate reward adds its value when recognized.
 
 Aave V2 withdrawals return principal and value any additional reward separately.
 A matched aToken mint assigns the supply to its beneficiary, including repeated deposits

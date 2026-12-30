@@ -138,7 +138,6 @@ from rotkehlchen.chain.evm.decoding.extrafi.constants import CPT_EXTRAFI
 from rotkehlchen.chain.evm.decoding.extrafi.lending import ExtrafiReserve
 from rotkehlchen.chain.evm.decoding.spark.constants import CPT_SPARK
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
-from rotkehlchen.chain.evm.decoding.weth.constants import CPT_WETH
 from rotkehlchen.concurrency import TaskCancelledError, checkpoint
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_BCH, A_BTC, A_ETH2, A_KFEE
@@ -2666,8 +2665,8 @@ class _CostBasisPass:
                 ):
                     pairs.append(indices)
                 elif (
-                    self.france is not None and protocol in (CPT_WETH, CPT_AAVE_V2) and
-                    len(indices) >= 2
+                    self.france is not None and len(indices) >= 2 and
+                    (protocol == CPT_AAVE_V2 or protocol in SHARE_PROTOCOLS)
                 ):
                     assert self.aave_positions is not None
                     eligible = [

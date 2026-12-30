@@ -50,7 +50,11 @@ def allows_share_transfer(rules: CostBasisRules, event: EvmEvent) -> bool:
     )
 
 
-def is_share_pair(cash: HistoryBaseEntry, share: HistoryBaseEntry) -> bool:
+def is_share_pair(
+        cash: HistoryBaseEntry,
+        share: HistoryBaseEntry,
+        require_reserve: bool = False,
+) -> bool:
     """Check both directions without assuming a one-to-one lending share price."""
     if (
         not isinstance(cash, EvmEvent) or not isinstance(share, EvmEvent) or
@@ -80,7 +84,7 @@ def is_share_pair(cash: HistoryBaseEntry, share: HistoryBaseEntry) -> bool:
         return False
 
     if not token.underlying_tokens:
-        return True  # Some decoded cTokens have no reserve metadata.
+        return not require_reserve  # Some decoded cTokens have no reserve metadata.
     reserve = (
         CHAIN_TO_WRAPPED_TOKEN.get(chain)
         if cash.asset.identifier == chain.get_native_token_id() else cash.asset
@@ -208,7 +212,7 @@ def split_redemptions(
         indices: list[int],
         claims: AaveV2Claims,
 ) -> tuple[list[list[int]], list[HistoryBaseEntry]]:
-    """Identify one-to-one returns by account and quantity, independent of leg order."""
+    """Pair returns by wallet, using quantities only for one-to-one wrappers."""
     def compatible(i: int, j: int, require_reserve: bool = False) -> bool:
         burn, receipt = events[i], events[j]
         if i + 1 == j and burn.event_subtype == HistoryEventSubType.REDEEM_WRAPPED:
@@ -216,6 +220,9 @@ def split_redemptions(
 
         if not is_redemption_pair(burn, receipt, allow_gateway=True):
             return False
+
+        if isinstance(burn, EvmEvent) and burn.counterparty in SHARE_PROTOCOLS:
+            return is_share_pair(receipt, burn, require_reserve)
 
         return claims.compatible_return(burn, receipt, require_reserve)
 
@@ -245,15 +252,19 @@ def split_redemptions(
         else:
             unmatched.extend(events[i] for i in group)
 
-    groups: defaultdict[tuple[str | None, FVal], list[int]] = defaultdict(list)
+    groups: defaultdict[tuple[str | None, FVal | None], list[int]] = defaultdict(list)
     for idx in indices:
         if idx not in handled:
             leg = events[idx]
-            groups[leg.location_label, leg.amount].append(idx)
+            # A lending share can redeem for a different quantity of the underlying.
+            amount = leg.amount if getattr(leg, 'counterparty', None) in (
+                CPT_AAVE_V2, CPT_WETH,
+            ) else None
+            groups[leg.location_label, amount].append(idx)
 
     for group in groups.values():
         candidates = [group[i:i + 2] for i in range(0, len(group), 2)]
-        # Distinct pairs of the same size need independent reserve evidence. Two
+        # Distinct pairs in the same group need independent reserve evidence. Two
         # burns followed by two payouts are still ambiguous, even if quantities agree.
         distinct = len({(events[i].event_type, events[i].asset) for i in group}) > 2
         if len(group) % 2 == 0 and all(

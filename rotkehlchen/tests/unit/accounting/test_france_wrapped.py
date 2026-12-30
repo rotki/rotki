@@ -562,19 +562,26 @@ def test_french_token_debit(
 
 
 @pytest.mark.usefixtures('french_redemption_rules')
-@pytest.mark.parametrize('protocol', [CPT_WETH, CPT_AAVE_V2])
+@pytest.mark.parametrize(('protocol', 'token', 'cash', 'shares'), [
+    (CPT_WETH, A_WETH, A_ETH, '1'),
+    (CPT_AAVE_V2, AWETH, A_WETH, '1'),
+    (CPT_AAVE_V3, Asset('eip155:1/erc20:0x018008bfb33d285247A21d44E50697654f754e63'), A_DAI, '1'),
+    (CPT_COMPOUND, A_CDAI, A_DAI, '50'),
+])
 @pytest.mark.parametrize('interval', [1, 10000])
 @pytest.mark.parametrize('adjacent', [False, True])
 @pytest.mark.parametrize('override', [False, True])
 def test_french_equal_redemptions(
         database: DBHandler,
         protocol: str,
+        token: Asset,
+        cash: Asset,
+        shares: str,
         interval: int,
         adjacent: bool,
         override: bool,
 ) -> None:
     """Two equal, adjacent burn/receipt pairs can be settled without guessing an allocation."""
-    token, cash = (A_WETH, A_ETH) if protocol == CPT_WETH else (AWETH, A_WETH)
     deposit, tx = make_evm_tx_hash(), make_evm_tx_hash()
     with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', interval):
         run_cost_basis(database, [
@@ -584,7 +591,7 @@ def test_french_equal_redemptions(
                 asset=cash, counterparty=protocol, tx_ref=deposit,
             ),
             make_evm_event(
-                FEBRUARY, HistoryEventType.RECEIVE, '1', HistoryEventSubType.RECEIVE_WRAPPED,
+                FEBRUARY, HistoryEventType.RECEIVE, shares, HistoryEventSubType.RECEIVE_WRAPPED,
                 asset=token, counterparty=protocol, tx_ref=deposit, sequence_index=1,
             ),
         ])
@@ -592,7 +599,8 @@ def test_french_equal_redemptions(
         for i in range(2):
             legs.extend([
                 make_evm_event(
-                    MARCH, HistoryEventType.SPEND, '0.5', HistoryEventSubType.RETURN_WRAPPED,
+                    MARCH, HistoryEventType.SPEND, str(FVal(shares) / 2),
+                    HistoryEventSubType.RETURN_WRAPPED,
                     asset=token, counterparty=protocol, tx_ref=tx,
                     sequence_index=i * 2 if adjacent else i,
                 ),
