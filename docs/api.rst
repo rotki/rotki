@@ -1763,7 +1763,7 @@ Getting or modifying settings
    :resjson object evm_indexers_order: Mapping of EVM chain names to the ordered list of indexers to query per chain. Example: ``{"ethereum": ["etherscan", "blockscout", "routescan"]}``.
    :resjson list default_evm_indexer_order: Default order to use for chains where no specific indexer order has been given.
    :resjson int ssf_graph_multiplier: A multiplier to the snapshot saving frequency for zero amount graphs. Originally 0 by default. If set it denotes the multiplier of the snapshot saving frequency at which to insert 0 save balances for a graph between two saved values.
-   :resjson string cost_basis_method: Selects ``fifo`` (default), ``lifo``, ``hifo``, ``acb`` ``canada`` or ``france``. See `Canadian adjusted cost base`_ and `French portfolio cost basis`_.
+   :resjson string cost_basis_method: Selects ``fifo`` (default), ``lifo``, ``hifo``, ``acb``, ``canada``, ``france`` or ``uk``. See `Canadian adjusted cost base`_, `French portfolio cost basis`_ and :ref:`uk-cost-basis`.
    :resjson boolean wallet_based_cost_tracking: Set through the settings endpoint. History-based accounting pools wallet and exchange holdings by asset by default (false). When true, disposals use the lots of the originating account. Matched transfers carry acquisition dates and costs. Changing the setting invalidates the full cost basis history.
    :resjson string lp_profit_calculation_method: Set through the settings endpoint. The default ``value`` compares withdrawals in the main currency with the entry value attributable to the burned shares. ``token`` compares quantities of matching, non-rebasing assets. ``hybrid`` chooses one method per exit using the comparability rule under Liquidity pools.
    :resjson bool have_premium: Whether the user has an active premium subscription. Read only.
@@ -1828,7 +1828,6 @@ Getting or modifying settings
    :reqjson bool[optional] premium_should_sync: A boolean denoting whether premium users database should be synced from/to the server
    :reqjson bool[optional] include_crypto2crypto: A boolean denoting whether crypto to crypto trades should be counted.
    :reqjson int[optional] ui_floating_precision: The number of decimals points to be shown for floating point numbers in the UI. Can be between 0 and 8.
-   :reqjson string[optional] cost_basis_method: One of ``fifo``, ``lifo``, ``hifo``, ``acb`` and ``canada``. Changing the method rebuilds the materialized cost basis and checkpoints.
    :reqjson bool[optional] holding_period_enabled: Enable the short-term and long-term breakdown. The tax-free period must be off. Send ``taxfree_after_period`` set to ``-1`` in the same request to turn it off.
    :reqjson int[optional] holding_period_length: Whole number from 1 through 36500. Changing this value affects reports without recalculating cost basis.
    :reqjson string[optional] holding_period_unit: Choose ``days``, ``months`` or ``years``.
@@ -1839,7 +1838,7 @@ Getting or modifying settings
    :reqjson string[optional] dot_rpc_endpoint: A URL denoting the rpc endpoint for the Polkadot node to use when contacting the Polkadot blockchain. If it can not be reached or if it is invalid any default public node (e.g. Parity) is used instead.
    :reqjson string[optional] beacon_rpc_endpoint: A URL denoting the rpc endpoint for the ethereum consensus layer beacon node to use when contacting the consensus layer. If it can not be reached or if it is invalid beaconcha.in is used.
    :reqjson string[optional] main_currency: The FIAT currency to use for all profit/loss calculation. USD by default. The French method requires EUR.
-   :reqjson string[optional] cost_basis_method: ``fifo``, ``lifo``, ``hifo``, ``acb`` or ``france``. Send ``{"settings": {"main_currency": "EUR", "cost_basis_method": "france"}}`` to change both at once. Changing the method rebuilds cost basis from the start of history.
+   :reqjson string[optional] cost_basis_method: ``fifo``, ``lifo``, ``hifo``, ``acb``, ``canada``, ``france`` or ``uk``. Send ``{"settings": {"main_currency": "EUR", "cost_basis_method": "france"}}`` to change both at once. Changing the method rebuilds cost basis and checkpoints from the start of history.
    :reqjson string[optional] date_display_format: The format in which to display dates in the UI. Default is ``"%d/%m/%Y %H:%M:%S %Z"``.
    :reqjson bool[optional] submit_usage_analytics: A boolean denoting whether or not to submit anonymous usage analytics to the rotki server.
    :reqjson list active_module: A list of strings denoting the active modules with which rotki should run.
@@ -14339,7 +14338,7 @@ Realized PnL of history events
    :resjson list breakdown: One entry per group, ordered by ``group_key``. Empty if no event matches. ``group_key`` is the value of the grouping, e.g. the asset identifier or ``"2023-05"`` for a month, and is null when no grouping was requested or when the bucket has no value for it, e.g. no protocol. ``realized_pnl`` is the taxable PnL, ``taxfree_pnl`` the tax-free PnL, ``basis_removed`` the cost basis of what was spent, ``num_events`` the number of events in the group, and ``num_unpriced_events`` how many of those had no price for their realized PnL.
    :resjson bool stale: True if the cost basis has not been processed yet or is waiting to be processed again, in which case the amounts may be incomplete.
    :resjson string method: The cost basis method of the amounts.
-   :resjson dict report_readiness: Readiness summary for generating a PnL report over the requested filter. ``ready`` is ``true`` when ``stale`` is ``false`` and ``open_issues_count`` is ``0``. ``stale`` mirrors the top-level ``stale`` flag. ``open_issues_count`` is the total count of non-terminal (``open``, ``auto_remediating``, ``unresolved``) data issues within the evaluated scope (``ts_start <= evaluated_through_ts`` when ``to_timestamp`` is set, ignoring ``from_timestamp``, and scoped by any ``asset``, ``location`` / ``location_scope`` / ``excluded_locations``, and ``location_labels`` filters on the request), and ``open_issues_by_kind`` maps each issue kind with a non-zero count to its count. The French method checks readiness across all assets and accounts through the same end date, since any holding can affect a sale. ``num_unpriced_events`` and ``num_unruled_events`` mirror the top-level counts. ``evaluated_through_ts`` is the upper timestamp bound of the request in milliseconds, or ``null`` when unbounded.
+   :resjson dict report_readiness: Readiness summary for generating a PnL report over the requested filter. ``ready`` is ``true`` when ``stale`` is ``false`` and ``open_issues_count`` is ``0``. ``stale`` mirrors the top-level ``stale`` flag. ``open_issues_count`` is the total count of non-terminal (``open``, ``auto_remediating``, ``unresolved``) data issues within the evaluated scope (``ts_start <= evaluated_through_ts`` when ``to_timestamp`` is set, ignoring ``from_timestamp``, and scoped by any ``asset``, ``location`` / ``location_scope`` / ``excluded_locations``, and ``location_labels`` filters on the request), and ``open_issues_by_kind`` maps each issue kind with a non-zero count to its count. The French method checks readiness across all assets and accounts through the same end date, since any holding can affect a sale. UK reports also count issues from purchases used to price selected disposals, including later purchases and purchases in other wallets. ``num_unpriced_events`` and ``num_unruled_events`` mirror the top-level counts. ``evaluated_through_ts`` is the upper timestamp bound of the request in milliseconds, or ``null`` when unbounded.
 
    :statuscode 200: The realized PnL was returned successfully.
    :statuscode 400: Provided JSON is in some way malformed.
@@ -14492,7 +14491,7 @@ PnL report summary of history events
       includes all three holding period settings when enabled.
 
       The ``by_account`` section in both the response and summary CSV groups realized events by location and account. Its key is the JSON pair ``[location, location_label]``. Each account in the response includes ``assets`` ordered by descending cost basis. Each asset has an identifier, the quantity disposed of in asset units (excluding income and expense-only entries), proceeds, cost basis removed and total PnL in the report currency. The ``unpriced`` flag marks incomplete pricing. Use ``event_asset`` and ``event_location_label`` to filter history events. They contain the original values shared by the contributing events or null if no single value applies. The account is where the event occurred, including when a global lot originated elsewhere.
-   :resjson object settings: The effective settings used to calculate the report. ``taxfree_after_period`` is in seconds, or null if disabled. With ``canada``, ``wallet_based_cost_tracking`` is false and ``taxfree_after_period`` is null regardless of stored preferences.
+   :resjson object settings: The effective settings used to calculate the report. ``taxfree_after_period`` is in seconds, or null if disabled. With ``canada`` or ``uk``, ``wallet_based_cost_tracking`` is false and ``taxfree_after_period`` is null regardless of stored preferences.
    :resjson list applied_rules: The accounting rules that the matching events resolved to, those with the most events first. ``scope`` is ``"default"``, ``"protocol"`` for a rule of a specific counterparty, or ``"event_override"`` for a rule set on specific events, in which case ``event_ids`` lists those that matched. ``matched_events`` is how many events the rule applied to and ``pnl_impact`` their total PnL.
    :resjson bool rules_attribution_complete: False if part of the requested period is waiting to be processed, in which case ``applied_rules``, ``unruled_event_groups`` and ``unruled_events_count`` only cover the events before it.
    :resjson int unruled_events_count: The number of matching events that affect lots and have no accounting rule.
@@ -14565,8 +14564,11 @@ Export the PnL report of history events
      and source in ``amount_disposed`` and ``acquired_event_id``.
    - ``provisional_shared`` means an unpriced reward shares an ID with uncovered principal.
      The event lists the source IDs and leaves the affected quantity empty.
-   - ``provisional_pool`` means a missing price contributed to the average cost of the pool.
+   - ``provisional_pool`` means a missing price contributed to the average cost of the pool or to a UK daily acquisition average.
      Both attribution columns are empty because the average applies across the pool.
+
+   For ``uk``, a lot can be acquired after the disposal date. The CSV leaves ``holding_days``
+   empty for both ``uk`` and ``acb``.
 
    The flags leave the calculated amounts unchanged. Correct the missing price and recalculate
    cost basis before exporting again.
@@ -14684,6 +14686,54 @@ and technical interpretations `9203795 <https://taxinterpretations.com/cra/sever
 and `2023-0972451E5 <https://taxinterpretations.com/cra/severed-letters/2023-0972451e5>`_.
 
 
+.. _uk-cost-basis:
+
+United Kingdom cost basis
+=========================
+
+Set ``cost_basis_method`` to ``uk`` in ``PUT /api/1/settings`` to use
+`HMRC share identification <https://www.gov.uk/hmrc-internal-manuals/cryptoassets-manual/crypto22200>`_
+for fungible tokens held by one UK-resident owner in the same capacity.
+The method uses the existing accounting rules to identify taxable disposals.
+For a sterling report, select GBP as the main currency and include crypto-to-crypto trades.
+
+For each asset, rotki combines purchases on each UK calendar day and combines disposals
+on that day. It matches disposals in the following order.
+
+1. Acquisitions on the same day, including purchases made after a disposal.
+2. Excess acquisitions on the next 30 calendar days, including day 30. Each day first
+   covers its own disposals. The oldest eligible disposal takes priority for the rest.
+3. The average cost of the remaining Section 104 holding.
+
+Dates use ``Europe/London``, including daylight saving time. Matching is independent of
+report dates. Import history through the end of day 30 to include all eligible purchases.
+Adding, editing or deleting a transaction can change a disposal up to 30 days earlier.
+Matched transfers between the owner's accounts do not create new acquisitions.
+For staking transfers, rotki assumes the owner retains beneficial ownership of the principal.
+Check the terms of each arrangement against
+`HMRC's ownership guidance <https://www.gov.uk/hmrc-internal-manuals/cryptoassets-manual/crypto61620>`_.
+Retained principal stays in the Section 104 holding. Only the reward portion of a withdrawal
+is a new acquisition. ExtraFi lending reserves and delayed EigenLayer withdrawal requests
+keep their individual costs until redeemed. Forks use the quantity actually held at the fork,
+even when a sale matches a later purchase.
+rotki keeps fractional costs when dividing a daily purchase or the Section 104 holding.
+Some HMRC examples show whole pounds, so an individual gain can differ by less than £1.
+
+The settings endpoint preserves the user's wallet tracking and holding period preferences.
+UK reports and CSV exports show the effective values ``wallet_based_cost_tracking=false``
+and ``taxfree_after_period=null``. The generic short-term and long-term split is inactive.
+Other accounting settings still apply.
+For a token swap with both quotes available, proceeds use the market value received and
+acquisition cost uses the value given, as in
+`HMRC example 7 <https://www.gov.uk/hmrc-internal-manuals/cryptoassets-manual/crypto22257>`_.
+Taxable liquidity pool exchanges use the same principle, as in
+`HMRC CRYPTO61674 <https://www.gov.uk/hmrc-internal-manuals/cryptoassets-manual/crypto61674>`_.
+A single available quote values both legs of a one-to-one exchange. With ``include_fees_in_cost_basis`` enabled,
+purchase fees increase cost and sale fees reduce proceeds. A token swap
+`splits shared fees equally <https://www.gov.uk/hmrc-internal-manuals/cryptoassets-manual/crypto22150>`_.
+`Paying a fee in tokens <https://www.gov.uk/hmrc-internal-manuals/cryptoassets-manual/crypto22280>`_
+also disposes of those tokens.
+
 Cost basis of history events
 ==============================
 
@@ -14774,7 +14824,7 @@ Cost basis of history events
    :resjson string gross_proceeds: On a priced French disposal, the consideration before fees. The ``proceeds`` field is net of fees. For a non-taxable gift, ``gross_proceeds`` gives its market value and ``proceeds`` is null.
    :resjson string portfolio_value: On a French disposal with known gross proceeds, the EUR value of all holdings before the sale, or null if a price is missing.
    :resjson string basis_removed: Spend only. The total basis of the lots consumed. On a French disposal this is the allocated share of portfolio cost, or null when unknown.
-   :resjson string basis_remaining: Spend only. The total basis of what the bucket holds after the event. On a French disposal this is the remaining portfolio cost, or null when unknown.
+   :resjson string basis_remaining: Spend only. The total basis of what the bucket holds after the event. On a French disposal this is the remaining portfolio cost, or null when unknown. For UK disposals this is the remaining Section 104 cost across the owner's accounts, including retained protocol principal.
    :resjson list[int] stale: The requested event identifiers whose cost basis has not been processed yet or is waiting to be processed again.
    :resjson string method: The cost basis method that is currently set.
 
