@@ -1,4 +1,5 @@
 import process from 'node:process';
+import { setTimeout as delay } from 'node:timers/promises';
 import consola from 'consola';
 import z from 'zod';
 import { externalLinks } from '../shared/external-links';
@@ -19,6 +20,7 @@ interface LinkResult {
 
 const REQUEST_TIMEOUT_MS = 30_000;
 
+const TOO_MANY_REQUESTS = 429;
 const GATEWAY_TIMEOUT = 504;
 
 /**
@@ -44,6 +46,7 @@ function escapeAnnotation(message: string): string {
 async function processDynamicUrl(url: string): Promise<string> {
   if (url.includes('v$version')) {
     const response = await fetch('https://api.github.com/repos/rotki/rotki/releases/latest', {
+      headers: process.env.GITHUB_TOKEN ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN}` } : {},
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
     if (!response.ok)
@@ -61,13 +64,27 @@ async function processDynamicUrl(url: string): Promise<string> {
   return url;
 }
 
+async function checkHead(url: string): Promise<Response> {
+  const request = async (): Promise<Response> => fetch(url, { method: 'HEAD', signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+  const response = await request();
+  if (response.status !== TOO_MANY_REQUESTS)
+    return response;
+
+  const retryMs = Number(response.headers.get('retry-after') ?? 2) * 1000;
+  if (!Number.isFinite(retryMs) || retryMs < 0 || retryMs > REQUEST_TIMEOUT_MS)
+    return response;
+
+  await delay(retryMs);
+  return request();
+}
+
 async function checkLink(rawUrl: string, key: string): Promise<LinkResult> {
   let url = rawUrl;
   try {
     url = await processDynamicUrl(rawUrl);
-    const response = await fetch(url, { method: 'HEAD', signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
-    if (isGitHubGatewayTimeout(url, response.status)) {
-      const warning = `GitHub returned ${response.status}, the link could not be verified`;
+    const response = await checkHead(url);
+    if (response.status === TOO_MANY_REQUESTS || isGitHubGatewayTimeout(url, response.status)) {
+      const warning = `HTTP ${response.status}, the link could not be verified`;
       consola.warn(`⚠ External link ${url}: ${warning}.`);
       return {
         url,
@@ -190,6 +207,9 @@ void checkLinksInBatches(linksWithKeys, BATCH_SIZE).then(async (linkResults) => 
     consola.error('');
     consola.fail('Link verification failed!');
     process.exit(1);
+  }
+  else if (warnings.length > 0) {
+    consola.warn(`${warnings.length} of ${linkResults.length} external links could not be verified.`);
   }
   else {
     consola.box('SUCCESS');

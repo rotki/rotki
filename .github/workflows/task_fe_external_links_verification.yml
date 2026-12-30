@@ -24,5 +24,7 @@ jobs:
         uses: $/.github/actions/setup-frontend
 
       - name: Verify External Links
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         working-directory: ./frontend
         run: pnpm run --filter rotki link:verify
