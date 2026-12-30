@@ -1144,6 +1144,7 @@ def test_pnl_french_portfolio(database: DBHandler, tmp_path: Path) -> None:
 
 @pytest.mark.parametrize('method', [
     CostBasisMethod.FIFO, CostBasisMethod.LIFO, CostBasisMethod.HIFO, CostBasisMethod.ACB,
+    CostBasisMethod.UK,
 ])
 @pytest.mark.parametrize(('purchase_at', 'wallet_based'), [(10, False), (60, True)])
 def test_pnl_matched_unpriced_receipt_and_shortfall(
@@ -1188,7 +1189,7 @@ def test_pnl_matched_unpriced_receipt_and_shortfall(
     assert not result.failures
     assert result.total == Pnl(FVal(30))
     assert any(issue[0] == 'missing_cost_basis' for issue in result.details['issues'])
-    if method == CostBasisMethod.ACB:
+    if method.uses_average_cost:
         assert 'provisional_disposals' not in result.details
     else:
         assert result.details['provisional_disposals'] == [(sale, 'ETH', receipt, '2')]

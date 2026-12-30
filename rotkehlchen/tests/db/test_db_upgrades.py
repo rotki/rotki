@@ -5295,7 +5295,7 @@ def test_upgrade_db_53_to_54(
         method_sql = cursor.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='event_cost_basis'",
         ).fetchone()[0]
-        assert "'france'" in method_sql and "'canada'" in method_sql
+        assert "'france'" in method_sql and "'canada'" in method_sql and "'uk'" in method_sql
         assert table_exists(cursor=cursor, name='cost_basis_checkpoints')
         for index_name in (
             'idx_event_cost_basis_bucket',

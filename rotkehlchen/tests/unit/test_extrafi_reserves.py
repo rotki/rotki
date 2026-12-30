@@ -295,7 +295,9 @@ def test_extrafi_reserve_lots(
 @pytest.mark.parametrize('incremental', [False, True])
 @pytest.mark.parametrize('unpriced_reserve', [9, 10])
 @pytest.mark.parametrize('include_withdrawal', [False, True])
-@pytest.mark.parametrize('method', [CostBasisMethod.ACB, CostBasisMethod.CANADA])
+@pytest.mark.parametrize('method', [
+    CostBasisMethod.ACB, CostBasisMethod.CANADA, CostBasisMethod.UK,
+])
 def test_extrafi_acb_price_impact(
         database: DBHandler,
         incremental: bool,

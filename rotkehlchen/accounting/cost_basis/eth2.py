@@ -44,7 +44,15 @@ if TYPE_CHECKING:
         lots: BucketLots[Bucket]
         blocked_buckets: set[Bucket]
 
-        def next_lot_order(self) -> int | None: ...
+        def obtain_acquisition(
+                self,
+                event: HistoryBaseEntry,
+                bucket: Bucket,
+                amount: FVal,
+                basis: FVal,
+                timestamp: Timestamp,
+                basis_source: BasisSource | None = None,
+        ) -> None: ...
 
         def get_price(self, asset: Asset, timestamp: Timestamp) -> Price | None: ...
 
@@ -547,14 +555,8 @@ class Eth2StakingCostBasis(ValidatorPrincipal):
                 is_stale=is_stale,
             )
             lot_id = str(event.identifier)
-            self._host.lots.obtain(
-                bucket=wallet_bucket,
-                lot_id=lot_id,
-                amount=excess_eth,
-                basis_per_unit=excess_basis,
-                timestamp=timestamp,
-                order=self._host.next_lot_order(),
-                basis_source=excess_basis_source,
+            self._host.obtain_acquisition(
+                event, wallet_bucket, excess_eth, excess_basis, timestamp, excess_basis_source,
             )
             if lot_id not in lot_ids:
                 lot_ids.append(lot_id)

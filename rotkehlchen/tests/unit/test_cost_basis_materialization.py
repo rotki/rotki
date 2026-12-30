@@ -1,3 +1,4 @@
+import csv
 import itertools
 import json
 import tempfile
@@ -11,6 +12,7 @@ import pytest
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.accounting.cost_basis.eth2 import validator_eth2_bucket
+from rotkehlchen.accounting.cost_basis.export import export_pnl_report
 from rotkehlchen.accounting.cost_basis.liquidity_pools import (
     allocate_proportional_total,
     group_liquidity_pool_operations,
@@ -27,7 +29,9 @@ from rotkehlchen.accounting.cost_basis.pnl import (
     query_events_cost_basis,
     query_realized_pnl,
 )
+from rotkehlchen.accounting.cost_basis.price_impact import PnlPriceDependencies
 from rotkehlchen.accounting.cost_basis.report import (
+    PnlExportFile,
     query_pnl_report_open_issue_ids,
     query_pnl_report_summary,
 )
@@ -61,7 +65,7 @@ from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2, CPT_AAVE_
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.concurrency import TaskCancelledError
-from rotkehlchen.constants import DAY_IN_SECONDS, ZERO
+from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import (
     A_BTC,
     A_DAI,
@@ -77,7 +81,7 @@ from rotkehlchen.constants.assets import (
     A_USDT,
     A_WETH,
 )
-from rotkehlchen.constants.timing import SAI_DAI_MIGRATION_TS
+from rotkehlchen.constants.timing import DAY_IN_SECONDS, SAI_DAI_MIGRATION_TS
 from rotkehlchen.db.accounting_rules import DBAccountingRules
 from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
 from rotkehlchen.db.connections import DBConnections
@@ -144,6 +148,7 @@ from rotkehlchen.tasks.events import (
     update_asset_movement_matched_event,
 )
 from rotkehlchen.tasks.historical_balances import Bucket, process_historical_balances
+from rotkehlchen.tests.utils.constants import A_GBP
 from rotkehlchen.tests.utils.cost_basis_report import (
     make_evm_event,
     process_event_batches,
@@ -169,6 +174,7 @@ from rotkehlchen.types import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
+    from pathlib import Path
 
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
@@ -464,7 +470,9 @@ def test_transfer_between_owned_accounts_keeps_the_lot(
         [(received, FVal(2))],
         FVal(0),  # moving the asset realizes nothing
         FVal(2000),
-        FVal(2000 if method in (CostBasisMethod.FRANCE, CostBasisMethod.CANADA) else 0),
+        FVal(2000 if method in (
+            CostBasisMethod.FRANCE, CostBasisMethod.CANADA, CostBasisMethod.UK,
+        ) else 0),
     )
     assert _rows(
         database=database,
@@ -682,10 +690,144 @@ def test_split_transfer_fee_checkpoint(database: DBHandler, method: CostBasisMet
     with database.user_write() as cursor:
         assert cursor.execute(
             'SELECT 1 FROM cost_basis_checkpoints WHERE timestamp=?', (_ts_ms(4),),
-        ).fetchone() is not None
+        ).fetchone() == (None if method == CostBasisMethod.UK else (1,))
         mark_stale_from_ts(cursor, from_ts=_ts_ms(4), include_balances=False)
     assert process_cost_basis(database, database.msg_aggregator)
     assert _rows(database) == original
+
+
+def test_uk_transfer_fee_with_direct_matches(database: DBHandler) -> None:
+    """Charge the missing units once, leaving the full cost of the old holding."""
+    events = _init_cost_basis_db(database, method=CostBasisMethod.UK)
+    with database.user_write() as cursor:
+        _add_exchange_event(cursor, events, at=-86400, event_type=HistoryEventType.RECEIVE)
+        _add_exchange_event(cursor, events, at=1, event_type=HistoryEventType.RECEIVE, amount='2')
+        withdrawal = _add_asset_movement(
+            cursor, events, at=2, event_subtype=HistoryEventSubType.SPEND, amount='3',
+        )
+        receipt = _add_evm_event(
+            cursor, events, at=3, event_type=HistoryEventType.RECEIVE, amount='2.9',
+        )
+        assert withdrawal.identifier is not None and receipt.identifier is not None
+        _link_match(cursor, withdrawal.identifier, receipt.identifier)
+        matched = _add_evm_event(
+            cursor, events, at=4, event_type=HistoryEventType.SPEND, amount='2',
+        )
+        pooled = _add_evm_event(
+            cursor, events, at=86400, event_type=HistoryEventType.SPEND, amount='0.9',
+        )
+    run_cost_basis(database, price_map={
+        (A_ETH, _ts(-86400)): 5, (A_ETH, _ts(1)): 12,
+        (A_ETH, _ts(4)): 20, (A_ETH, _ts(86400)): 20,
+    })
+    assert _spend_row(database, str(matched.identifier))[2:] == (24, 5)
+    assert _spend_row(database, str(pooled.identifier))[2:] == (5, ZERO)
+
+
+def _add_uk_transfer_and_sales(
+        cursor: DBCursor,
+        events: DBHistoryEvents,
+        sales: tuple[str, ...],
+) -> list[EvmEvent]:
+    _add_exchange_event(cursor, events, at=1, event_type=HistoryEventType.RECEIVE)
+    withdrawal = _add_asset_movement(
+        cursor, events, at=2, event_subtype=HistoryEventSubType.SPEND,
+    )
+    receipt = _add_evm_event(
+        cursor, events, at=3, event_type=HistoryEventType.RECEIVE, amount='0.99',
+    )
+    assert withdrawal.identifier is not None and receipt.identifier is not None
+    _link_match(cursor, withdrawal.identifier, receipt.identifier)
+    return [
+        _add_evm_event(cursor, events, at=i, event_type=HistoryEventType.SPEND, amount=qty)
+        for i, qty in enumerate(sales, start=4)
+    ]
+
+
+@pytest.mark.parametrize('interval', [1, 10000])
+@pytest.mark.parametrize('days_before', [3, 30, 31])
+@pytest.mark.parametrize('sales', [('0.99',), ('0.33', '0.66')])
+def test_uk_transfer_fee_exhausts_pool(
+        database: DBHandler,
+        interval: int,
+        days_before: int,
+        sales: tuple[str, ...],
+) -> None:
+    """A 30-day match leaves 0.01 ETH in Section 104, exactly the implicit fee.
+    Its cost still belongs to the direct matches sold after the transfer.
+    """
+    events = _init_cost_basis_db(database, method=CostBasisMethod.UK, main_currency=A_GBP)
+    opening, prior = -60 * DAY_IN_SECONDS, -days_before * DAY_IN_SECONDS
+    prices = {
+        (A_ETH, _ts(opening)): 1000, (A_ETH, _ts(prior)): 1700,
+        (A_ETH, _ts(1)): 1200, (A_ETH, _ts(4)): 2000, (A_ETH, _ts(5)): 2000,
+    }
+    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', interval):
+        with database.user_write() as cursor:
+            _add_exchange_event(cursor, events, at=opening, event_type=HistoryEventType.RECEIVE)
+            first = _add_exchange_event(
+                cursor, events, at=prior, event_type=HistoryEventType.SPEND,
+            )
+        run_cost_basis(database, price_map=prices)
+        assert _spend_row(database, str(first))[2:] == (1000, ZERO)
+
+        with database.user_write() as cursor:
+            sold = _add_uk_transfer_and_sales(cursor, events, sales)
+        run_cost_basis(database, price_map=prices)
+        first_cost = 1002 if days_before <= 30 else 1000
+        assert _spend_row(database, str(first))[2] == first_cost
+        for event in sold:
+            _, _, cost, _ = _spend_row(database, str(event.identifier))
+            assert cost.is_close((2200 - first_cost) * event.amount / FVal('0.99'))
+        assert _spend_row(database, str(sold[-1].identifier))[3] == ZERO
+        report = query_realized_pnl(database, HistoryEventFilterQuery.make(), None)
+        assert report['report_readiness']['ready']
+        assert FVal(report['total_realized_pnl']).is_close(1480)
+        incremental = _rows(database)
+        with database.user_write() as cursor:
+            mark_stale_from_ts(cursor, 0)
+        run_cost_basis(database, price_map=prices)
+        assert _rows(database) == incremental
+
+
+@pytest.mark.parametrize('days_before', [3, 31])
+def test_uk_transfer_fee_price_impact(
+        database: DBHandler,
+        tmp_path: Path,
+        days_before: int,
+) -> None:
+    """Only a fee paid from the opening holding carries its missing quote to the next sale."""
+    events = _init_cost_basis_db(database, method=CostBasisMethod.UK, main_currency=A_GBP)
+    opening, prior = -60 * DAY_IN_SECONDS, -days_before * DAY_IN_SECONDS
+    with database.user_write() as cursor:
+        bought = _add_exchange_event(
+            cursor, events, at=opening, event_type=HistoryEventType.RECEIVE,
+        )
+        _add_exchange_event(cursor, events, at=prior, event_type=HistoryEventType.SPEND)
+        sale, = _add_uk_transfer_and_sales(cursor, events, ('0.99',))
+
+    run_cost_basis(database, price_map={
+        (A_ETH, _ts(opening)): None, (A_ETH, _ts(prior)): 1700,
+        (A_ETH, _ts(1)): 1200, (A_ETH, _ts(4)): 2000,
+    })
+    query = HistoryEventFilterQuery.make(from_ts=_ts(4))
+    dependencies = PnlPriceDependencies()
+    issues = query_pnl_report_open_issue_ids(database, query, price_dependencies=dependencies)
+    affected = days_before <= 30
+    assert len(issues) == int(affected)
+    assert dependencies.impact(bought) == ({
+        'direct': False, 'affected_events_count': 1, 'affected_event_ids': [sale.identifier],
+    } if affected else None)
+    exported = export_pnl_report(
+        database=database, filter_query=query, directory_path=tmp_path,
+        files=(PnlExportFile.PNL_EVENTS, PnlExportFile.LOT_DISPOSALS),
+    )
+    assert len(exported.paths) == 2
+    for path in exported.paths:
+        with path.open(encoding='utf-8') as file:
+            assert {row['basis_status'] for row in csv.DictReader(file)} == {
+                'provisional_pool' if affected else '',
+            }
 
 
 @pytest.mark.parametrize('method', list(CostBasisMethod))
@@ -700,7 +842,9 @@ def test_reverse_cross_asset_sale_before_future_purchase(
         buy = _add_exchange_event(cursor, events, at=1, event_type=HistoryEventType.RECEIVE, asset=A_SAI)  # noqa: E501
         receipt = _add_evm_event(cursor, events, at=2, event_type=HistoryEventType.RECEIVE, asset=A_DAI)  # noqa: E501
         sale = _add_evm_event(cursor, events, at=3, event_type=HistoryEventType.SPEND, asset=A_DAI)
-        _add_exchange_event(cursor, events, at=4, event_type=HistoryEventType.RECEIVE, asset=A_DAI)
+        later_buy = _add_exchange_event(
+            cursor, events, at=4, event_type=HistoryEventType.RECEIVE, asset=A_DAI,
+        )
         withdrawal = _add_asset_movement(
             cursor, events, at=5, event_subtype=HistoryEventSubType.SPEND, asset=A_SAI,
         )
@@ -710,6 +854,13 @@ def test_reverse_cross_asset_sale_before_future_purchase(
         is_deposit=False,
     )
     run_cost_basis(database, price_map={(A_SAI, _ts(1)): 1, (A_DAI, _ts(3)): 2, (A_DAI, _ts(4)): 3})  # noqa: E501
+    if method == CostBasisMethod.UK:
+        # Only the later purchase is a DAI acquisition. The receipt is an internal transfer.
+        assert _spend_row(database, str(sale.identifier)) == (
+            [(str(later_buy), FVal(1))], FVal(-1), FVal(3), FVal(1),
+        )
+        return
+
     assert _spend_row(database, str(sale.identifier)) == (
         [(str(buy), FVal(1))], FVal(1), FVal(1), ZERO,
     )
@@ -815,24 +966,26 @@ def test_global_reverse_dated_match_keeps_disposal_before_future_purchase(
         is_deposit=False,
     )
     assert process_cost_basis(database, database.msg_aggregator)
+    # UK uses both same-day acquisitions at their common rate.
+    basis = FVal(2500 if method == CostBasisMethod.UK and has_future_buy else 1000)
     assert _spend_row(database, str(sale.identifier)) == (
         [(str(first_buy), FVal(1))],
-        FVal(1000),  # sold at 2,000 against the only pre-sale lot at 1,000
-        FVal(1000),
+        2000 - basis,
+        basis,
         ZERO,
     )
     assert withdrawal.identifier is not None and arrival.identifier is not None
     assert _spend_row(database, str(withdrawal.identifier))[:3] == (
         [(str(first_buy), FVal(1))],
         ZERO,
-        FVal(1000),
+        basis,
     )
     assert _spend_row(database, str(withdrawal.identifier))[3] == (
-        FVal(4000) if has_future_buy else ZERO
+        5000 - basis if has_future_buy else ZERO
     )
     assert _rows_by_id(database, 'lot_created_id, basis_per_unit, basis_source')[
         arrival.identifier
-    ] == (str(first_buy), '1000', 'transfer_in')
+    ] == (str(first_buy), str(basis), 'transfer_in')
     assert query_pnl_report_open_issue_ids(database, HistoryEventFilterQuery.make()) == set()
 
 
@@ -861,10 +1014,11 @@ def test_reverse_transfer_fee_keeps_purchase_order(database: DBHandler, method: 
     assert process_cost_basis(database, database.msg_aggregator)
     consumed, pnl, basis, remaining = _spend_row(database, str(sale.identifier))
     assert consumed == [(str(buy), FVal('0.99'))]
-    assert pnl.is_close(FVal(980))
-    assert basis.is_close(FVal(1000))
+    first_basis = FVal(2500 if method == CostBasisMethod.UK else 1000)
+    assert pnl.is_close(1980 - first_basis)
+    assert basis.is_close(first_basis)
     assert remaining == ZERO
-    assert _spend_row(database, str(last))[2:] == (FVal(4000), ZERO)
+    assert _spend_row(database, str(last))[2:] == (5000 - first_basis, ZERO)
 
 
 @pytest.mark.usefixtures('queried_prices')
@@ -1432,7 +1586,7 @@ def test_forwarded_liquity_withdrawal_keeps_basis(
     )
     assert _spend_row(database, spent) == (
         [(received, FVal(1))], FVal(500), FVal(1000),
-        FVal(7000 if method == CostBasisMethod.FRANCE else 2000),  # includes locked collateral
+        FVal(7000 if method in (CostBasisMethod.FRANCE, CostBasisMethod.UK) else 2000),
     )
 
     result = _rows(database)
@@ -1524,9 +1678,13 @@ def test_swap_writes_both_directions(
         ],
     )
     deferred = method == CostBasisMethod.FRANCE
-    assert _spend_row(database, spent) == (
-        [(acquired, FVal(1))], ZERO if deferred else FVal(pnl), FVal(1000), FVal(0),
-    )
+    if method == CostBasisMethod.UK and include_crypto2crypto:
+        # The proceeds are the value of the DAI. All three ETH are bought on the same day.
+        assert _spend_row(database, spent) == ([(acquired, FVal(1))], FVal(600), FVal(1400), ZERO)
+    else:
+        assert _spend_row(database, spent) == (
+            [(acquired, FVal(1))], ZERO if deferred else FVal(pnl), FVal(1000), FVal(0),
+        )
     receives = _rows(database, 'event_identifier, direction, basis_per_unit, basis_source')[2:]
     assert set(receives) == {
         (int(received), 'receive', '0.5' if deferred else '0.75',
@@ -2179,7 +2337,7 @@ def test_crashed_pass_resumes_from_committed_progress(
             treat_eth2_as_eth: bool,
             swap_fee_events: Sequence[HistoryBaseEntry] = (),
     ) -> None:
-        if event.timestamp == _ts_ms(5):
+        if event.timestamp == _ts_ms(5) and self.uk_plan is None:
             raise RuntimeError('deterministic crash after committed batches')
         apply(
             self,
@@ -2214,14 +2372,23 @@ def test_crashed_pass_resumes_from_committed_progress(
 
     queried_prices.clear()
     assert process_cost_basis(database, database.msg_aggregator) is True
-    assert queried_prices == (
-        [('ETH', _ts(4)), ('ETH', _ts(5)), (A_DAI.identifier, _ts(5)),
-         ('ETH', _ts(6)), (A_DAI.identifier, _ts(6))]
-        if method == CostBasisMethod.FRANCE
-        else [('ETH', _ts(4)), ('ETH', _ts(5)), ('ETH', _ts(6))]
-    )
+    if method == CostBasisMethod.UK:
+        # All events are on the same day. Recompute the daily average, sharing prices
+        # between the planning and writing passes, including both quotes for the swap.
+        assert queried_prices == [
+            ('ETH', _ts(1)), ('ETH', _ts(2)), (A_DAI.identifier, _ts(2)),
+            ('ETH', _ts(4)), ('ETH', _ts(5)), ('ETH', _ts(6)),
+        ]
+    else:
+        assert queried_prices == (
+            [('ETH', _ts(4)), ('ETH', _ts(5)), (A_DAI.identifier, _ts(5)),
+             ('ETH', _ts(6)), (A_DAI.identifier, _ts(6))]
+            if method == CostBasisMethod.FRANCE
+            else [('ETH', _ts(4)), ('ETH', _ts(5)), ('ETH', _ts(6))]
+        )
     resumed_rows_with_ids = _rows(database, f'id, {ROW_COLUMNS}')
-    assert resumed_rows_with_ids[:len(committed_rows)] == committed_rows
+    if method != CostBasisMethod.UK:
+        assert resumed_rows_with_ids[:len(committed_rows)] == committed_rows
     resumed_rows = _rows(database)
 
     with database.conn.read_ctx() as cursor:
@@ -2290,20 +2457,25 @@ def test_pass_resumes_from_the_last_checkpoint_before_the_stale_events(
 ) -> None:
     with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
         identifiers = _process(database=database, method=method, events=_mixed_history())
-        # none between the two sides of the swap at 2, and the last one after the last event
-        assert _checkpoint_timestamps(database) == [
-            _ts_ms(2), _ts_ms(3), _ts_ms(4), _ts_ms(5), _ts_ms(6), _ts_ms(6) + 1,
-        ]
+        # No checkpoint splits a swap or a UK day. The last one follows the last event.
+        uk = method == CostBasisMethod.UK
+        intraday = [] if uk else [_ts_ms(at) for at in range(2, 7)]
+        assert _checkpoint_timestamps(database) == [*intraday, _ts_ms(6) + 1]
 
         with database.user_write() as write_cursor:
             DBHistoryEvents(database).add_history_event(
                 write_cursor=write_cursor,
                 event=_event(at=7, amount='0.25', event_type=HistoryEventType.SPEND),
             )
-        # The new spend changes the closing quantity of the Canadian loss at 6.
-        assert _process_counting_applied(database) == (
-            [_ts_ms(6), _ts_ms(7)] if method == CostBasisMethod.CANADA else [_ts_ms(7)]
-        )
+        # UK plans and then applies the complete day, even for an append.
+        full_pass = [_ts_ms(at) for at in (1, 2, 2, 3, 4, 5, 6, 7)] * (2 if uk else 1)
+        if uk:
+            expected = full_pass
+        elif method == CostBasisMethod.CANADA:
+            expected = [_ts_ms(6), _ts_ms(7)]  # The append changes the loss at 6.
+        else:
+            expected = [_ts_ms(7)]
+        assert _process_counting_applied(database) == expected
 
         with database.user_write() as write_cursor:
             write_cursor.execute(
@@ -2317,12 +2489,10 @@ def test_pass_resumes_from_the_last_checkpoint_before_the_stale_events(
                     (DBCacheStatic.STALE_COST_BASIS_MODIFICATION_TS.value, '1'),
                 ],
             )
-        assert _process_counting_applied(database) == [
-            _ts_ms(4), _ts_ms(5), _ts_ms(6), _ts_ms(7),
-        ]
-        assert _checkpoint_timestamps(database) == [
-            _ts_ms(2), _ts_ms(3), _ts_ms(4), _ts_ms(5), _ts_ms(6), _ts_ms(7), _ts_ms(7) + 1,
-        ]
+        assert _process_counting_applied(database) == (full_pass if uk else full_pass[4:])
+        if not uk:
+            intraday.append(_ts_ms(7))
+        assert _checkpoint_timestamps(database) == [*intraday, _ts_ms(7) + 1]
         resumed_rows = _rows(database)
 
         with database.user_write() as write_cursor:  # compare against a pass from scratch
@@ -2332,10 +2502,7 @@ def test_pass_resumes_from_the_last_checkpoint_before_the_stale_events(
                 'DELETE FROM key_value_cache WHERE name = ?',
                 (DBCacheStatic.LAST_COST_BASIS_PROCESSING_TS.value,),
             )
-        assert _process_counting_applied(database) == [
-            _ts_ms(1), _ts_ms(2), _ts_ms(2), _ts_ms(3),
-            _ts_ms(4), _ts_ms(5), _ts_ms(6), _ts_ms(7),
-        ]
+        assert _process_counting_applied(database) == full_pass
         assert _rows(database) == resumed_rows
 
 

@@ -480,6 +480,7 @@ def test_baseline_across_cost_basis_methods(
         # 0.9 ETH and 4000 DAI together are worth as much as the WETH sold.
         CostBasisMethod.FRANCE: 3000,
         CostBasisMethod.CANADA: 6000,
+        CostBasisMethod.UK: 6000,
     }
     assert _totals(result) == (FVal(expected[method]), ZERO)
 

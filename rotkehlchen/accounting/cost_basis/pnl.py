@@ -17,6 +17,7 @@ from rotkehlchen.accounting.cost_basis.lots import (
 )
 from rotkehlchen.accounting.cost_basis.matched_transfers import get_collections_stale_from_ts
 from rotkehlchen.accounting.cost_basis.rules import CostBasisRules
+from rotkehlchen.accounting.cost_basis.uk import uk_replay_start
 from rotkehlchen.chain.ethereum.modules.harvest_finance.constants import CPT_HARVEST_FINANCE
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
 from rotkehlchen.constants import ZERO
@@ -420,7 +421,9 @@ def query_realized_pnl(
             cursor=cursor,
             filter_query=None if portfolio else filter_query,
             evaluated_through_ts=evaluated_through_ts,
-            dependency_db=database if method == CostBasisMethod.CANADA else None,
+            dependency_db=database if method in (
+                CostBasisMethod.CANADA, CostBasisMethod.UK,
+            ) else None,
         )
         # An asset filter on a sale can exclude the missing price of an acquisition
         # carried through a conversion. Preserve readiness for unrelated dismissed issues.
@@ -478,6 +481,8 @@ def get_unprocessed_from_ts(
         database: DBHandler,
         collections_revision: str | None = None,
         single_exchange_labels: Mapping[str, str] | None = None,
+        *,
+        include_lookback: bool = True,
 ) -> TimestampMS | None:
     """The timestamp from which events still need cost basis processing, or None if none do.
 
@@ -525,6 +530,14 @@ def get_unprocessed_from_ts(
             else min(unprocessed_from_ts, int(collections_stale_from_ts))
         )
 
+    if (
+        include_lookback and unprocessed_from_ts and
+        cursor.execute(
+            "SELECT 1 FROM settings WHERE name='cost_basis_method' AND value=?",
+            (CostBasisMethod.UK.serialize(),),
+        ).fetchone()
+    ):
+        return uk_replay_start(unprocessed_from_ts)
     if unprocessed_from_ts and unprocessed_from_ts != resume_ts:
         return earliest_affected_sale(cursor, unprocessed_from_ts)
     return None if unprocessed_from_ts is None else TimestampMS(unprocessed_from_ts)

@@ -722,7 +722,7 @@ def create_cost_basis_method(method: CostBasisMethod) -> BaseCostBasisMethod:
             return LIFOCostBasisMethod()
         case CostBasisMethod.HIFO:
             return HIFOCostBasisMethod()
-        case CostBasisMethod.ACB | CostBasisMethod.CANADA:
+        case CostBasisMethod.ACB | CostBasisMethod.CANADA | CostBasisMethod.UK:
             return AverageCostBasisMethod()
 
 

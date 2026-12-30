@@ -15,7 +15,10 @@ from rotkehlchen.accounting.cost_basis.pnl import (
     get_unprocessed_from_ts,
     query_realized_pnl,
 )
-from rotkehlchen.accounting.cost_basis.report import iter_cost_basis_event_rows
+from rotkehlchen.accounting.cost_basis.report import (
+    iter_cost_basis_event_rows,
+    query_pnl_report_open_issue_ids,
+)
 from rotkehlchen.db.accounting_rules import DBAccountingRules
 from rotkehlchen.db.cache import DBCacheStatic, mark_stale_from_ts
 from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, HistoryMappingState
@@ -248,10 +251,19 @@ def run_history(
     with database.conn.read_ctx() as cursor:
         if database.get_static_cache(cursor, DBCacheStatic.STALE_BALANCES_FROM_TS) is not None:
             result.failures.append('Historical balances are stale.')
+        method = CostBasisMethod.deserialize(report['method'])
+        issue_scope = 'ts_start <= ?'
+        issue_params = [*OPEN_ISSUE_STATES, readiness['evaluated_through_ts']]
+        if method == CostBasisMethod.UK:
+            # A matched acquisition after the report cutoff may be missing its price.
+            issue_scope += ' OR id IN (SELECT value FROM json_each(?))'
+            issue_params.append(json.dumps(list(query_pnl_report_open_issue_ids(
+                database, filters, cursor,
+            ))))
         issues = list(cursor.execute(
             'SELECT kind, ts_start, asset, event_identifier FROM data_issues '
-            'WHERE state IN (?, ?, ?) AND ts_start <= ? ORDER BY ts_start, id',
-            (*OPEN_ISSUE_STATES, readiness['evaluated_through_ts']),
+            f'WHERE state IN (?, ?, ?) AND ({issue_scope}) ORDER BY ts_start, id',
+            issue_params,
         ))
         result.details['issues'] = issues
         result.details['issues_before_period'] = sum(row[1] < start * 1000 for row in issues)
@@ -261,10 +273,7 @@ def run_history(
         ).fetchone()[0])
         # A transfer retains the original lot ID even if the acquisition predates the report.
         # A pooled basis cannot be attributed to individual inventory lots.
-        trace_lots = report['method'] not in (
-            CostBasisMethod.ACB.serialize(), CostBasisMethod.FRANCE.serialize(),
-            CostBasisMethod.CANADA.serialize(),
-        )
+        trace_lots = not method.uses_average_cost and method != CostBasisMethod.FRANCE
         missing_receipts, shared_ids = _unpriced_receipts(cursor) if trace_lots else ({}, set())
         ambiguous: dict[tuple[int, str, int], None] = {}
         provisional: defaultdict[tuple[int, str, int], FVal] = defaultdict(FVal)
