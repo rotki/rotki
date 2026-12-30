@@ -729,20 +729,19 @@ def test_ignored_basis_transfer_does_not_reduce_closing_balance(database: DBHand
     assert entries[str(sale)][0]['realized_pnl'] == '-15'
 
 
-@pytest.mark.parametrize(('protocol', 'burn_rule', 'method', 'transfer'), [
-    (CPT_WETH, CPT_WETH, CostBasisMethod.CANADA, True),
-    (CPT_AAVE_V2, CPT_AAVE_V2, CostBasisMethod.CANADA, True),
-    (CPT_WETH, None, CostBasisMethod.CANADA, True),
-    (CPT_AAVE_V2, None, CostBasisMethod.CANADA, True),
-    (CPT_WETH, CPT_WETH, CostBasisMethod.ACB, False),
-    ('custom', 'custom', CostBasisMethod.CANADA, False),
+@pytest.mark.parametrize(('protocol', 'burn_rule', 'method'), [
+    (CPT_WETH, CPT_WETH, CostBasisMethod.CANADA),
+    (CPT_AAVE_V2, CPT_AAVE_V2, CostBasisMethod.CANADA),
+    (CPT_WETH, None, CostBasisMethod.CANADA),
+    (CPT_AAVE_V2, None, CostBasisMethod.CANADA),
+    (CPT_WETH, CPT_WETH, CostBasisMethod.ACB),
+    ('custom', 'custom', CostBasisMethod.CANADA),
 ])
 def test_canada_protocol_redemption(
         database: DBHandler,
         protocol: str,
         burn_rule: str | None,
         method: CostBasisMethod,
-        transfer: bool,
 ) -> None:
     """Returning principal neither replaces the sold ETH nor revalues the wrapped unit."""
     add_accounting_rule(database, HistoryEventType.SPEND)
@@ -792,11 +791,8 @@ def test_canada_protocol_redemption(
             make_evm_event(_at(60), HistoryEventType.SPEND),
         ], prices)
     rows = query_events_cost_basis(database, [sale, receipt, final])['entries']
-    if not transfer:
-        assert rows[str(receipt)][0]['basis_source'] == 'price_oracle'
-        return
-
-    assert rows[str(sale)][0]['superficial_loss'] == '0'
+    if method == CostBasisMethod.CANADA:
+        assert rows[str(sale)][0]['superficial_loss'] == '0'
     assert rows[str(sale)][0]['realized_pnl'] == '-40'
     assert rows[str(receipt)][0]['basis_source'] == 'transfer_in'
     assert rows[str(receipt)][0]['basis_per_unit'] == '100'
@@ -809,10 +805,10 @@ def test_canada_protocol_redemption(
     run_cost_basis(database, price_map=prices)
     assert query_events_cost_basis(database, [sale, receipt, final])['entries'] == rows
 
-    # An explicit user rule still wins, even with the same flags as the default.
+    # Changing the effective burn rule opts out of the default carry.
     add_accounting_rule(
         database, HistoryEventType.SPEND, HistoryEventSubType.RETURN_WRAPPED,
-        counterparty=protocol, taxable=False, count_cost_basis_pnl=False, event_ids=[burn],
+        counterparty=protocol, taxable=False, count_cost_basis_pnl=True, event_ids=[burn],
     )
     run_cost_basis(database, price_map=prices)
     assert query_events_cost_basis(

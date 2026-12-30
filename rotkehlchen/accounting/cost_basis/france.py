@@ -39,7 +39,7 @@ if TYPE_CHECKING:
     class FranceCostBasisHost(Protocol):
         """Inventory and historical pricing owned by the materialization pass."""
 
-        aave_positions: AaveV2Claims | None
+        aave_positions: AaveV2Claims
         lots: BucketLots[Bucket]
         ignored_asset_ids: set[str]
 
@@ -200,10 +200,9 @@ class FrancePortfolio:
         yield from self.in_transit.items()
         yield from self.unmatched_bridges.items()
         yield from self.pending_pool.values()
-        if self.host.aave_positions is not None:
-            for claim, amount in self.host.aave_positions.accrued.items():
-                if claim.asset not in self.host.ignored_asset_ids:
-                    yield claim.asset, amount
+        for claim, amount in self.host.aave_positions.accrued.items():
+            if claim.asset not in self.host.ignored_asset_ids:
+                yield claim.asset, amount
         for bucket, amount in self.host.lots.active_balances():
             if bucket.location == ASSET_MOVEMENT_TRANSIT_LOCATION:
                 if (asset := self.transit_assets.get(bucket)) is None:

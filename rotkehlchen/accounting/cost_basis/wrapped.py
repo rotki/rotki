@@ -2,16 +2,12 @@
 from collections import defaultdict
 from typing import TYPE_CHECKING, Final
 
-from rotkehlchen.accounting.cost_basis.aave import is_aave_gateway_return
 from rotkehlchen.assets.utils import CHAIN_TO_WRAPPED_TOKEN
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.ethereum.modules.compound.constants import CPT_COMPOUND
-from rotkehlchen.chain.ethereum.modules.lockedgno.constants import CPT_LOCKEDGNO
-from rotkehlchen.chain.ethereum.modules.yearn.constants import CPT_YEARN_V1, CPT_YEARN_V2
 from rotkehlchen.chain.evm.accounting.structures import TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2, CPT_AAVE_V3
 from rotkehlchen.chain.evm.decoding.compound.v3.constants import CPT_COMPOUND_V3
-from rotkehlchen.chain.evm.decoding.curve.constants import CPT_CURVE
 from rotkehlchen.chain.evm.decoding.morpho.constants import CPT_MORPHO
 from rotkehlchen.chain.evm.decoding.pendle.constants import CPT_PENDLE
 from rotkehlchen.chain.evm.decoding.spark.constants import CPT_SPARK
@@ -60,6 +56,7 @@ def is_share_pair(
         not isinstance(cash, EvmEvent) or not isinstance(share, EvmEvent) or
         cash.counterparty != share.counterparty or cash.location != share.location or
         cash.tx_ref != share.tx_ref or cash.timestamp != share.timestamp or
+        cash.group_identifier != share.group_identifier or
         not cash.location_label or cash.location_label != share.location_label or
         cash.amount <= ZERO or share.amount <= ZERO or cash.asset == share.asset
     ):
@@ -98,8 +95,7 @@ def is_share_pair(
 def is_redemption_pair(
         burn: HistoryBaseEntry,
         receipt: HistoryBaseEntry,
-        *,
-        allow_gateway: bool = False,
+        claims: AaveV2Claims,
 ) -> bool:
     """Identify both legs independently of how the user taxes the return."""
     return (
@@ -110,8 +106,9 @@ def is_redemption_pair(
         receipt.event_subtype == HistoryEventSubType.REDEEM_WRAPPED and
         bool(burn.counterparty) and burn.counterparty == receipt.counterparty and
         bool(burn.location_label) and bool(receipt.location_label) and (
-            burn.location_label == receipt.location_label or
-            (allow_gateway and is_aave_gateway_return(burn, receipt))
+            claims.matches_redemption(burn, receipt)
+            if burn.counterparty == CPT_AAVE_V2 else
+            burn.location_label == receipt.location_label
         ) and
         burn.location == receipt.location and burn.tx_ref == receipt.tx_ref and
         burn.group_identifier == receipt.group_identifier and
@@ -142,89 +139,75 @@ def _is_single_pendle_pt_return(
     )
 
 
-def can_transfer_redemption(
+def is_legacy_withdrawal(rules: CostBasisRules, event: HistoryBaseEntry) -> bool:
+    """The pre-v10 generic withdrawal valued the receipt independently of its burn."""
+    info = rules.resolve_info(
+        event.identifier, event.event_type, event.event_subtype,
+        getattr(event, 'counterparty', None),
+    )
+    return (
+        info is not None and not info.is_event_specific and info.event_key[2] is None and
+        not info.links and not info.rule.taxable and not info.rule.count_entire_amount_spend and
+        info.rule.count_cost_basis_pnl and info.rule.accounting_treatment is None
+    )
+
+
+def carries_basis(
         rules: CostBasisRules,
-        burn: HistoryBaseEntry,
-        receipt: HistoryBaseEntry,
-        group_events: Sequence[HistoryBaseEntry],
-        *,
-        french: bool = False,
+        outgoing: EvmEvent,
+        incoming: EvmEvent,
 ) -> bool:
-    """Apply the incoming basis-transfer default to its unique non-taxable share return.
+    """Published transfers are on the cash leg. A burn can also explicitly carry basis."""
+    if not allows_share_transfer(rules, outgoing):
+        return False
 
-    Enabling it for all burns would also transfer cost to unrelated credits. Both rules must
-    retain the defaults' effective settings.
-    """
+    outgoing_rule = rules.get(outgoing)
     if (
-        not isinstance(burn, EvmEvent) or not isinstance(receipt, EvmEvent) or
-        not is_redemption_pair(burn, receipt, allow_gateway=french)
+        outgoing_rule is not None and
+        outgoing_rule.accounting_treatment == TxAccountingTreatment.BASIS_TRANSFER
     ):
-        return False
+        return allows_share_transfer(rules, incoming) or (
+            outgoing.event_type == HistoryEventType.SPEND and is_legacy_withdrawal(rules, incoming)
+        )
 
-    if burn.counterparty == CPT_PENDLE and not _is_single_pendle_pt_return(
-        burn, receipt, group_events,
-    ):
-        return False
-
-    if french and burn.counterparty in SHARE_PROTOCOLS:
-        return allows_share_transfer(rules, burn) and allows_share_transfer(rules, receipt)
-
-    equivalent_rule = french and burn.counterparty == CPT_CURVE
-    burn_defaults: tuple[str | None, ...] = (None,)
-    if burn.counterparty == CPT_CURVE:
-        burn_defaults = (CPT_CURVE,)
-    elif french and burn.counterparty == CPT_AAVE_V2:
-        burn_defaults = (None, burn.counterparty)
-
-    for event, counterparties, treatment in (
-        (burn, burn_defaults, None),
-        (
-            receipt, (None, CPT_YEARN_V1, CPT_YEARN_V2, CPT_LOCKEDGNO),
-            TxAccountingTreatment.BASIS_TRANSFER,
-        ),
-    ):
-        if (
-            (info := rules.resolve_info(
-                event_identifier=event.identifier, event_type=event.event_type,
-                event_subtype=event.event_subtype, counterparty=event.counterparty,
-            )) is None or info.links or
-            (
-                not equivalent_rule and
-                not (french and burn.counterparty == CPT_AAVE_V2 and event is receipt) and
-                (info.is_event_specific or info.event_key[2] not in counterparties)
-            ) or
-            info.rule.taxable or info.rule.count_entire_amount_spend or
-            info.rule.count_cost_basis_pnl or
-            (
-                info.rule.accounting_treatment != treatment and not (
-                    equivalent_rule and event is receipt and
-                    info.rule.accounting_treatment is None
-                )
-            )
-        ):
-            return False
-
-    return True
+    return (
+        outgoing_rule is not None and incoming.event_type == HistoryEventType.WITHDRAWAL and
+        (rule := rules.get(incoming)) is not None and
+        rule.accounting_treatment == TxAccountingTreatment.BASIS_TRANSFER and
+        allows_share_transfer(rules, incoming)
+    )
 
 
-def split_redemptions(
+def _conversion_indices(
         events: list[HistoryBaseEntry],
         indices: list[int],
         claims: AaveV2Claims,
+        group_events: Sequence[HistoryBaseEntry],
 ) -> tuple[list[list[int]], list[HistoryBaseEntry]]:
-    """Pair returns by wallet, using quantities only for one-to-one wrappers."""
+    """Recognize independent conversions before consulting any accounting rules."""
     def compatible(i: int, j: int, require_reserve: bool = False) -> bool:
         burn, receipt = events[i], events[j]
-        if i + 1 == j and burn.event_subtype == HistoryEventSubType.REDEEM_WRAPPED:
+        if i + 1 == j and burn.event_subtype in (
+            HistoryEventSubType.REDEEM_WRAPPED, HistoryEventSubType.RECEIVE_WRAPPED,
+        ):
             burn, receipt = receipt, burn
 
-        if not is_redemption_pair(burn, receipt, allow_gateway=True):
+        if not isinstance(burn, EvmEvent) or not isinstance(receipt, EvmEvent):
             return False
-
-        if isinstance(burn, EvmEvent) and burn.counterparty in SHARE_PROTOCOLS:
+        if burn.event_type == HistoryEventType.DEPOSIT:
+            return (
+                burn.event_subtype == HistoryEventSubType.DEPOSIT_FOR_WRAPPED and
+                receipt.event_type == HistoryEventType.RECEIVE and
+                receipt.event_subtype == HistoryEventSubType.RECEIVE_WRAPPED and
+                is_share_pair(burn, receipt, require_reserve)
+            )
+        if not is_redemption_pair(burn, receipt, claims):
+            return False
+        if burn.counterparty in SHARE_PROTOCOLS:
             return is_share_pair(receipt, burn, require_reserve)
-
-        return claims.compatible_return(burn, receipt, require_reserve)
+        if burn.counterparty == CPT_PENDLE:
+            return _is_single_pendle_pt_return(burn, receipt, group_events)
+        return True
 
     if len(indices) == 2:
         if compatible(indices[0], indices[1]):
@@ -233,7 +216,7 @@ def split_redemptions(
 
     gateways: defaultdict[tuple[str, FVal], list[int]] = defaultdict(list)
     for idx in indices:
-        if (gateway := claims.gateway(leg := events[idx])) is not None:
+        if (gateway := claims.native_gateway(leg := events[idx])) is not None:
             gateways[gateway, leg.amount].append(idx)
 
     pairs: list[list[int]] = []
@@ -275,3 +258,24 @@ def split_redemptions(
         else:
             unmatched.extend(events[i] for i in group)
     return pairs, unmatched
+
+
+def split_conversions(
+        events: list[HistoryBaseEntry],
+        indices: list[int],
+        claims: AaveV2Claims,
+        group_events: Sequence[HistoryBaseEntry],
+) -> tuple[list[tuple[EvmEvent, EvmEvent]], list[HistoryBaseEntry]]:
+    """Put verified adjacent receipt-first pairs in debit order for every replay pass."""
+    matched, unresolved = _conversion_indices(events, indices, claims, group_events)
+    pairs = []
+    for first, last in matched:
+        outgoing, incoming = events[first], events[last]
+        assert isinstance(outgoing, EvmEvent) and isinstance(incoming, EvmEvent)
+        if outgoing.event_subtype in (
+            HistoryEventSubType.REDEEM_WRAPPED, HistoryEventSubType.RECEIVE_WRAPPED,
+        ):
+            outgoing, incoming = incoming, outgoing
+            events[first], events[last] = outgoing, incoming
+        pairs.append((outgoing, incoming))
+    return pairs, unresolved

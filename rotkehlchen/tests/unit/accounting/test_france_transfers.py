@@ -32,7 +32,6 @@ from rotkehlchen.locations.constants import LOCATION_BASE, LOCATION_KRAKEN
 from rotkehlchen.tasks.bridges import match_bridge_transactions, update_bridge_matched_event
 from rotkehlchen.tasks.events import TIMESTAMP_TOLERANCE, update_asset_movement_matched_event
 from rotkehlchen.tasks.historical_balances import Bucket, _detect_unmatched_bridge_issues
-from rotkehlchen.tests.fixtures.france import AWETH, reserve_events
 from rotkehlchen.tests.utils.cost_basis_report import (
     add_accounting_rule,
     make_evm_event,
@@ -40,6 +39,7 @@ from rotkehlchen.tests.utils.cost_basis_report import (
     run_cost_basis,
 )
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
+from rotkehlchen.tests.utils.wrapped import AWETH, reserve_events
 from rotkehlchen.types import AssetAmount, ChainID, CostBasisMethod, Timestamp, TimestampMS
 
 if TYPE_CHECKING:
