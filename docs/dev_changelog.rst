@@ -56,6 +56,31 @@ discovered outside that interval when Solana pagination has no boundary.
 Bulk refetches count Solana transactions saved before a failure and list
 affected wallets under ``incomplete_addresses.solana`` in the response.
 
+French portfolio cost basis
+---------------------------
+
+``cost_basis_method`` accepts ``france`` with ``main_currency`` set to ``EUR``. The default remains
+``fifo``. Incompatible settings updates return HTTP 409. Invalid initial settings return HTTP 400.
+The French method pools digital assets across accounts and defers crypto-only swaps. The settings
+API preserves preferences for other methods. PnL summaries and exports use the effective settings
+without the tax-free period or the split between short-term and long-term gains.
+Manual resolutions and dismissals of cost basis issues are kept separately for French
+portfolio accounting. Switching back restores the previous decisions, and recalculation
+reopens a manual resolution if its underlying shortfall changed.
+
+For French disposals, ``POST /api/1/history/events/cost_basis`` can return ``gross_proceeds`` and
+``portfolio_value`` alongside net ``proceeds``. The allocated ``basis_removed`` and portfolio
+``basis_remaining`` can be null when a valuation is missing. User DB v54 permits the new method
+in ``event_cost_basis``. French receipts combining returned principal and a reward include
+``portfolio_cost_added``, the EUR value of the reward alone or null if unpriced. If an explicit
+rule realizes a disposal of the principal, its reacquisition also adds cost. Non-taxable
+loan principal and standalone transfers report zero added cost without a quote at receipt.
+Unique Aave V2 beneficiary mints preserve the principal in the receiving wallet. A matched
+bridge or complete non-taxable Curve exit changes holdings without adding invested capital.
+A missing exchange rate for a purchase or its fee leaves the portfolio contribution null
+and the acquisition CSV basis fields blank. A saved bridge link that conflicts with its
+recorded route raises a missing cost basis issue for French reports.
+
 EVM RPC timeout recovery
 ------------------------
 
