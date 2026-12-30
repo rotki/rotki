@@ -35,4 +35,33 @@ describe('tax settings', () => {
     expect(wrapper.findComponent(TaxFreeSetting).exists()).toBe(false);
     expect(wrapper.text()).toContain('accounting_settings.trade.holding_period.disable_split');
   });
+
+  it('should leave the holding period untouched and explain why it is inactive under UK rules', async () => {
+    setActivePinia(createPinia());
+    const repo = useSettingsRepo();
+    repo.updateAccounting({ ...repo.accounting, costBasisMethod: CostBasisMethod.UK, taxfreeAfterPeriod: 86400 });
+    const wrapper = shallowMount(TaxSettingsCategory, {
+      global: {
+        renderStubDefaultSlot: true,
+        stubs: { SettingsItem: { template: '<div><slot name="subtitle" /><slot /></div>' } },
+      },
+    });
+    expect(wrapper.text()).toContain('accounting_settings.trade.descriptions.uk_holding_period');
+    expect(wrapper.text()).not.toContain('accounting_settings.trade.descriptions.tax_free');
+    expect(wrapper.findComponent(TaxFreeSetting).exists()).toBe(false);
+    expect(wrapper.findComponent(HoldingPeriodSetting).exists()).toBe(false);
+    expect(wrapper.text()).toContain('accounting_settings.trade.holding_period.inactive');
+
+    repo.updateAccounting({ ...repo.accounting, costBasisMethod: CostBasisMethod.ACB });
+    await nextTick();
+    expect(wrapper.text()).toContain('accounting_settings.trade.descriptions.tax_free');
+    expect(wrapper.findComponent(TaxFreeSetting).exists()).toBe(true);
+    expect(repo.accounting.taxfreeAfterPeriod).toBe(86400);
+    expect(wrapper.findComponent(HoldingPeriodSetting).exists()).toBe(true);
+
+    repo.updateAccounting({ ...repo.accounting, holdingPeriodEnabled: true, taxfreeAfterPeriod: null });
+    await nextTick();
+    expect(wrapper.findComponent(TaxFreeSetting).exists()).toBe(false);
+    expect(wrapper.text()).toContain('accounting_settings.trade.holding_period.disable_split');
+  });
 });

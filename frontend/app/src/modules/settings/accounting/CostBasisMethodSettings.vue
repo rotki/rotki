@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import type { ForwardedProps } from '@/modules/core/common/forwarded-props';
 import { RuiMenuSelect } from '@rotki/ui-library';
-
 import { useCostBasisMethod } from '@/modules/settings/accounting/use-cost-basis-method';
 import { CostBasisMethod } from '@/modules/settings/types/user-settings';
 import ListItem from '@/modules/shell/components/ListItem.vue';
@@ -36,7 +35,7 @@ const { costBasisMethodData, formatMethod } = useCostBasisMethod();
     key-attr="identifier"
   >
     <template #selection="{ item }">
-      <span class="font-medium">{{ formatMethod(item.identifier) }}</span>
+      <span class="font-medium">{{ item.identifier === CostBasisMethod.UK ? item.label : formatMethod(item.identifier) }}</span>
     </template>
     <template #item="{ item }">
       <ListItem

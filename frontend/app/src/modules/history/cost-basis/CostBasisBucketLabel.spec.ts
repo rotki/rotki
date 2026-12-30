@@ -60,9 +60,9 @@ describe('costBasisBucketLabel.vue', () => {
     expect(wrapper.get('.tooltip').text()).toBe('account_settings.cost_basis_method_settings.labels.canada');
   });
 
-  it('should show the method and its full name', () => {
-    const wrapper = mountLabel({ location: 'ethereum', method: 'hifo' });
-    expect(wrapper.get('[data-testid=cost-basis-method]').text()).toBe('hifo');
-    expect(wrapper.get('.tooltip').text()).toBe('account_settings.cost_basis_method_settings.labels.hifo');
+  it.each(['hifo', 'uk'])('should show %s and its full name', (method) => {
+    const wrapper = mountLabel({ location: 'ethereum', method });
+    expect(wrapper.get('[data-testid=cost-basis-method]').text()).toBe(method);
+    expect(wrapper.get('.tooltip').text()).toBe(`account_settings.cost_basis_method_settings.labels.${method}`);
   });
 });

@@ -95,6 +95,7 @@ describe('cost basis method picker', () => {
   it.each([
     { identifier: 'france', label: 'account_settings.cost_basis_method_settings.france' },
     { identifier: 'acb', label: 'ACB' },
+    { identifier: 'uk', label: 'UK' },
   ])('should restore FIFO and report both the attempted $identifier method and backend rejection', async ({ identifier, label }) => {
     write.mockResolvedValueOnce({ message: 'Could not save settings', success: false });
     const wrapper = mountSetting();

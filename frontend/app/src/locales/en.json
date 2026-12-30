@@ -245,7 +245,8 @@
         "fifo": "First In, First Out",
         "france": "Portfolio cost basis in EUR",
         "hifo": "Highest In, First Out",
-        "lifo": "Last In, First Out"
+        "lifo": "Last In, First Out",
+        "uk": "United Kingdom (HMRC)"
       },
       "requires_eur": "Set EUR in General settings first."
     },
@@ -467,6 +468,11 @@
         "lp_profit_calculation_method": "Decides how the profit or loss of withdrawing from a liquidity pool is calculated, which changes the realized PnL.",
         "negative_balance_dust_threshold": "Tiny negative balances up to this amount, caused by rounding, are treated as zero instead of stopping balance processing.",
         "tax_free": "Sales of assets held longer than this are not taxed, as some jurisdictions allow.",
+        "uk_fees": "Include trading fees in the purchase cost or deduct them from sale proceeds. Crypto swaps split the fee equally. Paying a fee in tokens also counts as a disposal.",
+        "uk_guidance": "Assumes one UK-resident owner. For UK reports, use GBP and include crypto-to-crypto trades. Import the next 30 days of history before relying on a sale’s gain.",
+        "uk_holding_period": "Off under UK rules. Your saved holding period applies again when you switch methods.",
+        "uk_matching": "Match sales to purchases on the same UK day, then the next 30 calendar days, then the average cost in the Section 104 pool.",
+        "uk_wallets": "All wallets and exchanges share one pool per asset. Your saved tracking preference applies again when you switch methods.",
         "wallet_based_cost_tracking": "By default, all wallets and exchange accounts share one cost basis per asset. When enabled, each account uses its own lots. Transfers between tracked accounts keep the original cost and acquisition date. Changing this setting recalculates cost basis for your entire history."
       },
       "hints": {

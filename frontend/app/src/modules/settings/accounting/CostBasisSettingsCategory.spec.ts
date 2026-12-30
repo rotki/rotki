@@ -39,9 +39,7 @@ describe('cost basis settings', () => {
   });
 
   it('should expose wallet-based tracking', () => {
-    const wrapper = shallowMount(CostBasisSettingsCategory, {
-      global: { renderStubDefaultSlot: true },
-    });
+    const wrapper = shallowMount(CostBasisSettingsCategory, { global: { renderStubDefaultSlot: true } });
     const settings = wrapper.findAllComponents(SettingSwitch).map(control => control.props('setting'));
     expect(settings).toEqual(['walletBasedCostTracking']);
   });
@@ -60,6 +58,25 @@ describe('cost basis settings', () => {
     set(method, CostBasisMethod.ACB);
     await nextTick();
     expect(wrapper.text()).not.toContain('account_settings.cost_basis_method_settings.canada.');
+    expect(wrapper.text()).toContain('accounting_settings.trade.descriptions.cost_basis_method');
+    expect(wrapper.text()).toContain('accounting_settings.trade.descriptions.wallet_based_cost_tracking');
+    expect(wrapper.getComponent(SettingSwitch).props('setting')).toBe('walletBasedCostTracking');
+  });
+
+  it('should explain UK matching and show the effective pooling rule until the user switches back', async () => {
+    set(method, CostBasisMethod.UK);
+    const wrapper = shallowMount(CostBasisSettingsCategory, {
+      global: { renderStubDefaultSlot: true, stubs: { SettingsItem: false } },
+    });
+    expect(wrapper.text()).toContain('accounting_settings.trade.descriptions.uk_matching');
+    expect(wrapper.text()).toContain('accounting_settings.trade.descriptions.uk_guidance');
+    expect(wrapper.text()).toContain('accounting_settings.trade.descriptions.uk_fees');
+    expect(wrapper.text()).toContain('accounting_settings.trade.descriptions.uk_wallets');
+    expect(wrapper.text()).not.toContain('accounting_settings.trade.descriptions.wallet_based_cost_tracking');
+    expect(wrapper.findComponent(SettingSwitch).exists()).toBe(false);
+
+    set(method, CostBasisMethod.FIFO);
+    await nextTick();
     expect(wrapper.text()).toContain('accounting_settings.trade.descriptions.cost_basis_method');
     expect(wrapper.text()).toContain('accounting_settings.trade.descriptions.wallet_based_cost_tracking');
     expect(wrapper.getComponent(SettingSwitch).props('setting')).toBe('walletBasedCostTracking');

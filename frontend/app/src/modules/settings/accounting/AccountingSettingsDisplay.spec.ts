@@ -81,6 +81,16 @@ describe('accountingSettingsDisplay', () => {
     );
   });
 
+  it('should show the country label for a UK report', () => {
+    const wrapper = mountDisplay({
+      accountingSettings: makeDisplaySettings({ costBasisMethod: CostBasisMethod.UK }),
+      testIdPrefix: 'pnl-setting',
+    });
+    const method = wrapper.get('[data-testid="pnl-setting-cost_basis_method"]').text();
+    expect(method).toContain('account_settings.cost_basis_method_settings.labels.uk');
+    expect(method).not.toContain('UK (');
+  });
+
   it('should support optional fields and a zero taxfree period', () => {
     const wrapper = mountDisplay({
       accountingSettings: makeDisplaySettings({

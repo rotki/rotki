@@ -20,6 +20,7 @@ const { t } = useI18n({ useScope: 'global' });
 const holdingPeriodEnabled = useSetting('holdingPeriodEnabled');
 const method = useSetting('costBasisMethod');
 const france = computed<boolean>(() => get(method) === CostBasisMethod.FRANCE);
+const fixedHoldingPeriod = computed<boolean>(() => get(france) || get(method) === CostBasisMethod.CANADA || get(method) === CostBasisMethod.UK);
 </script>
 
 <template>
@@ -50,7 +51,7 @@ const france = computed<boolean>(() => get(method) === CostBasisMethod.FRANCE);
     </SettingsItem>
     <SettingsItem setting-key="taxfreeAfterPeriod">
       <template
-        v-if="!france"
+        v-if="!france && method !== CostBasisMethod.UK"
         #subtitle
       >
         {{ method === CostBasisMethod.CANADA
@@ -70,6 +71,12 @@ const france = computed<boolean>(() => get(method) === CostBasisMethod.FRANCE);
         {{ t('account_settings.cost_basis_method_settings.canada.inactive') }}
       </p>
       <p
+        v-else-if="method === CostBasisMethod.UK"
+        class="py-2 text-sm"
+      >
+        {{ t('accounting_settings.trade.descriptions.uk_holding_period') }}
+      </p>
+      <p
         v-else-if="holdingPeriodEnabled"
         class="text-sm text-rui-text-secondary"
       >
@@ -79,13 +86,13 @@ const france = computed<boolean>(() => get(method) === CostBasisMethod.FRANCE);
     </SettingsItem>
     <SettingsItem setting-key="holdingPeriodEnabled">
       <template
-        v-if="!france && method !== CostBasisMethod.CANADA"
+        v-if="!fixedHoldingPeriod"
         #subtitle
       >
         {{ t('accounting_settings.trade.holding_period.description') }}
       </template>
       <p
-        v-if="france || method === CostBasisMethod.CANADA"
+        v-if="fixedHoldingPeriod"
         class="text-sm text-rui-text-secondary"
       >
         {{ t('accounting_settings.trade.holding_period.inactive') }}

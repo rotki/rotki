@@ -12,7 +12,7 @@ export const accountingRegistry = {
     anchor: SettingsHighlightIds.COST_BASIS_METHOD,
     search: {
       category: SettingsCategoryIds.COST_BASIS,
-      keywords: [msg.$t('account_settings.cost_basis_method_settings.france')],
+      keywords: [msg.$t('account_settings.cost_basis_method_settings.france'), msg.$t('account_settings.cost_basis_method_settings.labels.uk')],
       titleKey: msg.$t('accounting_settings.trade.titles.cost_basis_method'),
     },
   }),
