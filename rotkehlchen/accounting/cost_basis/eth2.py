@@ -700,7 +700,10 @@ class Eth2StakingCostBasis:
             effective_principal = event.amount
             drain_validator = False
         else:
-            has_principal_history = v_index in self._validator_principal
+            # Consolidation moves the principal to the target, leaving a known zero balance.
+            has_principal_history = (
+                v_index in self._validator_principal or v_index in self._consolidated_sources
+            )
             principal_eth = self._validator_principal.pop(v_index, ZERO)
             self._consolidated_sources.discard(v_index)
             self._withdrawal_requests.pop(v_index, None)
