@@ -73,6 +73,7 @@ regex = "=1.13.2"
 winresource = { version = "=0.1.34", default-features = false }
 
 [dev-dependencies]
+futures-util = { version = "=0.3.34", default-features = false }
 mockito = "=1.7.2"
 tokio = { workspace = true, features = ["test-util"] }
 # `oneshot` for exercising the session middleware in tests
