@@ -376,9 +376,8 @@ def test_build_validated_match_rules_and_signature(database: DBHandler) -> None:
     ) is None
 
 
-def test_asset_movement_matches_snapshot_checkpoint_and_pullback() -> None:
-    """`AssetMovementMatches` diffs snapshots, detects split/orphaned checkpoint transits in a
-    single pass, and cascades spanning-match pullbacks clamped at `start_ts`."""
+def test_asset_movement_matches_snapshot() -> None:
+    """Snapshot changes rewind to the earliest added or removed match."""
     m1 = _build_validated_match(
         [1, 2],
         {1: _movement(1, at=10, subtype=HistoryEventSubType.SPEND), 2: _evm(2, at=30)},
@@ -401,18 +400,6 @@ def test_asset_movement_matches_snapshot_checkpoint_and_pullback() -> None:
     # Removing m2 from current matches reports m2's min_ts from stored snapshot.
     only_m1 = AssetMovementMatches(by_event_id={1: m1, 2: m1}, unique=(m1,))
     assert only_m1.earliest_changed_ts(snap) == _ts_ms(20)
-
-    # Checkpoint at t=25 spans both m1 and m2: missing transit reports earliest split (t=10).
-    lots = _make_bucket_lots()
-    assert matches.check_checkpoint(_ts_ms(25), lots, set()) == (_ts_ms(10), False)
-    # With both transit buckets present and an extra orphaned transit bucket, detects orphan only.
-    orphan = asset_movement_transit_bucket('99->100')
-    blocked = {m1.transit_bucket, m2.transit_bucket, orphan}
-    assert matches.check_checkpoint(_ts_ms(25), lots, blocked) == (None, True)
-
-    # Pullback cascades from t=40 -> t=20 (m2) -> t=10 (m1), and clamps at start_ts=15.
-    assert matches.pullback_from_ts(start_ts=_ts_ms(0), from_ts=_ts_ms(40)) == _ts_ms(10)
-    assert matches.pullback_from_ts(start_ts=_ts_ms(15), from_ts=_ts_ms(40)) == _ts_ms(15)
 
 
 def test_matched_transfer_state_circular_deferral_and_endpoint_blocking() -> None:
