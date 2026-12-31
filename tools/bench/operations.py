@@ -8,6 +8,7 @@ driver in harness.py, not here, since their timing brackets differ.
 PnL/accounting operations are deliberately absent until the accounting rework
 lands (design §4.1).
 """
+
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
@@ -28,34 +29,50 @@ class Operation:
 
 
 def _history_events_p1(backend: BackendRunner, _expected: dict[str, Any]) -> None:
-    backend.request('POST', '/history/events', {
-        'limit': EVENTS_PAGE_SIZE,
-        'offset': 0,
-    })
+    backend.request(
+        'POST',
+        '/history/events',
+        {
+            'limit': EVENTS_PAGE_SIZE,
+            'offset': 0,
+        },
+    )
 
 
 def _history_events_deep(backend: BackendRunner, expected: dict[str, Any]) -> None:
-    backend.request('POST', '/history/events', {
-        'limit': EVENTS_PAGE_SIZE,
-        'offset': int(expected['total_events'] * 2 / 3),
-    })
+    backend.request(
+        'POST',
+        '/history/events',
+        {
+            'limit': EVENTS_PAGE_SIZE,
+            'offset': int(expected['total_events'] * 2 / 3),
+        },
+    )
 
 
 def _history_events_filtered(backend: BackendRunner, _expected: dict[str, Any]) -> None:
-    backend.request('POST', '/history/events', {
-        'limit': EVENTS_PAGE_SIZE,
-        'offset': 0,
-        'counterparties': ['uniswap-v3'],
-        'asset': 'ETH',
-    })
+    backend.request(
+        'POST',
+        '/history/events',
+        {
+            'limit': EVENTS_PAGE_SIZE,
+            'offset': 0,
+            'counterparties': ['uniswap-v3'],
+            'asset': 'ETH',
+        },
+    )
 
 
 def _history_events_by_location(backend: BackendRunner, _expected: dict[str, Any]) -> None:
-    backend.request('POST', '/history/events', {
-        'limit': EVENTS_PAGE_SIZE,
-        'offset': 0,
-        'location': 'kraken',
-    })
+    backend.request(
+        'POST',
+        '/history/events',
+        {
+            'limit': EVENTS_PAGE_SIZE,
+            'offset': 0,
+            'location': 'kraken',
+        },
+    )
 
 
 def _manual_balances(backend: BackendRunner, _expected: dict[str, Any]) -> None:
@@ -68,17 +85,46 @@ def _netvalue_stats(backend: BackendRunner, _expected: dict[str, Any]) -> Any:
     return backend.request('GET', '/statistics/netvalue')
 
 
-def _verify_netvalue_stats(result: dict[str, Any], expected: dict[str, Any]) -> None:
+def _verify_netvalue_stats(result: Any, expected: dict[str, Any]) -> None:
     from tools.bench.runner import BenchError
 
-    expected_stats = expected['netvalue_stats']
-    actual = {'times': result.get('times'), 'data': result.get('data')}
-    if not expected_stats['times'] or actual != expected_stats:
+    if result is None or not isinstance(result, dict):
         raise BenchError(
-            f'GET /statistics/netvalue warmup returned {len(actual["times"] or [])} '
-            f'points, expected {len(expected_stats["times"])} seeded points from the '
-            'last 14 days',
+            f'GET /statistics/netvalue warmup returned missing or malformed result: {result!r}',
         )
+
+    expected_stats = expected['netvalue_stats']
+    actual_times = result.get('times')
+    actual_data = result.get('data')
+    if not expected_stats['times']:
+        raise BenchError('expected.json netvalue_stats.times is empty')
+
+    if not actual_times or not actual_data:
+        raise BenchError(
+            f"GET /statistics/netvalue warmup returned {len(actual_times or [])} "
+            f"points, expected {len(expected_stats['times'])} seeded points from the "
+            "last 14 days",
+        )
+
+    if actual_times == expected_stats['times'] and actual_data == expected_stats['data']:
+        return
+
+    for index, (exp_time, exp_data) in enumerate(
+        zip(expected_stats['times'], expected_stats['data'], strict=True),
+    ):
+        act_time = actual_times[index] if index < len(actual_times) else None
+        act_data = actual_data[index] if index < len(actual_data) else None
+        if act_time != exp_time or act_data != exp_data:
+            raise BenchError(
+                'GET /statistics/netvalue warmup mismatch at index '
+                f'{index}: expected time={exp_time} data={exp_data}, '
+                f'got time={act_time} data={act_data}',
+            )
+
+    raise BenchError(
+        f"GET /statistics/netvalue warmup returned {len(actual_times)} points, "
+        f"expected {len(expected_stats['times'])} seeded points from the last 14 days",
+    )
 
 
 def _blockchain_balances_eth(backend: BackendRunner, _expected: dict[str, Any]) -> None:
@@ -91,11 +137,15 @@ def _redecode_transactions(backend: BackendRunner, _expected: dict[str, Any]) ->
     # ignore_cache forces a full redecode of the profile's seeded ethereum transactions
     # (the only ones with backing evm_transactions rows and receipts). Decoding runs from
     # the stored receipts so the whole decode pipeline is measured without any network.
-    backend.request('POST', '/blockchains/transactions/decode', {
-        'async_query': False,
-        'ignore_cache': True,
-        'chain': 'eth',
-    })
+    backend.request(
+        'POST',
+        '/blockchains/transactions/decode',
+        {
+            'async_query': False,
+            'ignore_cache': True,
+            'chain': 'eth',
+        },
+    )
 
 
 OPERATIONS: Final = (

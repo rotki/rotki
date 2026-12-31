@@ -59,22 +59,23 @@ if (bench_now := os.environ.get('ROTKI_BENCH_NOW')) is not None:
     # endpoints (e.g. GET /statistics/netvalue) return the seeded data no matter
     # when the benchmark runs. Production keeps using the real clock.
     import datetime
-    from types import SimpleNamespace
+    import types
 
     import rotkehlchen.api.rest as rest_api
 
-    _frozen_now = datetime.datetime.fromtimestamp(int(bench_now), tz=datetime.UTC)
+    _bench_ts = int(bench_now)
 
     class _FrozenDatetime(datetime.datetime):
         @classmethod
         def now(cls, tz: datetime.tzinfo | None = None) -> _FrozenDatetime:
-            return _frozen_now if tz is None else _frozen_now.astimezone(tz)
+            instant = cls.fromtimestamp(_bench_ts, tz=datetime.UTC)
+            return instant if tz is None else instant.astimezone(tz)
 
-    rest_api.datetime = SimpleNamespace(
-        datetime=_FrozenDatetime,
-        UTC=datetime.UTC,
-        timedelta=datetime.timedelta,
-    )
+    _patched_datetime = types.ModuleType('datetime')
+    _patched_datetime.datetime = _FrozenDatetime
+    _patched_datetime.UTC = datetime.UTC
+    _patched_datetime.timedelta = datetime.timedelta
+    rest_api.datetime = _patched_datetime
 
 from rotkehlchen.__main__ import main
 
