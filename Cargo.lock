@@ -366,6 +366,7 @@ dependencies = [
  "clap",
  "dirs",
  "file-rotate",
+ "futures-util",
  "glob",
  "hex",
  "hmac",

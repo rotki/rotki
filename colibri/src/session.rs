@@ -18,10 +18,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
-    extract::{Request, State},
+    body::{Body, Bytes, HttpBody},
+    extract::{FromRequest, Request, State},
     http::{header, HeaderMap, StatusCode},
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use hmac::{Hmac, KeyInit, Mac};
@@ -196,24 +197,52 @@ fn unix_now() -> u64 {
 /// cookie-less allowlist (`/health` is structurally separate, on the stateless routes).
 pub async fn require_session(
     State(gate): State<Option<Arc<SessionGate>>>,
-    req: Request,
+    mut req: Request,
     next: Next,
-) -> Result<Response, StatusCode> {
-    if let Some(gate) = gate.as_deref() {
-        let authorized = cookie_value(req.headers(), SESSION_COOKIE_NAME)
-            .and_then(|token| validated_claims(gate.key.as_bytes(), token, unix_now()))
-            .is_some_and(|claims| gate.store.is_active(&claims.user, &claims.sid));
-        if !authorized {
-            return Err(StatusCode::UNAUTHORIZED);
+) -> Response {
+    let Some(gate) = gate else {
+        return next.run(req).await;
+    };
+    let Some(claims) = cookie_value(req.headers(), SESSION_COOKIE_NAME)
+        .and_then(|token| validated_claims(gate.key.as_bytes(), token, unix_now()))
+        .filter(|claims| gate.store.is_active(&claims.user, &claims.sid))
+    else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+
+    let still_active =
+        || unix_now() < claims.exp && gate.store.is_active(&claims.user, &claims.sid);
+
+    // Starling streams the body. A logout or login can revoke the cookie while
+    // we wait for it. Use axum's bounded extractor before dispatching to a handler.
+    if !req.body().is_end_stream() {
+        let mut body = Request::new(std::mem::take(req.body_mut()));
+        body.extensions_mut().clone_from(req.extensions());
+        let bytes = match Bytes::from_request(body, &()).await {
+            Ok(bytes) => bytes,
+            Err(err) => return err.into_response(),
+        };
+        if !still_active() {
+            return StatusCode::UNAUTHORIZED.into_response();
         }
+        *req.body_mut() = Body::from(bytes);
     }
-    Ok(next.run(req).await)
+    // A handler can also await other work before reading the unlocked user DB.
+    let response = next.run(req).await;
+    if !still_active() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    response
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{body::Body, http::Request as HttpRequest, middleware, routing::get, Router};
+    use axum::{
+        extract::DefaultBodyLimit, http::Request as HttpRequest, middleware, routing::get, Json,
+        Router,
+    };
+    use futures_util::stream;
     use tower::ServiceExt; // for `oneshot`
 
     // Token minted by core's Python `mint_session_token(b'cross-language-test-key',
@@ -281,8 +310,82 @@ mod tests {
 
     fn app(gate: Option<Arc<SessionGate>>) -> Router {
         Router::new()
-            .route("/protected", get(|| async { "ok" }))
+            .route(
+                "/protected",
+                get(|| async { "ok" }).post(|Json(value): Json<String>| async move {
+                    assert_eq!(value, "ok");
+                    StatusCode::NO_CONTENT
+                }),
+            )
             .layer(middleware::from_fn_with_state(gate, require_session))
+    }
+
+    fn post(body: Body) -> Request {
+        let token = mint(b"k", "user0", "sid", unix_now() + 3600);
+        HttpRequest::post("/protected")
+            .header(header::COOKIE, format!("rotki_session={token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn rejects_session_changes_while_reading_body() {
+        for change in [
+            "DELETE FROM active_sessions",
+            "UPDATE active_sessions SET sid = 'replacement'",
+            "UPDATE active_sessions SET user = 'user1', sid = 'other'",
+        ] {
+            let (db, _dir) = temp_session_db(&["sid"]);
+            let writer = Connection::open(&db).unwrap();
+            // Commit when axum polls the body, deterministically after the header check.
+            let body = Body::from_stream(stream::once(async move {
+                writer.execute(change, []).unwrap();
+                // The handler only accepts "ok", so reaching it also fails this test.
+                Ok::<_, std::convert::Infallible>(r#""revoked""#)
+            }));
+            let response = app(gate("k", db)).oneshot(post(body)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{change}");
+        }
+    }
+
+    #[tokio::test]
+    async fn discards_response_if_the_session_changes_during_the_handler() {
+        let (db, _dir) = temp_session_db(&["sid"]);
+        let gate = gate("k", db.clone());
+        let handler = move || async move {
+            Connection::open(db)
+                .unwrap()
+                .execute(
+                    "UPDATE active_sessions SET user = 'user1', sid = 'other'",
+                    [],
+                )
+                .unwrap();
+            "private data"
+        };
+        let router = Router::new()
+            .route("/protected", axum::routing::post(handler))
+            .layer(middleware::from_fn_with_state(gate, require_session));
+        let response = router.oneshot(post(Body::empty())).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn preserves_json_and_body_limit_for_active_session() {
+        let (db, _dir) = temp_session_db(&["sid"]);
+        let router = app(gate("k", db)).layer(DefaultBodyLimit::max(4));
+        for (body, expected) in [
+            (r#""ok""#, StatusCode::NO_CONTENT),
+            (r#""long""#, StatusCode::PAYLOAD_TOO_LARGE),
+            ("\"ok", StatusCode::BAD_REQUEST),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(post(Body::from(body)))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
     }
 
     fn status_for(gate: Option<Arc<SessionGate>>, cookie: Option<&str>) -> StatusCode {
