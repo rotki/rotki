@@ -124,6 +124,7 @@ pub(super) fn list(
     chain_id: Option<ChainID>,
     normalized_address: Option<String>,
     ignored_assets: HashSet<String>,
+    owned_asset_ids_json: Option<String>,
 ) -> Result<(Vec<JsonValue>, usize, usize), String> {
     let order_col = payload
         .order_by_attributes
@@ -183,8 +184,9 @@ pub(super) fn list(
             }
         }
     }
-    if payload.show_user_owned_assets_only {
-        conditions.push("identifier IN (SELECT asset_id FROM user_owned_assets)".to_string());
+    if let Some(ids) = owned_asset_ids_json {
+        conditions.push("identifier IN (SELECT value FROM json_each(?))".to_string());
+        bindings.push(Value::Text(ids));
     }
     if let Some(cid) = chain_id {
         conditions.push("chain = ?".to_string());

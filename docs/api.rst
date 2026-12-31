@@ -556,7 +556,7 @@ Querying all supported assets
    :reqjson string asset_flag: Asset flag filter (e.g. ``"rebasing"``). Optional.
    :reqjson string evm_chain: EVM chain name filter (e.g. ``"ethereum"``, ``"optimism"``). Optional.
    :reqjson string address: Token contract address filter. Optional.
-   :reqjson bool show_user_owned_assets_only: Return only user-owned assets. Defaults to ``false``. Optional.
+   :reqjson bool show_user_owned_assets_only: Return only assets recorded in the unlocked profile's manual balances, snapshots, history events or margin positions. Liability balances do not count. Defaults to ``false``. Optional.
    :reqjson bool show_whitelisted_assets_only: Return only whitelisted spam tokens. Defaults to ``false``. Optional.
    :reqjson string ignored_assets_handling: How to handle ignored assets: ``"none"`` (default), ``"exclude"``, or ``"show_only"``. Optional.
    :reqjson list[string] identifiers: List of asset identifiers to filter by. Optional.
@@ -597,7 +597,8 @@ Querying all supported assets
    :resjson int result.entries_limit: Always ``-1``.
    :statuscode 200: Assets successfully queried.
    :statuscode 400: Invalid filter or ordering parameters.
-   :statuscode 500: Internal Colibri error.
+   :statuscode 401: The session is invalid or the requested profile data belongs to another user.
+   :statuscode 500: Internal Colibri error, including a locked user database when filtering by owned or ignored assets.
 
 Search for assets (Levenshtein)
 -------------------------------
