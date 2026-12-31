@@ -21,6 +21,7 @@ Changelog
 * :bug:`-` Uniswap V3 position values now include the tokens you can collect, even after you remove all liquidity. These amounts can include both accrued fees and withdrawn principal.
 * :bug:`-` Uniswap, QuickSwap and Slipstream liquidity positions now count toward net worth even when you exclude NFTs. Cached balances retain their liquidity values, and collection floor prices no longer replace missing position prices.
 * :bug:`13993` Lido withdrawal receipts and Fluid vault NFTs no longer add extra value to your portfolio from NFT sales or collection floor prices.
+* :bug:`-` The "Owned only" filter in Manage Assets now shows only assets the active profile has owned. Previously it also included assets from other profiles on the same installation.
 * :bug:`-` When the Docker image runs with a session key, an account creation that fails, or one under a name that already exists, no longer leaves a session behind. A premium API secret with non-ASCII characters is now reported as invalid instead of breaking the account creation.
 * :bug:`-` When the Docker image runs with a session key, both the main API and Colibri now recheck the session after receiving the request body. Colibri also checks that the open database belongs to the signed-in profile and discards the response if the session changes while it handles the request.
 * :bug:`-` The temporary page the desktop app opens to import addresses from a browser wallet now only listens on this machine, so other devices on your network can no longer send addresses to it.

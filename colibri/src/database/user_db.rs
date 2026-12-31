@@ -228,6 +228,36 @@ impl DBHandler {
         Ok(())
     }
 
+    /// Mirror DBHandler.query_owned_assets in core. The global user_owned_assets table
+    /// protects assets across all profiles and cannot tell us which profile owns them.
+    /// Return a JSON array for a single json_each binding in the global asset query.
+    pub async fn get_owned_asset_ids_json(&self) -> Result<String, DBError> {
+        let client = self
+            .client
+            .as_ref()
+            .ok_or_else(|| DBError::UnlockError("No client found".to_string()))?;
+        client
+            .conn(|conn| {
+                // FILTER keeps the type and NFT checks after the indexed DISTINCT scans.
+                // A BLOB would break the whole JSON array. Category B marks liabilities.
+                conn.query_row(
+                    "SELECT json_group_array(DISTINCT identifier)
+                        FILTER (WHERE typeof(identifier) = 'text' AND identifier NOT GLOB '_nft_*')
+                    FROM (
+                        SELECT asset AS identifier FROM manually_tracked_balances WHERE category != 'B'
+                        UNION ALL SELECT DISTINCT currency FROM timed_balances WHERE category != 'B'
+                        UNION ALL SELECT DISTINCT asset FROM history_events
+                        UNION ALL SELECT pl_currency FROM margin_positions
+                        UNION ALL SELECT fee_currency FROM margin_positions
+                    )",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .map_err(|err| DBError::QueryError(err.to_string()))
+    }
+
     // Gets the ignored asset ids without converting each one of them to an asset object
     pub async fn get_ignored_assets(&self, only_nfts: bool) -> Result<HashSet<String>, DBError> {
         let client = match &self.client {
@@ -516,6 +546,39 @@ pub(crate) mod tests {
         assert!(db.client.is_none());
         db.unlock(path, password).await.unwrap();
         assert!(db.client.is_some());
+    }
+
+    #[tokio::test]
+    async fn owned_assets_include_history_and_margin_currencies_but_exclude_liabilities() {
+        let (db, _dir) = create_test_userdb!();
+        db.client
+            .as_ref()
+            .unwrap()
+            .conn(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO locations(identifier, name, is_builtin) VALUES('bank', 'Bank', 1);
+                     INSERT INTO assets(identifier) VALUES
+                        ('BTC'), ('ETH'), ('EUR'), ('USD'), ('GBP'), ('CHF'), ('_nft_1'), (X'FF');
+                     INSERT INTO manually_tracked_balances(asset, label, location, category)
+                        VALUES('GBP', 'Loan', 'bank', 'B');
+                     INSERT INTO timed_balances(timestamp, currency, category) VALUES
+                        (1, 'BTC', 'A'), (2, 'BTC', 'A'), (1, 'CHF', 'B'), (1, '_nft_1', 'A'),
+                        (1, X'FF', 'A');
+                     INSERT INTO history_events(
+                        entry_type, group_identifier, sequence_index, timestamp, location,
+                        asset, amount, type, subtype
+                     ) VALUES(1, 'trade', 0, 1, 'bank', 'ETH', '1', 'receive', 'none');
+                     INSERT INTO margin_positions(id, location, pl_currency, fee_currency)
+                        VALUES('one', 'bank', 'EUR', 'USD'), ('two', 'bank', 'EUR', NULL);",
+                )
+            })
+            .await
+            .unwrap();
+
+        let mut ids: Vec<String> =
+            serde_json::from_str(&db.get_owned_asset_ids_json().await.unwrap()).unwrap();
+        ids.sort_unstable();
+        assert_eq!(ids, ["BTC", "ETH", "EUR", "USD"]);
     }
 
     #[tokio::test]

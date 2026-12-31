@@ -370,6 +370,18 @@ fn bad_assets_all_request(message: impl Into<String>) -> axum::response::Respons
         .into_response()
 }
 
+fn asset_filter_error(kind: &str, err: impl std::fmt::Display) -> axum::response::Response {
+    log::error!("Failed to query {kind} assets: {err}");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(ApiResponse::<AssetsAllResponse> {
+            result: None,
+            message: format!("Failed to query {kind} assets due to {err}"),
+        }),
+    )
+        .into_response()
+}
+
 const ALLOWED_ORDER_BY_ATTRIBUTES: &[&str] = &[
     "identifier",
     "type",
@@ -463,29 +475,27 @@ pub async fn query_all_assets(
         None => None,
     };
 
-    let ignored_assets: HashSet<String> =
-        if payload.ignored_assets_handling == IgnoredAssetsHandling::None {
-            HashSet::new()
-        } else {
-            let userdb = match state.read_user_db(&session).await {
-                Ok(db) => db,
-                Err(status) => return status.into_response(),
-            };
-            match userdb.get_ignored_assets(false).await {
-                Ok(set) => set,
-                Err(err) => {
-                    log::error!("Failed to query ignored assets: {}", err);
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(ApiResponse::<AssetsAllResponse> {
-                            result: None,
-                            message: format!("Failed to query ignored assets due to {err}"),
-                        }),
-                    )
-                        .into_response();
-                }
-            }
+    let mut ignored_assets = HashSet::new();
+    let mut owned_asset_ids_json = None;
+    let filter_ignored = payload.ignored_assets_handling != IgnoredAssetsHandling::None;
+    if filter_ignored || payload.show_user_owned_assets_only {
+        let userdb = match state.read_user_db(&session).await {
+            Ok(db) => db,
+            Err(status) => return status.into_response(),
         };
+        if filter_ignored {
+            ignored_assets = match userdb.get_ignored_assets(false).await {
+                Ok(ids) => ids,
+                Err(err) => return asset_filter_error("ignored", err),
+            };
+        }
+        if payload.show_user_owned_assets_only {
+            owned_asset_ids_json = match userdb.get_owned_asset_ids_json().await {
+                Ok(ids) => Some(ids),
+                Err(err) => return asset_filter_error("owned", err),
+            };
+        }
+    }
 
     let db_result = state
         .globaldb
@@ -497,6 +507,7 @@ pub async fn query_all_assets(
                 chain_id,
                 normalized_address,
                 ignored_assets,
+                owned_asset_ids_json,
             )
         })
         .await
@@ -600,6 +611,10 @@ mod tests {
             (
                 "/assets/spam/predict",
                 r#"{"tokens":[{"identifier":"ETH"}]}"#,
+            ),
+            (
+                "/assets/all",
+                r#"{"show_user_owned_assets_only":true,"limit":1}"#,
             ),
             (
                 "/assets/all",
@@ -1701,6 +1716,22 @@ mod tests {
         assert_eq!(body["result"]["entries"][0]["identifier"], "ign-2");
         assert_eq!(body["result"]["entries"][0]["is_rebasing"], false);
 
+        // The only owned match is ignored. Neither row should reach the ranked page.
+        add_manual_asset(&state, "ign-1").await;
+        let (status, body) = call_query_all(
+            state.clone(),
+            AssetsAllRequest {
+                name: Some("Ignored".into()),
+                ignored_assets_handling: IgnoredAssetsHandling::Exclude,
+                show_user_owned_assets_only: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["entries_found"], 0);
+        assert!(body["result"]["entries"].as_array().unwrap().is_empty());
+
         // Show only ignored + rebasing flag
         let (status, body) = call_query_all(
             state,
@@ -1716,6 +1747,94 @@ mod tests {
         assert_eq!(body["result"]["entries_found"], 1);
         assert_eq!(body["result"]["entries"][0]["identifier"], "ign-1");
         assert_eq!(body["result"]["entries"][0]["is_rebasing"], true);
+    }
+
+    async fn add_manual_asset(state: &AppState, id: &str) {
+        let id = id.to_string();
+        let userdb = state.userdb.read().await;
+        let client = userdb.client.as_ref().unwrap();
+        client
+            .conn(move |conn| {
+                conn.execute(
+                    "INSERT OR IGNORE INTO locations(identifier, name, is_builtin)
+                     VALUES('bank', 'Bank', 1)",
+                    [],
+                )?;
+                conn.execute("INSERT OR IGNORE INTO assets(identifier) VALUES(?)", [&id])?;
+                conn.execute(
+                    "INSERT INTO manually_tracked_balances(asset, label, amount, location)
+                     VALUES(?1, ?1, '1', 'bank')",
+                    [id],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn owned_assets_follow_the_unlocked_profile() {
+        let (state, _dirs) = create_test_state().await;
+        add_manual_asset(&state, "XMR").await;
+        state
+            .globaldb
+            .conn
+            .lock()
+            .await
+            .execute("INSERT INTO user_owned_assets(asset_id) VALUES('XMR')", [])
+            .unwrap();
+        let owned = || AssetsAllRequest {
+            show_user_owned_assets_only: true,
+            ..Default::default()
+        };
+        let (status, body) = call_query_all(state.clone(), owned()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["entries_found"], 1);
+        assert_eq!(body["result"]["entries"][0]["identifier"], "XMR");
+
+        let (other, _other_dir) = create_test_userdb!();
+        *state.userdb.write().await = other;
+        let (status, body) = call_query_all(state.clone(), owned()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["entries_found"], 0);
+        assert!(body["result"]["entries"].as_array().unwrap().is_empty());
+
+        add_manual_asset(&state, "ETH").await;
+        let (status, body) = call_query_all(state.clone(), owned()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["entries_found"], 1);
+        assert_eq!(body["result"]["entries"][0]["identifier"], "ETH");
+
+        // Ownership queries must leave protection for the first profile in place.
+        {
+            let conn = state.globaldb.conn.lock().await;
+            let protected: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM user_owned_assets WHERE asset_id='XMR')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(protected);
+        }
+
+        add_manual_asset(&state, "XMR").await;
+        add_manual_asset(&state, "EUR").await;
+        let (status, body) = call_query_all(
+            state,
+            AssetsAllRequest {
+                identifiers: Some(vec!["eth".into(), "XMR".into(), "BTC".into()]),
+                limit: Some(1),
+                offset: Some(1),
+                order_by_attributes: Some(vec!["identifier".into()]),
+                ascending: Some(vec![true]),
+                ..owned()
+            },
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["entries_found"], 2);
+        assert_eq!(body["result"]["entries"][0]["identifier"], "XMR");
     }
 
     #[tokio::test]
@@ -1750,7 +1869,21 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
 
-        // IgnoredAssetsHandling::None still works without userdb
+        let (status, body) = call_query_all(
+            state.clone(),
+            AssetsAllRequest {
+                show_user_owned_assets_only: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body["message"]
+            .as_str()
+            .unwrap()
+            .contains("Failed to query owned assets"));
+
+        // Unfiltered listings still work without userdb
         let (status, _) = call_query_all(
             state,
             AssetsAllRequest {
@@ -1902,18 +2035,14 @@ mod tests {
             )
             .unwrap();
 
-            // Owned & whitelisted entries
-            conn.execute(
-                "INSERT INTO user_owned_assets(asset_id) VALUES(?)",
-                rusqlite::params![&evm_id],
-            )
-            .unwrap();
             conn.execute(
                 "INSERT INTO general_cache(key, value, last_queried_ts) VALUES('SPAM_ASSET_FALSE_POSITIVE', ?, 0)",
                 rusqlite::params![&evm_id],
             )
             .unwrap();
         }
+
+        add_manual_asset(&state, &evm_id).await;
 
         // Exact decimal underlying_tokens weights (0.29 / 0.57 / 0.14 -> "29", "57", "14")
         let (status, body) = call_query_all(
