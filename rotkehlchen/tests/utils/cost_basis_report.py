@@ -281,6 +281,8 @@ def run_cost_basis(
             None
         ) = None,
         method: CostBasisMethod | None = None,
+        *,
+        on_checkpoint_restored: Callable[[TimestampMS], None] | None = None,
         **settings: Any,
 ) -> list[int]:
     """Optionally update settings, insert `events`, and run cost basis with mocked prices.
@@ -329,6 +331,8 @@ def run_cost_basis(
 
     with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
         historian.return_value.query_historical_price = query_historical_price
-        assert process_cost_basis(database, database.msg_aggregator) is True
+        assert process_cost_basis(
+            database, database.msg_aggregator, on_checkpoint_restored=on_checkpoint_restored,
+        ) is True
 
     return ids

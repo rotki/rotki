@@ -33,7 +33,13 @@ from rotkehlchen.tests.utils.cost_basis_report import (
 )
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
-from rotkehlchen.tests.utils.wrapped import ADAI, AWETH, reserve_events as _reserve_events
+from rotkehlchen.tests.utils.wrapped import (
+    ADAI,
+    AWETH,
+    reserve_events as _reserve_events,
+    run_reserve_credit,
+    run_reserve_principal,
+)
 from rotkehlchen.types import CostBasisMethod, Timestamp, TimestampMS
 
 if TYPE_CHECKING:
@@ -225,27 +231,10 @@ def test_canada_reserve_principal(
 ) -> None:
     """An exhausted reserve remains known, even while another wallet has principal."""
     with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', interval):
-        run_cost_basis(database, [
-            *make_swap_events(PURCHASE, spend=(CAD, '100'), receive=(A_WETH, '1')),
-            *_reserve_events(SUPPLY, supply=True),
-        ])
-        if other_wallet:
-            run_cost_basis(database, [
-                *make_swap_events(
-                    Timestamp(SUPPLY + 1), spend=(CAD, '100'), receive=(A_WETH, '1'),
-                    location_label=TEST_ADDR2,
-                ),
-                *_reserve_events(Timestamp(SUPPLY + 2), supply=True, second_wallet=True),
-            ])
-        if first_return != '0':
-            run_cost_basis(database, _reserve_events(
-                Timestamp(RETURN - 1), supply=False, amount=first_return,
-            ))
-
-        _, receipt, sale, _ = run_cost_basis(database, [
-            *_reserve_events(RETURN, supply=False, amount=str(FVal('1.2') - FVal(first_return))),
-            *make_swap_events(FINAL, spend=(A_WETH, '1.2'), receive=(CAD, '240')),
-        ], {(A_WETH, RETURN): 125, (AWETH, FINAL): 200})
+        receipt, sale = run_reserve_principal(
+            database, CAD, purchase=PURCHASE, supply=SUPPLY, redemption=RETURN, sale_time=FINAL,
+            first_return=first_return, other_wallet=other_wallet,
+        )
     entries = query_events_cost_basis(database, [receipt, sale])['entries']
     income = query_realized_pnl(database, HistoryEventFilterQuery.make(
         identifiers=[receipt],
@@ -397,29 +386,11 @@ def test_canada_token_credit(
         credit: str,
 ) -> None:
     """A claim credited as a reward or bought separately is never earned again."""
-    add_accounting_rule(
-        database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD, CPT_AAVE_V2,
-    )
-    credited = Timestamp(SUPPLY - 1 if credit == 'buy_first' else SUPPLY + 1)
-    events = [
-        *make_swap_events(PURCHASE, spend=(CAD, '100'), receive=(A_WETH, '1')),
-        *_reserve_events(SUPPLY, supply=True, paired=paired_supply),
-    ]
-    if credit == 'reward':
-        events.append(make_evm_event(
-            credited, HistoryEventType.RECEIVE, '0.2', HistoryEventSubType.REWARD,
-            asset=AWETH, counterparty=CPT_AAVE_V2,
-        ))
-    else:
-        events.extend(make_swap_events(credited, spend=(CAD, '25'), receive=(AWETH, '0.2')))
-
-    prices = {(AWETH, credited): 125, (A_WETH, RETURN): 125, (AWETH, FINAL): 200}
     with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', interval):
-        run_cost_basis(database, events, prices)
-        *_, returned, sale, _ = run_cost_basis(database, [
-            *_reserve_events(RETURN, supply=False, amount='1.2', paired=paired_return),
-            *make_swap_events(FINAL, spend=(A_WETH, '1.2'), receive=(CAD, '240')),
-        ], prices)
+        returned, sale = run_reserve_credit(
+            database, CAD, purchase=PURCHASE, supply=SUPPLY, redemption=RETURN, sale_time=FINAL,
+            paired_supply=paired_supply, paired_return=paired_return, credit=credit,
+        )
     income = query_realized_pnl(database, HistoryEventFilterQuery.make(
         identifiers=[returned],
     ), None)

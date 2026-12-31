@@ -4,10 +4,10 @@ The bounds apply to the number of matches. The production methods only compare
 timestamps and select existing endpoints, so each comparison trace represents all
 integer assignments taking that path. Z3 searches each trace for a counterexample.
 """
-from dataclasses import dataclass, field
 from itertools import product
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final, cast
+from unittest.mock import patch
 
 import pytest
 import z3
@@ -20,88 +20,22 @@ from rotkehlchen.accounting.cost_basis.matched_transfers import (
 from rotkehlchen.constants import ONE
 from rotkehlchen.db.settings import DBSettings
 from rotkehlchen.locations.constants import LOCATION_ETHEREUM
+from rotkehlchen.tasks import cost_basis
 from rotkehlchen.tasks.historical_balances import Bucket
+from rotkehlchen.tests.utils.symbolic import comparison_paths, symbolic_expression
 from rotkehlchen.types import Timestamp
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
-
     from rotkehlchen.accounting.cost_basis.matched_transfers import AssetMovementMatch
-    from rotkehlchen.types import TimestampMS
+    from rotkehlchen.tests.utils.symbolic import ComparisonPath
 
 _TRANSIT_STATES: Final = (None, 'active', 'blocked', 'both')
-
-
-@dataclass
-class _Path:
-    sample: z3.ModelRef
-    decisions: list[z3.BoolRef] = field(default_factory=list)
-    contract: z3.BoolRef | None = None
-
-    def decide(self, comparison: z3.BoolRef) -> bool:
-        # A non-decreasing pullback can otherwise repeat the same comparisons forever.
-        assert len(self.decisions) < 200, self.sample
-        taken = z3.is_true(self.sample.eval(comparison, model_completion=True))
-        self.decisions.append(comparison if taken else z3.Not(comparison))
-        return taken
-
-    def time(self, expression: z3.ArithRef) -> TimestampMS:
-        return cast('TimestampMS', _Time(expression, self))
-
-
-@dataclass
-class _Time:
-    __hash__ = None  # type: ignore[assignment]
-    expression: z3.ArithRef
-    path: _Path
-
-    def __lt__(self, other: _Time) -> bool:
-        return self.path.decide(self.expression < other.expression)
-
-    def __le__(self, other: _Time) -> bool:
-        return self.path.decide(self.expression <= other.expression)
-
-    def __eq__(self, other: object) -> bool:
-        if isinstance(other, _Time):
-            return self.path.decide(self.expression == other.expression)
-        if isinstance(other, int):
-            return self.path.decide(self.expression == other)
-        return NotImplemented
-
-    def __bool__(self) -> bool:
-        return self.path.decide(self.expression != 0)
-
-
-def _expression(value: object) -> z3.ArithRef:
-    """A selected endpoint must still carry its symbolic expression."""
-    assert isinstance(value, _Time)
-    return value.expression
-
-
-def _paths(*constraints: z3.BoolRef) -> Iterator[_Path]:
-    """Block a path only after proving the contract for every assignment on it."""
-    solver = z3.Solver()
-    solver.set(timeout=10000)
-    solver.add(*constraints)
-    status = solver.check()
-    assert status == z3.sat, 'The timestamp domain must be satisfiable'
-    while status == z3.sat:
-        path = _Path(solver.model())
-        yield path
-        assert path.contract is not None
-        violation = solver.check(*path.decisions, z3.Not(path.contract))
-        if violation == z3.sat:
-            pytest.fail(f'Counterexample: {solver.model()}')
-        assert violation == z3.unsat, solver.reason_unknown()
-        solver.add(z3.Not(z3.And(*path.decisions)))
-        status = solver.check()
-    assert status == z3.unsat, solver.reason_unknown()
 
 
 type _Spans = list[tuple[z3.ArithRef, z3.ArithRef]]
 
 
-def _matches(path: _Path, spans: _Spans) -> AssetMovementMatches:
+def _matches(path: ComparisonPath, spans: _Spans) -> AssetMovementMatches:
     """Only the endpoints and transit identity of each validated match affect replay."""
     return AssetMovementMatches(by_event_id={}, unique=tuple(
         cast('AssetMovementMatch', SimpleNamespace(
@@ -123,12 +57,12 @@ def _safe_boundary(time: z3.ArithRef, start: z3.ArithRef, spans: _Spans) -> z3.B
 def test_pullback_finds_latest_safe_boundary(count: int) -> None:
     start, requested, later = z3.Ints('start requested later')
     spans = [(z3.Int(f'first_{i}'), z3.Int(f'last_{i}')) for i in range(count)]
-    for path in _paths(
+    for path in comparison_paths(
             start >= 0, requested >= start,
             *(z3.And(first >= 0, first <= last) for first, last in spans),
     ):
         result = _matches(path, spans).pullback_from_ts(path.time(start), path.time(requested))
-        cut = _expression(result)
+        cut = symbolic_expression(result)
         # A free "later" lets the solver exhibit a safe cut skipped by an excessive rewind.
         path.contract = z3.And(
             start <= cut, cut <= requested, _safe_boundary(cut, start, spans),
@@ -165,7 +99,7 @@ def test_checkpoint_transit_coverage(
         z3.Not(crosses[i]) for i, state in enumerate(states) if state is not None
     ))
     missing = [(first, crosses[i]) for i, (first, _) in enumerate(spans) if states[i] is None]
-    for path in _paths(
+    for path in comparison_paths(
             checkpoint >= 0, *(z3.And(first >= 0, first <= last) for first, last in spans),
     ):
         split, has_orphan = _matches(path, spans).check_checkpoint(
@@ -174,9 +108,43 @@ def test_checkpoint_transit_coverage(
         if split is None:
             valid_split = z3.Not(z3.Or(*(absent for _, absent in missing)))
         else:
-            earliest = _expression(split)
+            earliest = symbolic_expression(split)
             valid_split = z3.And(
                 z3.Or(*(z3.And(absent, earliest == first) for first, absent in missing)),
                 *(z3.Implies(absent, earliest <= first) for first, absent in missing),
             )
         path.contract = z3.And(valid_split, orphan == has_orphan)
+
+
+@pytest.mark.parametrize('pending', [False, True])
+@pytest.mark.parametrize('terminal', [False, True])
+@pytest.mark.parametrize('same_uk_day', [None, False, True])
+def test_checkpoint_eligibility(pending: bool, terminal: bool, same_uk_day: bool | None) -> None:
+    """Only checkpoint at a strict cut with no pending pair or unfinished UK day.
+
+    None selects non-UK accounting. Calendar conversion is covered by UK date tests.
+    """
+    seen, following, count, interval = z3.Ints('seen following count interval')
+    state = cast('cost_basis._CostBasisPass', SimpleNamespace(
+        has_pending_pair=pending, uk=None if same_uk_day is None else object(),
+    ))
+    for path in comparison_paths(seen >= 0, following >= 0, count >= 0, interval > 0):
+        latest = path.time(seen)
+        with (
+            patch.object(cost_basis, 'COST_BASIS_CHECKPOINT_INTERVAL', path.integer(interval)),
+            patch.object(cost_basis, 'uk_day', side_effect=lambda ts, previous=latest: (
+                0 if ts is previous or same_uk_day else 1
+            )),
+        ):
+            result = cost_basis._checkpoint_ts(
+                cost_basis_pass=state,
+                max_seen_ts=latest,
+                next_min_ts=None if terminal else path.time(following),
+                events_since_checkpoint=path.integer(count),
+            )
+        eligible = z3.And(
+            count >= interval, following > seen, not pending, not terminal, not same_uk_day,
+        )
+        path.contract = z3.Not(eligible) if result is None else z3.And(
+            eligible, symbolic_expression(result) == following,
+        )

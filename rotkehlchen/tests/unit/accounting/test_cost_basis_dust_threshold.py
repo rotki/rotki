@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Final
 from unittest.mock import MagicMock, patch
 
 import pytest
+import z3
 
 from rotkehlchen.accounting.cost_basis.base import (
     AssetAcquisitionEvent,
@@ -20,6 +21,8 @@ from rotkehlchen.accounting.cost_basis.matched_transfers import (
     MatchedTransferState,
     _build_validated_match,
 )
+from rotkehlchen.balances import dust
+from rotkehlchen.chain.ethereum.modules.eth2.constants import CPT_ETH2
 from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorType
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.constants import ZERO
@@ -47,6 +50,7 @@ from rotkehlchen.tasks.events import SKY_ASSET, update_asset_movement_matched_ev
 from rotkehlchen.tasks.historical_balances import Bucket
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
+from rotkehlchen.tests.utils.symbolic import comparison_paths
 from rotkehlchen.types import CostBasisMethod, Price, Timestamp, TimestampMS
 
 if TYPE_CHECKING:
@@ -175,16 +179,20 @@ def test_calculate_spend_cost_basis_empty_bucket_dust_spend_no_div_zero(
     assert info.matched_acquisitions == []
 
 
-@pytest.mark.parametrize(
-    ('threshold', 'shortfall', 'expect_missing'),
-    [
-        (DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD, DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD, False),
-        (DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD, FVal('1e-17'), True),
-        (ZERO, DUST_AMOUNT, True),
-        (FVal('1e-8'), FVal('1e-9'), False),
-        (FVal('1e-8'), FVal('1e-6'), True),
-    ],
-)
+def test_dust_shortfall_bounds() -> None:
+    """A positive threshold includes its upper bound. Only the comparison is symbolic."""
+    amount, threshold = z3.Reals('amount threshold')
+    for path in comparison_paths():
+        with patch.object(dust, 'ZERO', path.amount(z3.RealVal(0))):
+            clamped = dust.is_dust_shortfall(path.amount(amount), path.amount(threshold))
+        path.contract = z3.And(threshold > 0, amount > 0, amount <= threshold) == clamped
+
+
+@pytest.mark.parametrize(('threshold', 'shortfall', 'expect_missing'), [
+    (DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD, DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD, False),
+    (ZERO, DUST_AMOUNT, True),
+    (FVal('1e-8'), FVal('1e-6'), True),
+])
 @pytest.mark.parametrize(
     'method_cls',
     [FIFOCostBasisMethod, AverageCostBasisMethod],
@@ -230,16 +238,42 @@ def test_acb_empty_bucket_zero_threshold_records_missing() -> None:
     assert info.missing_amount == DUST_AMOUNT
 
 
-@pytest.mark.parametrize(
-    ('threshold', 'shortfall', 'expect_recorded'),
-    [
-        (DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD, DUST_AMOUNT, False),
-        (DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD, FVal('1e-17'), True),
-        (ZERO, DUST_AMOUNT, True),
-        (FVal('1e-8'), FVal('1e-9'), False),
-        (FVal('1e-8'), FVal('1e-6'), True),
-    ],
-)
+def _check_shortfall(
+        host: MagicMock,
+        event: HistoryEvent | AssetMovement | EthWithdrawalEvent,
+        bucket: Bucket,
+        requested: FVal,
+        shortfall: FVal,
+        expect_recorded: bool,
+) -> None:
+    if not expect_recorded:
+        host.record_issue.assert_not_called()
+        return
+
+    host.record_issue.assert_called_once_with(
+        kind=IssueKind.MISSING_COST_BASIS,
+        event_identifier=event.identifier,
+        bucket=bucket,
+        ts_start=event.timestamp,
+        payload={
+            'event_identifier': event.identifier,
+            'group_identifier': event.group_identifier,
+            'requested_amount': str(requested),
+            'covered_amount': str(requested - shortfall),
+            'uncovered_amount': str(shortfall),
+            'fallback_basis': '0',
+        },
+    )
+
+
+_SHORTFALL_CASES: Final = pytest.mark.parametrize(('threshold', 'shortfall', 'expect_recorded'), [
+    (DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD, DUST_AMOUNT, False),
+    (ZERO, DUST_AMOUNT, True),
+    (FVal('1e-8'), FVal('1e-6'), True),
+])
+
+
+@_SHORTFALL_CASES
 def test_record_missing_cost_basis_dust_shortfall_guard(
         threshold: FVal,
         shortfall: FVal,
@@ -276,34 +310,24 @@ def test_record_missing_cost_basis_dust_shortfall_guard(
     spend_ev.identifier = 1
     host = MagicMock()
     host.settings = settings
+    bucket = Bucket(LOCATION_KRAKEN, None, None, A_ETH.identifier)
     _CostBasisPass.record_missing_cost_basis(
         host,
         event=spend_ev,
-        bucket=Bucket(location=LOCATION_KRAKEN, location_label=None, protocol=None, asset=A_ETH.identifier),  # noqa: E501
+        bucket=bucket,
         requested_amount=spend_ev.amount,
         covered_amount=spend_ev.amount - result.uncovered_amount,
     )
-    if expect_recorded:
-        host.record_issue.assert_called_once()
-    else:
-        host.record_issue.assert_not_called()
+    _check_shortfall(host, spend_ev, bucket, spend_ev.amount, shortfall, expect_recorded)
 
 
-@pytest.mark.parametrize(
-    ('threshold', 'shortfall', 'expect_recorded'),
-    [
-        (DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD, DUST_AMOUNT, False),
-        (ZERO, DUST_AMOUNT, True),
-        (FVal('1e-8'), FVal('1e-9'), False),
-        (FVal('1e-8'), FVal('1e-6'), True),
-    ],
-)
+@_SHORTFALL_CASES
 def test_matched_transfer_out_dust_shortfall_guard(
         threshold: FVal,
         shortfall: FVal,
         expect_recorded: bool,
 ) -> None:
-    """`MatchedTransferState.apply_out` skips `record_missing_cost_basis` for dust shortfalls."""
+    """Only material transfer shortfalls produce a missing cost basis issue."""
     out_ev = AssetMovement(
         location=LOCATION_KRAKEN,
         event_subtype=HistoryEventSubType.SPEND,
@@ -362,27 +386,16 @@ def test_matched_transfer_out_dust_shortfall_guard(
         treat_eth2_as_eth=False,
     )
 
-    if expect_recorded:
-        host.record_issue.assert_called_once()
-    else:
-        host.record_issue.assert_not_called()
+    _check_shortfall(host, out_ev, source_bucket, out_ev.amount, shortfall, expect_recorded)
 
 
-@pytest.mark.parametrize(
-    ('threshold', 'shortfall', 'expect_recorded'),
-    [
-        (DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD, DUST_AMOUNT, False),
-        (ZERO, DUST_AMOUNT, True),
-        (FVal('1e-8'), FVal('1e-9'), False),
-        (FVal('1e-8'), FVal('1e-6'), True),
-    ],
-)
+@_SHORTFALL_CASES
 def test_eth2_principal_withdrawal_slashed_exit_dust_shortfall_guard(
         threshold: FVal,
         shortfall: FVal,
         expect_recorded: bool,
 ) -> None:
-    """`Eth2StakingCostBasis` skips `record_missing_cost_basis` for dust shortfalls on slashed exits."""  # noqa: E501
+    """A slashed exit includes both lost and returned principal in the shortfall."""
     validator_index = 42
     validator_bucket = validator_eth2_bucket(validator_index)
     wallet_bucket = Bucket(
@@ -457,10 +470,10 @@ def test_eth2_principal_withdrawal_slashed_exit_dust_shortfall_guard(
         rule=None,
     )
 
-    if expect_recorded:
-        host.record_issue.assert_called_once()
-    else:
-        host.record_issue.assert_not_called()
+    _check_shortfall(
+        host, withdrawal, wallet_bucket._replace(protocol=CPT_ETH2), FVal(32), shortfall,
+        expect_recorded,
+    )
 
 
 def _mock_price_historian(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> Price:

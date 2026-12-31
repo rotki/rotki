@@ -84,10 +84,20 @@ def _check_state(
 
         # Reporting mutates the state. Probe each bucket independently, starting a new
         # wait when necessary to detect a stale report left behind by reconciliation.
-        probe = _fork(state, events)
-        if event is None:
-            probe.await_reconciliation(bucket, events[1], FVal(1), FVal(-1))
-        assert probe.report_failure_once(bucket) is (not model.reported), (trace, bucket)
+        if event is not None:
+            assert _fork(state, events).report_failure_once(bucket) is (not model.reported), (
+                trace, bucket,
+            )
+            continue
+
+        for identifier, new_event in events.items():
+            probe = _fork(state, events)
+            probe.await_reconciliation(bucket, new_event, FVal(1), FVal(-1))
+            path = (*trace, f'{bucket}: wait {identifier}')
+            assert probe.is_awaiting_reconciliation(bucket), path
+            assert probe.negative_event(bucket) is new_event, path
+            assert probe.stops[_key(bucket)].event_identifier == identifier, path
+            assert probe.report_failure_once(bucket) is True, path
 
 
 def test_bucket_run_state_transitions() -> None:

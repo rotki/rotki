@@ -82,13 +82,11 @@ def _replay_from(
         restart: Timestamp,
 ) -> None:
     restored: list[TimestampMS] = []
-    with patch('rotkehlchen.tasks.cost_basis.PriceHistorian') as historian:
-        historian.return_value.query_historical_price.side_effect = (
-            lambda from_asset, to_asset, timestamp: Price(FVal(prices[from_asset, timestamp]))
-        )
-        assert process_cost_basis(
-            database, database.msg_aggregator, on_checkpoint_restored=restored.append,
-        )
+    run_cost_basis(
+        database,
+        price_map=lambda asset, currency, ts: Price(FVal(prices[asset, ts])),
+        on_checkpoint_restored=restored.append,
+    )
     assert restored == [restart * 1000]
 
 
@@ -1289,7 +1287,7 @@ def test_uk_new_matching_receipt(
         assert query_events_cost_basis(database, ids) == incremental
 
 
-@pytest.mark.parametrize('interval', [1, 10000])
+@patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1)
 @pytest.mark.parametrize(('dates', 'later', 'expected'), [
     (['01-10', '01-17'], [8], ['12', '8']),
     (['01-10', '01-27'], [8], ['12', '5.75']),  # Released £8 receipt enters the pool.
@@ -1300,7 +1298,6 @@ def test_uk_new_matching_receipt(
 def test_uk_unpriced_purchase(
         database: DBHandler,
         tmp_path: Path,
-        interval: int,
         dates: list[str],
         later: list[int],
         expected: list[str],
@@ -1315,34 +1312,36 @@ def test_uk_unpriced_purchase(
         (A_3CRV, join): 12, **{(A_3CRV, sale): 20 for sale in sales},
         **{(A_3CRV, ts): cost for ts, cost in zip(purchases, later, strict=True)},
     }
-    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', interval):
-        _, _, _, _, missing, _, *sold = run_cost_basis(database, [
-            make_evm_event(initial, HistoryEventType.RECEIVE, '3', asset=A_3CRV),
-            make_evm_event(initial, HistoryEventType.RECEIVE, '7', asset=A_DAI),
-            make_evm_event(initial, HistoryEventType.RECEIVE, '5', asset=A_USDC),
-            *_curve_purchase(join),
-            *(make_evm_event(sale, HistoryEventType.SPEND, asset=A_3CRV) for sale in sales),
-        ], prices, method=CostBasisMethod.UK, main_currency=A_GBP)
-        if later:
-            run_cost_basis(database, [
-                make_evm_event(ts, HistoryEventType.RECEIVE, asset=A_3CRV) for ts in purchases
-            ], prices)
-        entries = query_events_cost_basis(database, sold)['entries']
-        assert entries[str(sold[-1])][0]['basis_removed'] == '5'
-        for ts, event_id in zip(sales, sold, strict=True):
-            _check_pending_sale(database, tmp_path, A_3CRV, ts, event_id, missing, True)
+    _, _, _, _, missing, _, *sold = run_cost_basis(database, [
+        make_evm_event(initial, HistoryEventType.RECEIVE, '3', asset=A_3CRV),
+        make_evm_event(initial, HistoryEventType.RECEIVE, '7', asset=A_DAI),
+        make_evm_event(initial, HistoryEventType.RECEIVE, '5', asset=A_USDC),
+        *_curve_purchase(join),
+        *(make_evm_event(sale, HistoryEventType.SPEND, asset=A_3CRV) for sale in sales),
+    ], prices, method=CostBasisMethod.UK, main_currency=A_GBP)
+    if later:
+        run_cost_basis(database, [
+            make_evm_event(ts, HistoryEventType.RECEIVE, asset=A_3CRV) for ts in purchases
+        ], prices)
+    entries = query_events_cost_basis(database, sold)['entries']
+    assert entries[str(sold[-1])][0]['basis_removed'] == '5'
+    for ts, event_id in zip(sales, sold, strict=True):
+        _check_pending_sale(database, tmp_path, A_3CRV, ts, event_id, missing, True)
 
-        prices[A_USDC, join] = 1
-        with database.user_write() as cursor:
-            mark_stale_from_ts(cursor, TimestampMS(join * 1000))
-        run_cost_basis(database, price_map=prices)
-        repaired = query_events_cost_basis(database, sold)['entries']
-        assert [repaired[str(sale)][0]['basis_removed'] for sale in sold] == expected
-        _check_pending_sale(database, tmp_path, A_3CRV, sales[-1], sold[-1], missing, False)
-        with database.user_write() as cursor:
-            mark_stale_from_ts(cursor, 0)
-        run_cost_basis(database, price_map=prices)
-        assert query_events_cost_basis(database, sold)['entries'] == repaired
+    prices[A_USDC, join] = 1
+    with database.user_write() as cursor:
+        mark_stale_from_ts(cursor, TimestampMS(join * 1000))
+    # The 30-day lookback reaches before the first purchase, even with daily checkpoints.
+    restored: list[TimestampMS] = []
+    run_cost_basis(database, price_map=prices, on_checkpoint_restored=restored.append)
+    assert restored == []
+    repaired = query_events_cost_basis(database, sold)['entries']
+    assert [repaired[str(sale)][0]['basis_removed'] for sale in sold] == expected
+    _check_pending_sale(database, tmp_path, A_3CRV, sales[-1], sold[-1], missing, False)
+    with database.user_write() as cursor:
+        mark_stale_from_ts(cursor, 0)
+    run_cost_basis(database, price_map=prices)
+    assert query_events_cost_basis(database, sold)['entries'] == repaired
 
 
 @pytest.mark.parametrize('redeem', [False, True])
@@ -1998,12 +1997,10 @@ def _wrap_eth(
     ('2024-03-01T12:30', False),
     ('2024-03-02', True),
 ])
-@pytest.mark.parametrize('interval', [1, 10000])
 def test_uk_wrap_preserves_direct_match(
         database: DBHandler,
         other_buy: str,
         open_match: bool,
-        interval: int,
 ) -> None:
     """Unrelated WETH trades cannot change the cost of the same-day ETH sale.
     An open 30-day match can make WETH custody and the holding equal at redemption.
@@ -2017,25 +2014,26 @@ def test_uk_wrap_preserves_direct_match(
         events.extend(make_swap_events(
             _ts('2024-02-27'), spend=(A_WETH, '1'), receive=(A_GBP, '20'),
         ))
-    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', interval):
-        ids = run_cost_basis(database, [
-            *events,
-            *make_swap_events(
-                _ts('2024-03-01T10:00'), spend=(A_GBP, '12'), receive=(A_ETH, '1'),
-            ),
-            *_wrap_eth(_ts('2024-03-01T11:00')),
-            *make_swap_events(
-                _ts(other_buy), spend=(A_GBP, '13' if open_match else '5'), receive=(A_WETH, '1'),
-            ),
-            *_wrap_eth(_ts('2024-03-01T12:00'), redeem=True),
-            *make_swap_events(
-                _ts('2024-03-01T13:00'), spend=(A_ETH, '1'), receive=(A_GBP, '20'),
-            ),
-            *make_swap_events(
-                _ts('2024-06-01'), spend=(A_WETH, '2' if open_match else '1'),
-                receive=(A_GBP, '40'),
-            ),
-        ], method=CostBasisMethod.UK, main_currency=A_GBP)
+    ids = run_cost_basis(database, [
+        *events,
+        *make_swap_events(
+            _ts('2024-03-01T10:00'), spend=(A_GBP, '12'), receive=(A_ETH, '1'),
+        ),
+        *_wrap_eth(_ts('2024-03-01T11:00')),
+        *make_swap_events(
+            _ts(other_buy), spend=(A_GBP, '13' if open_match else '5'), receive=(A_WETH, '1'),
+        ),
+        *_wrap_eth(_ts('2024-03-01T12:00'), redeem=True),
+        *make_swap_events(
+            _ts('2024-03-01T13:00'), spend=(A_ETH, '1'), receive=(A_GBP, '20'),
+        ),
+    ], method=CostBasisMethod.UK, main_currency=A_GBP)
+    restored: list[TimestampMS] = []
+    ids.extend(run_cost_basis(database, make_swap_events(
+        _ts('2024-06-01'), spend=(A_WETH, '2' if open_match else '1'), receive=(A_GBP, '40'),
+    ), on_checkpoint_restored=restored.append))
+    last_trade = _ts(other_buy if open_match else '2024-03-01T13:00')
+    assert restored == [last_trade * 1000 + 1]
     rows = query_events_cost_basis(database, ids)['entries']
     if open_match:
         assert rows[str(ids[2])][0]['basis_removed'] == '13'
@@ -2045,6 +2043,10 @@ def test_uk_wrap_preserves_direct_match(
     report = query_realized_pnl(database, HistoryEventFilterQuery.make(), None)
     assert report['report_readiness']['ready']
     assert report['total_realized_pnl'] == ('45' if open_match else '43')
+    with database.user_write() as cursor:
+        mark_stale_from_ts(cursor, 0)
+    run_cost_basis(database)
+    assert query_events_cost_basis(database, ids)['entries'] == rows
 
 
 def test_uk_conversion_queues() -> None:
@@ -2153,18 +2155,18 @@ def test_uk_partial_redemptions_skip_older_holding(database: DBHandler) -> None:
 
 
 @pytest.mark.parametrize('paired', [False, True])
-@pytest.mark.parametrize('interval', [1, 10000])
+@pytest.mark.parametrize('sale_date', ['2024-03-01', '2024-03-05'])
 def test_uk_unpriced_claim(
         database: DBHandler,
         tmp_path: Path,
         paired: bool,
-        interval: int,
+        sale_date: str,
 ) -> None:
     """A later aToken sale inherits the missing deposit price even without a mint."""
     _wrapped_asset_rules(database, CPT_AAVE_V2)
     add_nontaxable_receive_rule(database)
     token = Asset('eip155:1/erc20:0x030bA81f1c18d280636F32af80b9AAd02Cf0854e')
-    initial, supply, sale = map(_ts, ('2024-01-01', '2024-02-01', '2024-03-01'))
+    initial, supply, sale = map(_ts, ('2024-01-01', '2024-02-01', sale_date))
     tx = make_evm_tx_hash()
     events = [
         make_evm_event(initial, HistoryEventType.RECEIVE, asset=A_WETH),
@@ -2178,20 +2180,22 @@ def test_uk_unpriced_claim(
             supply, HistoryEventType.RECEIVE, '1', HistoryEventSubType.RECEIVE_WRAPPED,
             asset=token, counterparty=CPT_AAVE_V2, tx_ref=tx, sequence_index=1,
         ))
-    with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', interval):
-        opening, *_ = run_cost_basis(
-            database, events, method=CostBasisMethod.UK, main_currency=A_GBP,
-        )
-        sold, _ = run_cost_basis(database, make_swap_events(
-            sale, spend=(token, '1'), receive=(A_GBP, '200'),
-        ))
-        _check_pending_sale(database, tmp_path, token, sale, sold, opening, True)
-        with database.user_write() as cursor:
-            mark_stale_from_ts(cursor, TimestampMS(initial * 1000))
-        run_cost_basis(database, price_map={(A_WETH, initial): 100})
-        row = query_events_cost_basis(database, [sold])['entries'][str(sold)][0]
-        assert row['basis_removed'] == '100'
-        _check_pending_sale(database, tmp_path, token, sale, sold, opening, False)
+    opening, *_ = run_cost_basis(
+        database, events, method=CostBasisMethod.UK, main_currency=A_GBP,
+    )
+    restored: list[TimestampMS] = []
+    sold, _ = run_cost_basis(database, make_swap_events(
+        sale, spend=(token, '1'), receive=(A_GBP, '200'),
+    ), on_checkpoint_restored=restored.append)
+    # Only the later sale leaves the supply outside its 30-day replay window.
+    assert restored == ([] if sale_date == '2024-03-01' else [supply * 1000 + 1])
+    _check_pending_sale(database, tmp_path, token, sale, sold, opening, True)
+    with database.user_write() as cursor:
+        mark_stale_from_ts(cursor, TimestampMS(initial * 1000))
+    run_cost_basis(database, price_map={(A_WETH, initial): 100})
+    row = query_events_cost_basis(database, [sold])['entries'][str(sold)][0]
+    assert row['basis_removed'] == '100'
+    _check_pending_sale(database, tmp_path, token, sale, sold, opening, False)
 
 
 @pytest.mark.parametrize('interval', [1, 10000])
