@@ -320,13 +320,20 @@ mod tests {
             .layer(middleware::from_fn_with_state(gate, require_session))
     }
 
-    fn post(body: Body) -> Request {
-        let token = mint(b"k", "user0", "sid", unix_now() + 3600);
-        HttpRequest::post("/protected")
-            .header(header::COOKIE, format!("rotki_session={token}"))
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(body)
+    fn post_session(db: PathBuf) -> (Option<Arc<SessionGate>>, impl Fn(Body) -> Request) {
+        let key: String = Connection::open(&db)
             .unwrap()
+            .query_row("SELECT hex(randomblob(32))", [], |row| row.get(0))
+            .unwrap();
+        let token = mint(key.as_bytes(), "user0", "sid", unix_now() + 3600);
+        let post = move |body| {
+            HttpRequest::post("/protected")
+                .header(header::COOKIE, format!("rotki_session={token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body)
+                .unwrap()
+        };
+        (gate(&key, db), post)
     }
 
     #[tokio::test]
@@ -344,7 +351,8 @@ mod tests {
                 // The handler only accepts "ok", so reaching it also fails this test.
                 Ok::<_, std::convert::Infallible>(r#""revoked""#)
             }));
-            let response = app(gate("k", db)).oneshot(post(body)).await.unwrap();
+            let (gate, post) = post_session(db);
+            let response = app(gate).oneshot(post(body)).await.unwrap();
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{change}");
         }
     }
@@ -352,7 +360,7 @@ mod tests {
     #[tokio::test]
     async fn discards_response_if_the_session_changes_during_the_handler() {
         let (db, _dir) = temp_session_db(&["sid"]);
-        let gate = gate("k", db.clone());
+        let (gate, post) = post_session(db.clone());
         let handler = move || async move {
             Connection::open(db)
                 .unwrap()
@@ -373,7 +381,8 @@ mod tests {
     #[tokio::test]
     async fn preserves_json_and_body_limit_for_active_session() {
         let (db, _dir) = temp_session_db(&["sid"]);
-        let router = app(gate("k", db)).layer(DefaultBodyLimit::max(4));
+        let (gate, post) = post_session(db);
+        let router = app(gate).layer(DefaultBodyLimit::max(4));
         for (body, expected) in [
             (r#""ok""#, StatusCode::NO_CONTENT),
             (r#""long""#, StatusCode::PAYLOAD_TOO_LARGE),
