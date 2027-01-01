@@ -15,7 +15,7 @@ import { queryTransformer } from '@/modules/core/api/transformers';
 import { HTTPStatus } from '@/modules/core/api/types/http';
 import { VALID_STATUS_CODES, type ValidStatuses } from '@/modules/core/api/utils';
 import { withRetry } from '@/modules/core/api/with-retry';
-import { onSessionEnd } from '@/modules/core/session/session-lifecycle';
+import { liveSessionSignal, onSessionEnd } from '@/modules/core/session/session-lifecycle';
 
 export class RotkiApi {
   private _serverUrl: string;
@@ -130,14 +130,28 @@ export class RotkiApi {
   }
 
   /**
-   * Reacts to a 401 by cancelling every in-flight request and routing to login.
+   * Core can refresh a cookie while an older Colibri request is in flight.
+   * Confirm the current cookie before tearing down the session in that case.
+   * Never retry the original request, which may have already changed state.
    *
    * Only when a session is active. Logged out a 401 is expected and must stay local to its
    * caller, since tearing down in-flight requests here aborts a login in progress.
    */
-  private handleAuthFailure(): void {
+  private async handleAuthFailure(headers: Headers): Promise<void> {
     if (this.isSessionActive && !this.isSessionActive())
       return;
+
+    if (headers.get('X-Rotki-Session-Expired') === '1') {
+      const session = liveSessionSignal();
+      const refreshed = await this.get<unknown>('session/validate', {
+        skipAuthHandler: true,
+        skipQueue: true,
+        timeout: 5000,
+        validStatuses: [HTTPStatus.OK],
+      }).catch(() => false);
+      if (refreshed === true || session !== liveSessionSignal())
+        return;
+    }
 
     this.cancel();
     this.authFailureAction?.();
@@ -180,28 +194,6 @@ export class RotkiApi {
       dedupe,
       maxQueueTime,
     });
-  }
-
-  /**
-   * Rejects 401 (after running the auth-failure handler unless skipped) and any
-   * status outside the allowed set, mirroring the raw fetch error handling.
-   */
-  private checkResponseStatus<T>(
-    response: { status: number; url: string; _data?: ActionResult<T> },
-    flags: { validStatuses?: ValidStatuses; skipAuthHandler?: boolean },
-  ): void {
-    const status = response.status;
-
-    if (status === HTTPStatus.UNAUTHORIZED) {
-      if (!flags.skipAuthHandler)
-        this.handleAuthFailure();
-
-      throw createStatusError(status, response._data?.message, response._data, response.url);
-    }
-
-    const allowedStatuses: readonly number[] = flags.validStatuses ?? VALID_STATUS_CODES;
-    if (!allowedStatuses.includes(status))
-      throw createStatusError(status, response._data?.message, response._data, response.url);
   }
 
   /**
@@ -253,10 +245,14 @@ export class RotkiApi {
         parseResponse: createResponseParser({ camelCaseSkipKeys: skipCamelCaseKeys, skipCamelCase, skipRootCamelCase }),
       }).finally(dispose);
 
-      this.checkResponseStatus<T>(response, { validStatuses, skipAuthHandler });
-
       const status = response.status;
       const data = response._data;
+      if (status === HTTPStatus.UNAUTHORIZED && !skipAuthHandler)
+        await this.handleAuthFailure(response.headers);
+
+      const allowedStatuses = validStatuses ?? VALID_STATUS_CODES;
+      if (status === HTTPStatus.UNAUTHORIZED || !allowedStatuses.includes(status))
+        throw createStatusError(status, data?.message, data, response.url);
 
       if (treat409AsSuccess && status === HTTPStatus.CONFLICT)
         return this.asResult<T>(true);
@@ -318,7 +314,7 @@ export class RotkiApi {
     const status = response.status;
 
     if (status === HTTPStatus.UNAUTHORIZED)
-      this.handleAuthFailure();
+      await this.handleAuthFailure(response.headers);
 
     const allowedStatuses = validStatuses ?? VALID_STATUS_CODES;
     if (!allowedStatuses.includes(status))
@@ -350,6 +346,11 @@ export class RotkiApi {
       query,
     });
 
+    if (response.status === HTTPStatus.UNAUTHORIZED) {
+      await this.handleAuthFailure(response.headers);
+      throw createStatusError(response.status);
+    }
+
     const blob = response._data;
     if (!blob)
       throw createStatusError(response.status);
@@ -359,9 +360,7 @@ export class RotkiApi {
   }
 
   /**
-   * Validates a blob response: runs the auth-failure handler on 401, surfaces a
-   * JSON error payload as an Error (or TypeError when it cannot be parsed), and
-   * rejects any status outside the allowed set.
+   * Surface JSON errors from a download and reject unexpected statuses.
    */
   private async assertBlobSuccess(
     response: { status: number; headers: Headers },
@@ -369,9 +368,6 @@ export class RotkiApi {
     validStatuses?: ValidStatuses,
   ): Promise<void> {
     const status = response.status;
-
-    if (status === HTTPStatus.UNAUTHORIZED)
-      this.handleAuthFailure();
 
     const contentType = response.headers.get('content-type');
     if (contentType?.includes('application/json')) {
