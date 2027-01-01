@@ -36,7 +36,11 @@ from rotkehlchen.db.internal_tx_conflicts import (
     INTERNAL_TX_CONFLICT_REDECODE_REASON_MIXED_ZERO_GAS_AND_DUPLICATE,
     INTERNAL_TX_CONFLICT_REPULL_REASON_ALL_ZERO_GAS,
 )
-from rotkehlchen.db.settings import CachedSettings
+from rotkehlchen.db.settings import (
+    DEFAULT_CURRENT_PRICE_ORACLES,
+    DEFAULT_HISTORICAL_PRICE_ORACLES,
+    CachedSettings,
+)
 from rotkehlchen.exchanges.manager import ExchangeManager
 from rotkehlchen.externalapis.coingecko import Coingecko
 from rotkehlchen.fval import FVal
@@ -1122,7 +1126,12 @@ def test_migration_24(database: DBHandler) -> None:
 @pytest.mark.parametrize('data_migration_version', [24])
 @pytest.mark.parametrize('include_cryptocompare_key', [False])
 @pytest.mark.parametrize('with_cryptocompare_api_key', [False, True])
-def test_migration_25(database: DBHandler, with_cryptocompare_api_key: bool) -> None:
+@pytest.mark.parametrize('only_cryptocompare', [False, True])
+def test_migration_25(
+        database: DBHandler,
+        with_cryptocompare_api_key: bool,
+        only_cryptocompare: bool,
+) -> None:
     """Test migration 25 removes cryptocompare from oracles only without an API key."""
     rotki = MockRotkiForMigrations(database)
     current_oracles = [
@@ -1135,6 +1144,9 @@ def test_migration_25(database: DBHandler, with_cryptocompare_api_key: bool) -> 
         HistoricalPriceOracle.CRYPTOCOMPARE.serialize(),
         HistoricalPriceOracle.COINGECKO.serialize(),
     ]
+    if only_cryptocompare:
+        current_oracles = historical_oracles = ['cryptocompare']
+
     with database.user_write() as write_cursor:
         write_cursor.executemany(
             'INSERT OR REPLACE INTO settings(name, value) VALUES (?, ?)',
@@ -1159,6 +1171,12 @@ def test_migration_25(database: DBHandler, with_cryptocompare_api_key: bool) -> 
         DataMigrationManager(rotki).maybe_migrate_data()
 
     with database.conn.read_ctx() as cursor:
+        if only_cryptocompare and not with_cryptocompare_api_key:
+            settings = database.get_settings(cursor)
+            assert settings.current_price_oracles == DEFAULT_CURRENT_PRICE_ORACLES
+            assert settings.historical_price_oracles == DEFAULT_HISTORICAL_PRICE_ORACLES
+            return
+
         migrated_current_oracles = json.loads(cursor.execute(
             'SELECT value FROM settings WHERE name=?',
             ('current_price_oracles',),

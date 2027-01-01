@@ -1429,27 +1429,16 @@ CREATE TABLE IF NOT EXISTS cost_basis_checkpoints (
                 log.warning('Leaving %s that cannot be parsed as it is: %s', setting_name, e)
                 continue
 
-            if not isinstance(oracles, list):
+            if not isinstance(oracles, list) or not all(isinstance(x, str) for x in oracles):
                 continue
 
             if not any(oracle in ('uniswapv2', 'uniswapv3') for oracle in oracles):
                 continue
 
-            new_oracles: list[str] = []
-            inserted = False
-            for oracle in oracles:
-                if oracle in ('uniswapv2', 'uniswapv3'):
-                    if not inserted:
-                        if 'onchain' not in new_oracles:
-                            new_oracles.append('onchain')
-                        inserted = True
-                elif oracle == 'onchain':
-                    if 'onchain' not in new_oracles:
-                        new_oracles.append('onchain')
-                    inserted = True
-                elif oracle not in new_oracles:
-                    new_oracles.append(oracle)
-
+            new_oracles = list(dict.fromkeys(
+                'onchain' if oracle in ('uniswapv2', 'uniswapv3') else oracle
+                for oracle in oracles
+            ))
             write_cursor.execute(
                 'UPDATE settings SET value=? WHERE name=?',
                 (json.dumps(new_oracles), setting_name),
