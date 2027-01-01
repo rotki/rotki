@@ -1,6 +1,6 @@
-from collections import deque
 from copy import deepcopy, replace
-from typing import TYPE_CHECKING, Final, NamedTuple
+from itertools import product
+from typing import Final, NamedTuple
 
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.bucket_state import BucketKey, BucketRunState, BucketStop
@@ -8,126 +8,107 @@ from rotkehlchen.history.data_issues.constants import IssueKind
 from rotkehlchen.tests.utils.factories import make_ethereum_event
 from rotkehlchen.types import TimestampMS
 
-if TYPE_CHECKING:
-    from collections.abc import Iterator
-
-    from rotkehlchen.history.events.structures.evm_event import EvmEvent
-
-_BUCKETS: Final = ('a', 'b')
+_INPUTS: Final = {
+    i: (
+        make_ethereum_event(index=i, tx_ref=bytes([i]) * 32, timestamp=TimestampMS(i * 100)),
+        FVal(2 - i), FVal(-i),
+    ) for i in (1, 2)
+}
+_STOPS: Final = {
+    i: BucketStop(
+        i, event.timestamp, before, deficit, event.group_identifier, IssueKind.NEGATIVE_BALANCE,
+    )
+    for i, (event, before, deficit) in _INPUTS.items()
+}
+_WAITS: Final = {
+    i: replace(stop, issue_kind=IssueKind.REBASING_TOKEN) for i, stop in _STOPS.items()
+}
 
 
 class _Bucket(NamedTuple):
-    waiting_for: int | None = None
+    waiting: int | None = None
     reported: bool = False
-    stop: BucketStop | None = None
+    plain_stop: int | None = None
 
 
-def _key(bucket: str) -> BucketKey:
-    return 'l', bucket, '', 'ETH'
+def _key(name: str) -> BucketKey:
+    return 'l', name, '', 'ETH'
 
 
-def _fork(state: BucketRunState[str], events: dict[int, EvmEvent]) -> BucketRunState[str]:
-    """Isolate mutations between branches while keeping the original event identities."""
-    return deepcopy(state, {id(event): event for event in events.values()})
-
-
-def _transitions(
-        state: BucketRunState[str],
-        bucket: str,
-        model: _Bucket,
-        events: dict[int, EvmEvent],
-        trace: tuple[str, ...],
-) -> Iterator[tuple[str, _Bucket, BucketRunState[str]]]:
-    if model.waiting_for is not None:
-        branch = _fork(state, events)
-        reported = branch.report_failure_once(bucket)
-        assert reported is (not model.reported), (*trace, f'{bucket}: fail')
-        yield 'fail', model._replace(reported=True), branch
-
-        branch = _fork(state, events)
-        branch.reconcile(bucket)
-        yield 'reconcile', _Bucket(), branch
-
-    for identifier, event in events.items():
-        before, deficit = FVal(2 - identifier), FVal(-identifier)
-        stop = BucketStop(
-            identifier, event.timestamp, before, deficit, event.group_identifier,
-            IssueKind.NEGATIVE_BALANCE,
-        )
-        branch = _fork(state, events)
-        branch.record_stop(bucket, event, before, deficit)
-        yield f'stop {identifier}', model._replace(stop=stop), branch
-
-        if model.waiting_for is None:
-            branch = _fork(state, events)
-            branch.await_reconciliation(bucket, event, before, deficit)
-            yield f'wait {identifier}', _Bucket(
-                waiting_for=identifier,
-                stop=replace(stop, issue_kind=IssueKind.REBASING_TOKEN),
-            ), branch
-
-
-def _check_state(
-        state: BucketRunState[str],
-        models: tuple[_Bucket, _Bucket],
-        events: dict[int, EvmEvent],
-        trace: tuple[str, ...],
-) -> None:
-    assert state.stops == {
-        _key(bucket): model.stop for bucket, model in zip(_BUCKETS, models, strict=True)
-        if model.stop is not None
-    }, trace
-    for bucket, model in zip(_BUCKETS, models, strict=True):
-        event = None if model.waiting_for is None else events[model.waiting_for]
-        assert state.is_awaiting_reconciliation(bucket) is (event is not None), trace
-        assert state.negative_event(bucket) is event, trace
-
-        # Reporting mutates the state. Probe each bucket independently, starting a new
-        # wait when necessary to detect a stale report left behind by reconciliation.
-        if event is not None:
-            assert _fork(state, events).report_failure_once(bucket) is (not model.reported), (
-                trace, bucket,
-            )
-            continue
-
-        for identifier, new_event in events.items():
-            probe = _fork(state, events)
-            probe.await_reconciliation(bucket, new_event, FVal(1), FVal(-1))
-            path = (*trace, f'{bucket}: wait {identifier}')
-            assert probe.is_awaiting_reconciliation(bucket), path
-            assert probe.negative_event(bucket) is new_event, path
-            assert probe.stops[_key(bucket)].event_identifier == identifier, path
-            assert probe.report_failure_once(bucket) is True, path
+def _start(models: dict[str, _Bucket]) -> BucketRunState[str]:
+    """A plain stop can overwrite a pending stop without changing the wait or notification."""
+    state = BucketRunState[str](_key)
+    for name, model in models.items():
+        if (i := model.waiting) is not None:
+            state.await_reconciliation(name, *_INPUTS[i])
+            if model.reported:
+                assert state.report_failure_once(name)
+        if (i := model.plain_stop) is not None:
+            state.record_stop(name, *_INPUTS[i])
+    return state
 
 
 def test_bucket_run_state_transitions() -> None:
-    """Explore the reachable states of two independent buckets with two distinct events.
+    """Run all four legal actions from each state in the two-bucket model."""
+    models = [
+        _Bucket(waiting, reported, stop)
+        for waiting, reported, stop in product([None, *_INPUTS], (False, True), [None, *_INPUTS])
+        if waiting is not None or not reported
+    ]
+    event_refs = {id(event): event for event, _, _ in _INPUTS.values()}
+    edges = 0
+    for left, right, target in product(models, models, ('a', 'b')):
+        initial = {'a': left, 'b': right}
+        before = initial[target]
+        actions: list[tuple[str, int | None]] = [('stop', i) for i in _INPUTS]
+        if before.waiting is None:
+            actions.extend(('wait', i) for i in _INPUTS)
+        else:
+            actions.extend([('fail', None), ('reconcile', None)])
 
-    A plain stop can replace the stop without changing the pending event. Each wait
-    allows one failure report. Only reconciliation resets all three together.
-    Check every edge before merging equivalent histories, including cycles back to idle.
-    """
-    events = {
-        i: make_ethereum_event(index=i, tx_ref=bytes([i]) * 32, timestamp=TimestampMS(i * 100))
-        for i in (1, 2)
-    }
-    start = (_Bucket(), _Bucket())
-    queue: deque[tuple[tuple[_Bucket, _Bucket], BucketRunState[str], tuple[str, ...]]] = deque()
-    queue.append((start, BucketRunState(_key), ()))
-    seen = {start}
-    transitions = 0
-    while queue:
-        models, state, trace = queue.popleft()
-        for i, bucket in enumerate(_BUCKETS):
-            for action, updated, branch in _transitions(state, bucket, models[i], events, trace):
-                transitions += 1
-                path = (*trace, f'{bucket}: {action}')
-                target = (updated, models[1]) if i == 0 else (models[0], updated)
-                _check_state(branch, target, events, path)
-                if target not in seen:
-                    seen.add(target)
-                    queue.append((target, branch, path))
+        for action, i in actions:
+            state = _start(initial)
+            trace = (initial, target, action, i)
+            if action == 'fail':
+                assert state.report_failure_once(target) is (not before.reported), trace
+                after = before._replace(reported=True)
+            elif action == 'reconcile':
+                state.reconcile(target)
+                after = _Bucket()
+            elif action == 'wait':
+                assert i is not None
+                state.await_reconciliation(target, *_INPUTS[i])
+                after = _Bucket(waiting=i)
+            else:
+                assert i is not None
+                state.record_stop(target, *_INPUTS[i])
+                after = before._replace(plain_stop=i)
 
-    # Per bucket: idle, two plain stops, or two waits x three stops x two report states.
-    assert len(seen) == 15 ** 2
-    assert transitions == len(seen) * len(_BUCKETS) * 4
+            final = {**initial, target: after}
+            expected = {}
+            for name, model in final.items():
+                event = _INPUTS[model.waiting][0] if model.waiting is not None else None
+                assert state.is_awaiting_reconciliation(name) is (event is not None), trace
+                assert state.negative_event(name) is event, trace
+                if model.plain_stop is not None:
+                    expected[_key(name)] = _STOPS[model.plain_stop]
+                elif model.waiting is not None:
+                    expected[_key(name)] = _WAITS[model.waiting]
+            assert state.stops == expected, trace
+
+            # Probe the actual successor before reconstructing another history.
+            # Even a plain stop could have left a stale notification behind.
+            for name, model in final.items():
+                if model.waiting is not None:
+                    probe = deepcopy(state, event_refs.copy())
+                    assert probe.report_failure_once(name) is (not model.reported), trace
+                    continue
+                for idx, args in _INPUTS.items():
+                    probe = deepcopy(state, event_refs.copy())
+                    probe.await_reconciliation(name, *args)
+                    assert probe.is_awaiting_reconciliation(name), trace
+                    assert probe.negative_event(name) is args[0], trace
+                    assert probe.stops == {**expected, _key(name): _WAITS[idx]}, trace
+                    assert probe.report_failure_once(name) is True, trace
+            edges += 1
+    assert edges == 1800

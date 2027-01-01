@@ -24,7 +24,7 @@ class ComparisonPath:
     contract: z3.BoolRef | None = None
 
     def decide(self, comparison: z3.BoolRef) -> bool:
-        # Fail on runaway comparison loops, e.g. a pullback that never decreases.
+        # Fail on runaway comparison loops.
         assert len(self.decisions) < 200, self.sample
         taken = z3.is_true(self.sample.eval(comparison, model_completion=True))
         self.decisions.append(comparison if taken else z3.Not(comparison))
@@ -46,21 +46,29 @@ class _Number:
     expression: z3.ArithRef
     path: ComparisonPath
 
-    def __lt__(self, other: _Number) -> bool:
-        return self.path.decide(self.expression < other.expression)
+    def __lt__(self, other: _Number | int) -> bool:
+        return self.path.decide(self.expression < _operand(other))
 
-    def __le__(self, other: _Number) -> bool:
-        return self.path.decide(self.expression <= other.expression)
+    def __le__(self, other: _Number | int) -> bool:
+        return self.path.decide(self.expression <= _operand(other))
+
+    def __gt__(self, other: _Number | int) -> bool:
+        return self.path.decide(self.expression > _operand(other))
+
+    def __ge__(self, other: _Number | int) -> bool:
+        return self.path.decide(self.expression >= _operand(other))
 
     def __eq__(self, other: object) -> bool:
-        if isinstance(other, _Number):
-            return self.path.decide(self.expression == other.expression)
-        if isinstance(other, int):
-            return self.path.decide(self.expression == other)
+        if isinstance(other, _Number | int):
+            return self.path.decide(self.expression == _operand(other))
         return NotImplemented
 
     def __bool__(self) -> bool:
         return self.path.decide(self.expression != 0)
+
+
+def _operand(value: _Number | int) -> z3.ArithRef | int:
+    return value if isinstance(value, int) else value.expression
 
 
 def symbolic_expression(value: object) -> z3.ArithRef:

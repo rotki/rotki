@@ -82,7 +82,8 @@ def _event_id(database: DBHandler, event: HistoryBaseEntry) -> int:
 
 
 @pytest.mark.parametrize('function_scope_initialize_mock_rotki_notifier', [True])
-def test_malformed_bridge_id_blocks_heuristic_match(database: DBHandler) -> None:
+@pytest.mark.parametrize('identified', [False, True])
+def test_malformed_bridge_id_blocks_heuristic_match(database: DBHandler, identified: bool) -> None:
     """Otherwise compatible bridge legs cannot auto-match with a malformed transfer ID."""
     deposit = make_evm_event(
         Timestamp(1700000000), HistoryEventType.DEPOSIT, '1', HistoryEventSubType.BRIDGE,
@@ -92,6 +93,8 @@ def test_malformed_bridge_id_blocks_heuristic_match(database: DBHandler) -> None
         Timestamp(1700000045), HistoryEventType.WITHDRAWAL, '1', HistoryEventSubType.BRIDGE,
         counterparty=CPT_ACROSS, location=LOCATION_BASE,
     )
+    if identified:
+        receipt.extra_data = {'bridge': {'transfer_id': '108927'}}
     deposit.extra_data = {'bridge': {'to_chain': ChainID.BASE.serialize(), 'transfer_id': 123}}
     history = DBHistoryEvents(database)
     with database.user_write() as cursor:

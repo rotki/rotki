@@ -154,28 +154,28 @@ def test_calculate_spend_cost_basis_taxfree_lot_dust_shortfall_stays_taxfree(
     assert info.taxfree_bought_cost == FVal('1000')
 
 
-@pytest.mark.parametrize(
-    'method_cls',
-    [FIFOCostBasisMethod, AverageCostBasisMethod],
-)
-def test_calculate_spend_cost_basis_empty_bucket_dust_spend_no_div_zero(
+@pytest.mark.parametrize(('method_cls', 'threshold', 'amount', 'missing'), [
+    (FIFOCostBasisMethod, DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD, DUST_AMOUNT, ZERO),
+    (AverageCostBasisMethod, DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD, DUST_AMOUNT, ZERO),
+    (AverageCostBasisMethod, ZERO, DUST_AMOUNT, DUST_AMOUNT),
+    (AverageCostBasisMethod, FVal('1e-8'), FVal('1e-9'), ZERO),
+])
+def test_empty_bucket_shortfall(
         method_cls: type[FIFOCostBasisMethod | AverageCostBasisMethod],
+        threshold: FVal,
+        amount: FVal,
+        missing: FVal,
 ) -> None:
-    """An entire dust spend against an empty pool succeeds without a shortfall."""
-    manager = method_cls()
-    settings = _make_settings(threshold=DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD)
-
-    info = manager.calculate_spend_cost_basis(
-        spending_amount=DUST_AMOUNT,
+    """The empty ACB pool has its own threshold check before calculating an average."""
+    info = method_cls().calculate_spend_cost_basis(
+        spending_amount=amount,
         spending_asset=A_ETH,
         timestamp=_ts(2),
-        settings=settings,
+        settings=_make_settings(threshold=threshold),
     )
-
-    assert info.missing_amount == ZERO
-    assert info.taxable_amount == DUST_AMOUNT
-    assert info.taxable_bought_cost == ZERO
-    assert info.taxfree_bought_cost == ZERO
+    assert info.missing_amount == missing
+    assert info.taxable_amount == amount
+    assert info.taxable_bought_cost == info.taxfree_bought_cost == ZERO
     assert info.matched_acquisitions == []
 
 
@@ -190,7 +190,9 @@ def test_dust_shortfall_bounds() -> None:
 
 @pytest.mark.parametrize(('threshold', 'shortfall', 'expect_missing'), [
     (DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD, DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD, False),
+    (DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD, FVal('1e-17'), True),
     (ZERO, DUST_AMOUNT, True),
+    (FVal('1e-8'), FVal('1e-9'), False),
     (FVal('1e-8'), FVal('1e-6'), True),
 ])
 @pytest.mark.parametrize(
@@ -223,21 +225,6 @@ def test_calculate_spend_cost_basis_threshold_boundaries(
     assert info.missing_amount == (shortfall if expect_missing else ZERO)
 
 
-def test_acb_empty_bucket_zero_threshold_records_missing() -> None:
-    """ACB empty-bucket fast path still reports a shortfall when threshold is ZERO."""
-    manager = AverageCostBasisMethod()
-    settings = _make_settings(threshold=ZERO)
-
-    info = manager.calculate_spend_cost_basis(
-        spending_amount=DUST_AMOUNT,
-        spending_asset=A_ETH,
-        timestamp=_ts(2),
-        settings=settings,
-    )
-
-    assert info.missing_amount == DUST_AMOUNT
-
-
 def _check_shortfall(
         host: MagicMock,
         event: HistoryEvent | AssetMovement | EthWithdrawalEvent,
@@ -268,7 +255,9 @@ def _check_shortfall(
 
 _SHORTFALL_CASES: Final = pytest.mark.parametrize(('threshold', 'shortfall', 'expect_recorded'), [
     (DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD, DUST_AMOUNT, False),
+    (DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD, FVal('1e-17'), True),
     (ZERO, DUST_AMOUNT, True),
+    (FVal('1e-8'), FVal('1e-9'), False),
     (FVal('1e-8'), FVal('1e-6'), True),
 ])
 

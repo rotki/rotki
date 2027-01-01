@@ -393,6 +393,7 @@ def test_asset_movement_matches_snapshot() -> None:
     assert m1 is not None and m2 is not None
     matches = AssetMovementMatches(by_event_id={1: m1, 2: m1, 3: m2, 4: m2}, unique=(m1, m2))
 
+    assert matches.pullback_from_ts(start_ts=_ts_ms(0), from_ts=_ts_ms(40)) == _ts_ms(10)
     snap = matches.serialized_snapshot()
     assert matches.earliest_changed_ts(snap) is None
     assert matches.earliest_changed_ts(None) == _ts_ms(10)

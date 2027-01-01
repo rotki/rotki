@@ -1,8 +1,8 @@
-"""Check the transfer replay contract for arbitrary nonnegative millisecond timestamps.
+"""Enumerate transfer endpoint orders and use Z3 for checkpoint eligibility.
 
-The bounds apply to the number of matches. The production methods only compare
-timestamps and select existing endpoints, so each comparison trace represents all
-integer assignments taking that path. Z3 searches each trace for a counterexample.
+Replay only compares timestamps and returns existing endpoints. Replacing timestamps
+with their ranks preserves every decision, including ties. Revisit this reduction if
+replay starts using durations or absolute cutoffs.
 """
 from itertools import product
 from types import SimpleNamespace
@@ -23,97 +23,90 @@ from rotkehlchen.locations.constants import LOCATION_ETHEREUM
 from rotkehlchen.tasks import cost_basis
 from rotkehlchen.tasks.historical_balances import Bucket
 from rotkehlchen.tests.utils.symbolic import comparison_paths, symbolic_expression
-from rotkehlchen.types import Timestamp
+from rotkehlchen.types import Timestamp, TimestampMS
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
+
     from rotkehlchen.accounting.cost_basis.matched_transfers import AssetMovementMatch
-    from rotkehlchen.tests.utils.symbolic import ComparisonPath
 
 _TRANSIT_STATES: Final = (None, 'active', 'blocked', 'both')
 
 
-type _Spans = list[tuple[z3.ArithRef, z3.ArithRef]]
+def _orders(size: int) -> Iterator[tuple[int, ...]]:
+    """Generate each order once, with the first endpoint of each pair <= the second.
+
+    An odd final endpoint is unconstrained, e.g. the checkpoint after two spans.
+    """
+    if size == 0:
+        yield ()
+        return
+
+    for prefix in _orders(size - 1):
+        ranks = max(prefix, default=-1) + 1
+        closes_pair = size % 2 == 0
+        lower = prefix[-1] if closes_pair else 0
+        # Tie an existing rank, or insert a distinct rank and shift higher endpoints.
+        for rank in range(lower, ranks):
+            yield (*prefix, rank)
+        for rank in range(lower + int(closes_pair), ranks + 1):
+            yield (*(x + (x >= rank) for x in prefix), rank)
 
 
-def _matches(path: ComparisonPath, spans: _Spans) -> AssetMovementMatches:
-    """Only the endpoints and transit identity of each validated match affect replay."""
+def _matches(spans: Sequence[tuple[int, int]]) -> AssetMovementMatches:
     return AssetMovementMatches(by_event_id={}, unique=tuple(
         cast('AssetMovementMatch', SimpleNamespace(
-            min_ts=path.time(first),
-            max_ts=path.time(last),
-            transit_bucket=asset_movement_transit_bucket(str(i)),
+            min_ts=first, max_ts=last, transit_bucket=asset_movement_transit_bucket(str(i)),
         )) for i, (first, last) in enumerate(spans)
     ))
 
 
-def _safe_boundary(time: z3.ArithRef, start: z3.ArithRef, spans: _Spans) -> z3.BoolRef:
-    """The checkpoint already holds in-flight lots. Later cuts cannot split a match."""
-    return z3.Or(time == start, z3.And(*(
-        z3.Or(time <= first, time > last) for first, last in spans
-    )))
+def test_pullback_finds_latest_safe_boundary() -> None:
+    """Search backwards for the latest cut that splits no transfer, stopping at start."""
+    for count, expected_orders in enumerate((2, 26, 818, 47834)):
+        checked = 0
+        for start, requested, *ends in _orders(2 * count + 2):
+            spans = list(zip(ends[::2], ends[1::2], strict=True))
+            expected = next((
+                cut for cut in range(requested, start, -1)
+                if all(cut <= first or last < cut for first, last in spans)
+            ), start)
+            assert _matches(spans).pullback_from_ts(
+                TimestampMS(start), TimestampMS(requested),
+            ) == expected, (start, requested, spans)
+            checked += 1
+        assert checked == expected_orders
 
 
-@pytest.mark.parametrize('count', range(4))
-def test_pullback_finds_latest_safe_boundary(count: int) -> None:
-    start, requested, later = z3.Ints('start requested later')
-    spans = [(z3.Int(f'first_{i}'), z3.Int(f'last_{i}')) for i in range(count)]
-    for path in comparison_paths(
-            start >= 0, requested >= start,
-            *(z3.And(first >= 0, first <= last) for first, last in spans),
-    ):
-        result = _matches(path, spans).pullback_from_ts(path.time(start), path.time(requested))
-        cut = symbolic_expression(result)
-        # A free "later" lets the solver exhibit a safe cut skipped by an excessive rewind.
-        path.contract = z3.And(
-            start <= cut, cut <= requested, _safe_boundary(cut, start, spans),
-            z3.Not(z3.And(cut < later, later <= requested, _safe_boundary(later, start, spans))),
-        )
+def test_checkpoint_transit_coverage() -> None:
+    """Check all 176 endpoint orders for every pair of transit states and extra bucket."""
+    orders = [
+        (_matches(((a, b), (c, d))), TimestampMS(cut)) for a, b, c, d, cut in _orders(5)
+    ]
+    assert len(orders) == 176
+    for states in product(_TRANSIT_STATES, _TRANSIT_STATES, (*_TRANSIT_STATES, 'wallet')):
+        lots = BucketLots[Bucket](DBSettings())
+        blocked, stored = set(), set()
+        for i, state in enumerate(states):
+            if state == 'wallet':
+                wallet = Bucket(LOCATION_ETHEREUM, 'wallet', None, 'ETH')
+                lots.obtain(wallet, 'eth', ONE, ONE, Timestamp(0))
+                continue
+            if state is not None:
+                stored.add(bucket := asset_movement_transit_bucket(str(i)))
+                if state in ('active', 'both'):
+                    lots.obtain(bucket, 'lot', ONE, ONE, Timestamp(0))
+                if state in ('blocked', 'both'):
+                    blocked.add(bucket)
 
-
-@pytest.mark.parametrize(('first_state', 'second_state'), list(product(_TRANSIT_STATES, repeat=2)))
-@pytest.mark.parametrize('extra', [*_TRANSIT_STATES, 'wallet'])
-def test_checkpoint_transit_coverage(
-        first_state: str | None,
-        second_state: str | None,
-        extra: str | None,
-) -> None:
-    """Check the earliest missing transit and any orphan, including an unrelated bucket."""
-    states = (first_state, second_state)
-    lots = BucketLots[Bucket](DBSettings())
-    blocked = set()
-    for i, state in enumerate((*states, extra)):
-        bucket = asset_movement_transit_bucket(str(i))
-        if state == 'wallet':
-            # Ordinary holdings outside the matches never constitute orphaned transit.
-            wallet = Bucket(LOCATION_ETHEREUM, 'wallet', None, 'ETH')
-            lots.obtain(wallet, 'eth', ONE, ONE, Timestamp(0))
-        if state in ('active', 'both'):
-            lots.obtain(bucket, 'lot', ONE, ONE, Timestamp(0))
-        if state in ('blocked', 'both'):
-            blocked.add(bucket)
-
-    checkpoint = z3.Int('checkpoint')
-    spans = [(z3.Int(f'first_{i}'), z3.Int(f'last_{i}')) for i in range(2)]
-    crosses = [z3.And(first < checkpoint, checkpoint <= last) for first, last in spans]
-    orphan = z3.Or(extra not in (None, 'wallet'), *(
-        z3.Not(crosses[i]) for i, state in enumerate(states) if state is not None
-    ))
-    missing = [(first, crosses[i]) for i, (first, _) in enumerate(spans) if states[i] is None]
-    for path in comparison_paths(
-            checkpoint >= 0, *(z3.And(first >= 0, first <= last) for first, last in spans),
-    ):
-        split, has_orphan = _matches(path, spans).check_checkpoint(
-            path.time(checkpoint), lots, blocked,
-        )
-        if split is None:
-            valid_split = z3.Not(z3.Or(*(absent for _, absent in missing)))
-        else:
-            earliest = symbolic_expression(split)
-            valid_split = z3.And(
-                z3.Or(*(z3.And(absent, earliest == first) for first, absent in missing)),
-                *(z3.Implies(absent, earliest <= first) for first, absent in missing),
-            )
-        path.contract = z3.And(valid_split, orphan == has_orphan)
+        for matches, cut in orders:
+            active = {
+                m.transit_bucket: m.min_ts for m in matches.unique if m.min_ts < cut <= m.max_ts
+            }
+            earliest = min((active[b] for b in active.keys() - stored), default=None)
+            assert matches.check_checkpoint(cut, lots, blocked) == (
+                earliest, bool(stored - active.keys()),
+            ), (matches.unique, cut, states)
 
 
 @pytest.mark.parametrize('pending', [False, True])

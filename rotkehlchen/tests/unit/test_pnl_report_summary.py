@@ -391,7 +391,7 @@ def test_includes_lot_disposals() -> None:
             rule.taxable and rule.count_entire_amount_spend and not rule.count_cost_basis_pnl
         )
         for proceeds, pnl, override, persisted in product(
-                (None, '100'), (None, '-40'), flags, (None, False, True),
+                (None, '100'), (None, '-40', '-100'), flags, (None, False, True),
         ):
             eligible = (override or not expense_only) if persisted is None else persisted
             assert includes_lot_disposals(
