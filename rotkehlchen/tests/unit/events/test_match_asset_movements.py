@@ -710,8 +710,9 @@ def test_customized_deposit(database: DBHandler) -> None:
         assert _get_match_for_movement(cursor=cursor, movement_id=movement_id) == customized_id
 
 
-def test_gno_kraken_flow(database: DBHandler) -> None:
-    """Test GNO deposit/withdrawal flow with fees and bridge event."""
+@pytest.mark.parametrize('legacy', [False, True])
+def test_gno_kraken_flow(database: DBHandler, legacy: bool) -> None:
+    """Match both plain sends and receipts and legacy deposits and withdrawals."""
     with database.conn.write_ctx() as write_cursor:
         DBHistoryEvents(database).add_history_events(
             write_cursor=write_cursor,
@@ -721,8 +722,10 @@ def test_gno_kraken_flow(database: DBHandler) -> None:
                 sequence_index=0,
                 timestamp=TimestampMS(1700004000000),
                 location=LOCATION_ETHEREUM,
-                event_type=HistoryEventType.DEPOSIT,
-                event_subtype=HistoryEventSubType.DEPOSIT_ASSET,
+                event_type=HistoryEventType.DEPOSIT if legacy else HistoryEventType.SPEND,
+                event_subtype=(
+                    HistoryEventSubType.DEPOSIT_ASSET if legacy else HistoryEventSubType.NONE
+                ),
                 asset=A_GNO,
                 amount=FVal('64'),
                 counterparty=CPT_KRAKEN,
@@ -772,8 +775,11 @@ def test_gno_kraken_flow(database: DBHandler) -> None:
                 sequence_index=0,
                 timestamp=TimestampMS(1700005060000),
                 location=LOCATION_ETHEREUM,
-                event_type=HistoryEventType.WITHDRAWAL,
-                event_subtype=HistoryEventSubType.REMOVE_ASSET,
+                event_type=HistoryEventType.WITHDRAWAL if legacy else HistoryEventType.RECEIVE,
+                event_subtype=(
+                    HistoryEventSubType.REMOVE_ASSET if legacy else HistoryEventSubType.NONE
+                ),
+                counterparty=None if legacy else CPT_KRAKEN,
                 asset=A_GNO,
                 amount=FVal('63.99'),
                 location_label=make_evm_address(),

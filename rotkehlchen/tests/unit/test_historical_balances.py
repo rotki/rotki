@@ -10,6 +10,7 @@ import pytest
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.accounting.constants import EVENT_CATEGORY_MAPPINGS
+from rotkehlchen.accounting.cost_basis.pnl import query_realized_pnl
 from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.assets.asset import Asset, CryptoAsset
 from rotkehlchen.assets.resolver import AssetResolver
@@ -52,7 +53,7 @@ from rotkehlchen.constants.timing import DAY_IN_MILLISECONDS, DAY_IN_SECONDS
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.constants import HISTORY_MAPPING_KEY_STATE, HistoryMappingState
 from rotkehlchen.db.evmtx import DBEvmTx
-from rotkehlchen.db.filtering import HistoricalBalancesFilterQuery
+from rotkehlchen.db.filtering import HistoricalBalancesFilterQuery, HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import (
     DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD,
@@ -105,6 +106,7 @@ from rotkehlchen.tasks.historical_balances import (
     process_historical_balances,
     retry_rebasing_token_issue,
 )
+from rotkehlchen.tests.utils.cost_basis_report import run_cost_basis
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
 from rotkehlchen.types import (
@@ -126,7 +128,6 @@ if TYPE_CHECKING:
     from rotkehlchen.chain.ethereum.manager import EthereumManager
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
-    from rotkehlchen.db.filtering import HistoryEventFilterQuery
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
     from rotkehlchen.types import EVM_TOKEN_KINDS_TYPE
     from rotkehlchen.user_messages import MessagesAggregator
@@ -3974,14 +3975,19 @@ def test_retry_rebasing_issue_finishes_remediation_state(
 
 
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ADDR1]])
-@pytest.mark.parametrize('remedy', ['track_exchange', 'receive_payment'])
-def test_untracked_kraken_withdrawal_negative_balance(
+@pytest.mark.parametrize('connected', [False, True])
+def test_receive_from_kraken_address(
         database: DBHandler,
         messages_aggregator: MessagesAggregator,
         ethereum_transaction_decoder: EthereumTransactionDecoder,
-        remedy: str,
+        connected: bool,
 ) -> None:
-    """A decoded Kraken withdrawal needs exchange history or a received-payment classification."""
+    """A known exchange sender alone cannot establish ownership of the sending account."""
+    if connected:
+        database.add_exchange(
+            name='Kraken', connector=LOCATION_KRAKEN, api_key=ApiKey('test'), api_secret=None,
+        )
+
     transaction = EvmTransaction(
         tx_hash=make_evm_tx_hash(),
         chain_id=ChainID.ETHEREUM,
@@ -4012,17 +4018,51 @@ def test_untracked_kraken_withdrawal_negative_balance(
         ),
     )
     assert len(events) == 1
-    withdrawal = events[0]
-    assert withdrawal.event_type == HistoryEventType.WITHDRAWAL
-    assert withdrawal.event_subtype == HistoryEventSubType.REMOVE_ASSET
-    assert withdrawal.counterparty == CPT_KRAKEN
-    assert withdrawal.location_label == TEST_ADDR1
-    assert withdrawal.amount == ONE
+    receipt = events[0]
+    assert receipt.event_type == HistoryEventType.RECEIVE
+    assert receipt.event_subtype == HistoryEventSubType.NONE
+    assert receipt.counterparty == CPT_KRAKEN
+    assert receipt.address == transaction.from_address
+    assert receipt.location_label == TEST_ADDR1
+    assert receipt.amount == ONE
+    assert receipt.auto_notes() == 'Receive 1 ETH from kraken'
+
+    process_historical_balances(database, messages_aggregator)
     with database.conn.read_ctx() as cursor:
-        withdrawal.identifier = cursor.execute(
-            'SELECT identifier FROM history_events WHERE group_identifier=?',
-            (withdrawal.group_identifier,),
-        ).fetchone()[0]
+        assert cursor.execute(
+            'SELECT location, location_label, metric_value FROM event_metrics WHERE metric_key=?',
+            (EventMetricKey.BALANCE.serialize(),),
+        ).fetchall() == [(LOCATION_ETHEREUM, TEST_ADDR1, '1')]
+
+    run_cost_basis(database, price_map={(A_ETH, transaction.timestamp): 2000})
+    assert DataIssuesManager(database).list_issues() == []
+    assert query_realized_pnl(
+        database=database, filter_query=HistoryEventFilterQuery.make(), group_by=None,
+    )['report_readiness']['ready'] is True
+
+
+@pytest.mark.parametrize('remedy', ['track_exchange', 'receive_payment'])
+def test_untracked_kraken_withdrawal_negative_balance(
+        database: DBHandler,
+        messages_aggregator: MessagesAggregator,
+        remedy: str,
+) -> None:
+    """An explicit Kraken withdrawal needs exchange history or reclassification as a payment."""
+    events_db = DBHistoryEvents(database)
+    withdrawal = EvmEvent(
+        tx_ref=make_evm_tx_hash(),
+        sequence_index=0,
+        timestamp=TimestampMS(1700000000000),
+        location=LOCATION_ETHEREUM,
+        location_label=TEST_ADDR1,
+        event_type=HistoryEventType.WITHDRAWAL,
+        event_subtype=HistoryEventSubType.REMOVE_ASSET,
+        counterparty=CPT_KRAKEN,
+        asset=A_ETH,
+        amount=ONE,
+    )
+    with database.user_write() as write_cursor:
+        withdrawal.identifier = events_db.add_history_event(write_cursor, withdrawal)
 
     process_historical_balances(database, messages_aggregator)
     issues_manager = DataIssuesManager(database)
@@ -4038,7 +4078,6 @@ def test_untracked_kraken_withdrawal_negative_balance(
     with database.conn.read_ctx() as cursor:
         assert cursor.execute('SELECT COUNT(*) FROM event_metrics').fetchone()[0] == 0
 
-    events_db = DBHistoryEvents(database)
     if remedy == 'track_exchange':
         database.add_exchange(
             name='Kraken', connector=LOCATION_KRAKEN, api_key=ApiKey('test'), api_secret=None,
@@ -4064,7 +4103,7 @@ def test_untracked_kraken_withdrawal_negative_balance(
                 event_subtype=HistoryEventSubType.SPEND,
                 asset=A_ETH,
                 amount=ONE,
-                extra_data={'transaction_id': transaction.tx_hash.hex(), 'address': TEST_ADDR1},
+                extra_data={'transaction_id': withdrawal.tx_ref.hex(), 'address': TEST_ADDR1},
             )])
         match_asset_movements(database)
         with database.conn.read_ctx() as cursor:

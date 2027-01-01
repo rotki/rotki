@@ -26,55 +26,35 @@ def decode_transfer_direction(
         to_address: AnyBlockchainAddress | None,
         tracked_accounts: Collection[AnyBlockchainAddress],
         maybe_get_exchange_fn: Callable[[AnyBlockchainAddress], str | None],
-) -> tuple[HistoryEventType, HistoryEventSubType, str | None, AnyBlockchainAddress | None, str, str] | None:  # noqa: E501
-    """Determine how to classify a transfer event depending on if the addresses are tracked,
-    if they are exchange addresses, etc.
+) -> tuple[
+    HistoryEventType, HistoryEventSubType, str | None,
+    AnyBlockchainAddress | None, str | None, str,
+] | None:
+    """Return the event type, subtype, tracked address, opposite address, counterparty and verb.
 
-    Returns event type, event subtype, location label, address, counterparty and verb.
-    address is the address on the opposite side of the event. counterparty is the exchange name
-    if it is a deposit / withdrawal to / from an exchange.
+    A known exchange address identifies the counterparty. Only matching the user's exchange
+    movement establishes that the transfer was between their own accounts.
     """
-    tracked_from = from_address in tracked_accounts if from_address is not None else False
-    tracked_to = to_address in tracked_accounts if to_address is not None else False
+    tracked_from = from_address is not None and from_address in tracked_accounts
+    tracked_to = to_address is not None and to_address in tracked_accounts
     if not tracked_from and not tracked_to:
         return None
 
-    from_exchange = maybe_get_exchange_fn(from_address) if from_address is not None else None
-    to_exchange = maybe_get_exchange_fn(to_address) if to_address is not None else None
-
-    counterparty: str | None = None
-    event_subtype = HistoryEventSubType.NONE
     if tracked_from and tracked_to:
-        event_type = HistoryEventType.TRANSFER
-        location_label = from_address
-        address = to_address
-        verb = 'Transfer'
-    elif tracked_from:
-        if to_exchange is not None:
-            event_type = HistoryEventType.DEPOSIT
-            verb = 'Deposit'
-            counterparty = to_exchange
-            event_subtype = HistoryEventSubType.DEPOSIT_ASSET
-        else:
-            event_type = HistoryEventType.SPEND
-            verb = 'Send'
+        return (
+            HistoryEventType.TRANSFER, HistoryEventSubType.NONE, from_address, to_address,
+            None, 'Transfer',
+        )
 
-        address = to_address
-        location_label = from_address
-    else:  # can only be tracked_to
-        if from_exchange:
-            event_type = HistoryEventType.WITHDRAWAL
-            verb = 'Withdraw'
-            counterparty = from_exchange
-            event_subtype = HistoryEventSubType.REMOVE_ASSET
-        else:
-            event_type = HistoryEventType.RECEIVE
-            verb = 'Receive'
+    if tracked_from:
+        event_type, verb = HistoryEventType.SPEND, 'Send'
+        location_label, address = from_address, to_address
+    else:
+        event_type, verb = HistoryEventType.RECEIVE, 'Receive'
+        location_label, address = to_address, from_address
 
-        address = from_address
-        location_label = to_address
-
-    return event_type, event_subtype, location_label, address, counterparty, verb  # type: ignore
+    counterparty = maybe_get_exchange_fn(address) if address is not None else None
+    return event_type, HistoryEventSubType.NONE, location_label, address, counterparty, verb
 
 
 def decode_safely(

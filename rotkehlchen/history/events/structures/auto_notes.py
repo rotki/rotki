@@ -12,6 +12,7 @@ is what the asset filter is for.
 from string import Formatter
 from typing import TYPE_CHECKING, Final
 
+from rotkehlchen.chain.ethereum.constants import EXCHANGES_CPT
 from rotkehlchen.constants.location_details import LOCATION_DETAILS, get_formatted_location_name
 from rotkehlchen.exchanges.constants import ALL_SUPPORTED_EXCHANGES
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
@@ -97,7 +98,7 @@ MOVEMENT_FEE_TEMPLATE: Final = AutoNotesTemplate('Pay {amount} {symbol} as {loca
 MOVEMENT_DEPOSIT_TEMPLATE: Final = AutoNotesTemplate('Deposit {amount} {symbol} to {location}')
 MOVEMENT_WITHDRAWAL_TEMPLATE: Final = AutoNotesTemplate('Withdraw {amount} {symbol} from {location}')  # noqa: E501
 
-# Verb of a plain transfer per event type, as decided by decode_transfer_direction()
+# Verb of a plain transfer per event type
 TRANSFER_VERBS: Final = {
     HistoryEventType.SPEND: 'Send',
     HistoryEventType.RECEIVE: 'Receive',
@@ -111,7 +112,7 @@ OUTGOING_TRANSFER_TYPES: Final = (
     HistoryEventType.TRANSFER,
     HistoryEventType.DEPOSIT,
 )
-# Subtype a plain transfer of each type has, as decided by decode_transfer_direction()
+# Subtype of a plain transfer per event type
 PLAIN_TRANSFER_SUBTYPES: Final = {
     HistoryEventType.SPEND: HistoryEventSubType.NONE,
     HistoryEventType.RECEIVE: HistoryEventSubType.NONE,
@@ -119,7 +120,7 @@ PLAIN_TRANSFER_SUBTYPES: Final = {
     HistoryEventType.DEPOSIT: HistoryEventSubType.DEPOSIT_ASSET,
     HistoryEventType.WITHDRAWAL: HistoryEventSubType.REMOVE_ASSET,
 }
-# Transfer types decoded only when the other side is a known exchange, which is then the counterparty  # noqa: E501
+# Older decoders classified transfers with known exchange addresses as deposits or withdrawals.
 EXCHANGE_TRANSFER_TYPES: Final = (HistoryEventType.DEPOSIT, HistoryEventType.WITHDRAWAL)
 EXCHANGE_COUNTERPARTIES: Final = frozenset(str(location) for location in ALL_SUPPORTED_EXCHANGES)
 # Native asset identifier of every chain that produces onchain events, keyed by location
@@ -134,14 +135,16 @@ def is_plain_transfer(
         event_subtype: HistoryEventSubType,
         counterparty: str | None,
 ) -> bool:
-    """Whether the type combination is the one of an undecorated transfer, whose notes only
-    name the involved addresses. Exchange deposits and withdrawals carry the exchange as
-    counterparty while every other transfer has none."""
+    """Plain sends and receipts may name an exchange. Transfers between tracked addresses
+    have no counterparty, and legacy deposits and withdrawals require an exchange.
+    """
     if PLAIN_TRANSFER_SUBTYPES.get(event_type) != event_subtype:
         return False
     if event_type in EXCHANGE_TRANSFER_TYPES:
         return counterparty in EXCHANGE_COUNTERPARTIES
-    return counterparty is None
+    return counterparty is None or (
+        event_type != HistoryEventType.TRANSFER and counterparty in EXCHANGES_CPT
+    )
 
 
 # -- SQL reconstruction. Column expressions valid wherever a history events filter is applied,
@@ -156,6 +159,9 @@ _LOCATION_NAME_SQL: Final = 'CASE location ' + ' '.join(
 ) + ' ELSE location END'
 _EXCHANGE_COUNTERPARTIES_SQL: Final = 'counterparty IN (' + ', '.join(
     sql_string_literal(x) for x in sorted(EXCHANGE_COUNTERPARTIES)
+) + ')'
+_DECODED_EXCHANGE_COUNTERPARTIES_SQL: Final = 'counterparty IN (' + ', '.join(
+    sql_string_literal(x) for x in sorted(EXCHANGES_CPT)
 ) + ')'
 _NATIVE_ASSET_SQL: Final = 'CASE location ' + ' '.join(
     f'WHEN {sql_string_literal(location)} THEN asset={sql_string_literal(asset_id)}'
@@ -189,8 +195,11 @@ def _plain_transfer_sql(event_type: HistoryEventType, text: str) -> str:
     """The text for a row of the given type and its plain transfer subtype when the
     counterparty makes it a plain transfer, per is_plain_transfer. Valid in a
     chain_events_info lookup."""
-    counterparty_check = _EXCHANGE_COUNTERPARTIES_SQL if event_type in EXCHANGE_TRANSFER_TYPES else 'counterparty IS NULL'  # noqa: E501
-    return _if(counterparty_check, text)
+    if event_type in EXCHANGE_TRANSFER_TYPES:
+        return _if(_EXCHANGE_COUNTERPARTIES_SQL, text)
+    if event_type == HistoryEventType.TRANSFER:
+        return _if('counterparty IS NULL', text)
+    return _if(f'counterparty IS NULL OR {_DECODED_EXCHANGE_COUNTERPARTIES_SQL}', text)
 
 
 def _transfer_type_sql(event_type: HistoryEventType, text: str) -> str:

@@ -120,6 +120,8 @@ def _events_with_auto_notes() -> list[tuple[HistoryBaseEntry, str]]:
         (_evm(event_type=HistoryEventType.TRANSACTION_TO_SELF, event_subtype=HistoryEventSubType.NONE, asset=A_ETH, amount=FVal('1.5'), address=USER), 'Transaction to self of 1.5 ETH'),  # noqa: E501
         (_evm(event_type=HistoryEventType.SPEND, event_subtype=HistoryEventSubType.NONE, asset=A_ETH, amount=FVal('0.5'), address=OTHER), f'Send 0.5 ETH to {OTHER}'),  # noqa: E501
         (_evm(event_type=HistoryEventType.RECEIVE, event_subtype=HistoryEventSubType.NONE, asset=A_ETH, amount=FVal('0.5'), address=OTHER, location=LOCATION_ARBITRUM_ONE), f'Receive 0.5 ETH from {OTHER}'),  # noqa: E501
+        (_evm(event_type=HistoryEventType.RECEIVE, event_subtype=HistoryEventSubType.NONE, asset=A_ETH, amount=FVal('2'), address=OTHER, counterparty='kraken'), 'Receive 2 ETH from kraken'),  # noqa: E501
+        (_evm(event_type=HistoryEventType.SPEND, event_subtype=HistoryEventSubType.NONE, asset=A_USDC, amount=FVal('10'), address=OTHER, counterparty='poloniex'), f'Send 10 USDC from {USER} to poloniex'),  # noqa: E501
         (_evm(event_type=HistoryEventType.WITHDRAWAL, event_subtype=HistoryEventSubType.REMOVE_ASSET, asset=A_ETH, amount=FVal('2'), address=OTHER, counterparty='kraken'), 'Withdraw 2 ETH from kraken'),  # noqa: E501
         (_evm(event_type=HistoryEventType.TRANSFER, event_subtype=HistoryEventSubType.NONE, asset=A_USDC, amount=FVal('10'), address=OTHER), f'Transfer 10 USDC from {USER} to {OTHER}'),  # noqa: E501
         (_evm(event_type=HistoryEventType.RECEIVE, event_subtype=HistoryEventSubType.NONE, asset=A_USDC, amount=FVal('10'), address=OTHER), f'Receive 10 USDC from {OTHER} to {USER}'),  # noqa: E501
@@ -221,6 +223,21 @@ def test_nft_transfers_have_no_auto_notes(database: DBHandler, kind: str) -> Non
         ),
         amount=FVal(1),
         address=OTHER,
+    )
+    assert event.auto_notes() is None
+    with database.user_write() as write_cursor:
+        DBHistoryEvents(database).add_history_event(write_cursor, event)
+    assert _sql_notes(database) == {1: None}
+
+
+def test_okx_swap_slippage_is_not_an_exchange_transfer(database: DBHandler) -> None:
+    """The OKX swap decoder shares its counterparty name with the exchange."""
+    event = _solana(
+        event_type=HistoryEventType.RECEIVE,
+        event_subtype=HistoryEventSubType.NONE,
+        asset=A_SOL,
+        amount=FVal('0.01'),
+        counterparty='okx',
     )
     assert event.auto_notes() is None
     with database.user_write() as write_cursor:
