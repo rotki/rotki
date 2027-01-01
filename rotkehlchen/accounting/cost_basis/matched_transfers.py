@@ -17,6 +17,7 @@ from weakref import WeakKeyDictionary
 from rpds import HashTrieMap
 from xxhash import xxh3_128_intdigest
 
+from rotkehlchen.accounting.cost_basis.base import remaining_after_consumption
 from rotkehlchen.accounting.cost_basis.french_bridges import (
     FrenchTransferIndex,
     bridge_route_matches_events,
@@ -26,7 +27,9 @@ from rotkehlchen.accounting.cost_basis.lots import (
     BasisSource,
     ConsumedLot,
     CostBasisDirection,
+    allocate_transfer_amounts,
     sum_lot_amounts,
+    sum_lot_quantities,
     transfer_basis,
 )
 from rotkehlchen.accounting.cost_basis.pools import ASSET_MOVEMENT_TRANSIT_LOCATION
@@ -488,27 +491,12 @@ def _compute_in_move_amounts(
         in_entries: Sequence[tuple[tuple[int, str, int, int], int, FVal]],
         total_out_amount: FVal,
         total_in_amount: FVal,
-        *,
-        is_normalized_cross_unit: bool = False,
 ) -> dict[int, FVal]:
-    """Compute each ordered IN leg's share of `total_out_amount` without rounding dust."""
-    if len(in_entries) == 1:
-        return {in_entries[0][1]: total_out_amount}
-    if not is_normalized_cross_unit and total_out_amount == total_in_amount:
-        return {ev_id: ev_amount for _key, ev_id, ev_amount in in_entries}
-
-    in_move_amounts: dict[int, FVal] = {}
-    cum_in, prev_cum_out = ZERO, ZERO
-    last_idx = len(in_entries) - 1
-    for idx, (_key, ev_id, ev_amount) in enumerate(in_entries):
-        cum_in += ev_amount
-        next_cum_out = (
-            total_out_amount if idx == last_idx
-            else total_out_amount * cum_in / total_in_amount
-        )
-        in_move_amounts[ev_id] = next_cum_out - prev_cum_out
-        prev_cum_out = next_cum_out
-    return in_move_amounts
+    """Allocate the exact withdrawal across the ordered, normalized receipts."""
+    shares = allocate_transfer_amounts(
+        [amount for _, _, amount in in_entries], total_in_amount, total_out_amount,
+    )
+    return {entry[1]: share for entry, share in zip(in_entries, shares, strict=True)}
 
 
 def _compatible_match_assets(
@@ -541,7 +529,6 @@ def _build_validated_match(
     in_entries: list[tuple[tuple[int, str, int, int], int, FVal, Asset]] = []
     endpoint_buckets_ordered: list[tuple[int, Bucket]] = []
     component_endpoint_assets: list[tuple[Asset, TimestampMS]] = []
-    total_in_amount = ZERO
     min_ts: TimestampMS | None = None
     max_ts: TimestampMS | None = None
 
@@ -579,7 +566,6 @@ def _build_validated_match(
                 endpoint.amount,
                 endpoint_asset,
             ))
-            total_in_amount += endpoint.amount
 
         endpoint_buckets_ordered.append((ev_id, bucket))
         component_endpoint_assets.append((endpoint_asset, endpoint.timestamp))
@@ -636,9 +622,9 @@ def _build_validated_match(
         ev_id: weight
         for (ev_id, _amt, _asset), weight in zip(out_entries, out_weights, strict=True)
     }
-    total_out_amount = sum(out_weights, ZERO)
+    total_out_amount = sum_lot_quantities([amount.num for amount in out_weights])
 
-    # Use a stable order for the match signature and cumulative shares. Block ordering
+    # Use a stable order for the match signature and allocation ties. Block ordering
     # can change which receipt actually finishes the match during a pass.
     in_entries.sort(key=itemgetter(0))
     if (normalized_in := _normalize_leg_amounts(
@@ -648,6 +634,10 @@ def _build_validated_match(
     )) is None:
         return None
     in_weights, in_unit = normalized_in
+    weight_total = sum_lot_quantities([amount.num for amount in in_weights])
+    total_in_amount = weight_total if in_unit is None else sum_lot_quantities([
+        amount.num for _, _, amount, _ in in_entries
+    ])
 
     in_ids = tuple(ev_id for _key, ev_id, _amt, _asset in in_entries)
     weighted_in_entries = [
@@ -657,8 +647,7 @@ def _build_validated_match(
     in_move_amounts = _compute_in_move_amounts(
         in_entries=weighted_in_entries,
         total_out_amount=total_out_amount,
-        total_in_amount=sum(in_weights, ZERO) if in_unit is not None else total_in_amount,
-        is_normalized_cross_unit=in_unit is not None,
+        total_in_amount=weight_total,
     )
 
     # Encode full OUT and IN membership so adding or removing any leg changes the transit
@@ -1066,8 +1055,10 @@ class _MatchProgress:
                 if len(receipts) == 0 or receipts[-1] != receipt_id:
                     receipts.append(receipt_id)
             if used < reserved:
-                self.preclaimed.appendleft((reserved - used, entry, receipt_id))
-            amount -= used
+                self.preclaimed.appendleft((
+                    remaining_after_consumption(reserved, used), entry, receipt_id,
+                ))
+            amount = remaining_after_consumption(amount, used)
         return moved, amount, receipts
 
 
@@ -1162,10 +1153,10 @@ class MatchedTransferState:
             self._pooled_matches.add(match.match_key)
             # Even an empty transit bucket from an uncovered OUT counts towards the receipt.
             if lots.has_bucket(match.transit_bucket):
-                self._progress[match.match_key].unallocated_out = sum((
-                    match.transit_amount_for_out(out_id) for out_id in match.out_ids
+                self._progress[match.match_key].unallocated_out = sum_lot_quantities([
+                    match.transit_amount_for_out(out_id).num for out_id in match.out_ids
                     if out_id not in self._event_positions
-                ), start=ZERO)
+                ])
 
     def is_pooled(self, match: AssetMovementMatch) -> bool:
         """Whether the movement keeps the asset in its original pool while in transit."""
@@ -1298,14 +1289,14 @@ class MatchedTransferState:
         state.provisional_from = match.min_ts
         amount = match.move_amount_for_in(event.identifier)
         allocated = min(amount, state.unallocated_out)
-        state.unallocated_out -= allocated
-        if (needed := amount - allocated) <= ZERO:
+        state.unallocated_out = remaining_after_consumption(state.unallocated_out, allocated)
+        if (needed := remaining_after_consumption(amount, allocated)) <= ZERO:
             return
 
         moved = self._fund_transit(match, destination, needed)
         for entry in moved:
             state.preclaimed.append((entry.amount, entry, event.identifier))
-            needed -= entry.amount
+            needed = remaining_after_consumption(needed, entry.amount)
         if needed > ZERO:
             state.preclaimed.append((needed, None, event.identifier))
         if moved:
@@ -1369,7 +1360,9 @@ class MatchedTransferState:
             moved, remaining, snapshots = state.consume_preclaimed_out(debit)
             if remaining > ZERO:
                 extra = self._fund_transit(match, source, remaining)
-                state.unallocated_out += remaining
+                state.unallocated_out = sum_lot_quantities((
+                    state.unallocated_out.num, remaining.num,
+                ))
                 if extra:
                     if snapshots:
                         snapshots.append(event.identifier)
@@ -1793,17 +1786,24 @@ class MatchedTransferState:
             moved = lots.extract(transit, event.asset, move_amount, event)
             lot_ids, basis = transfer_basis(moved)
             covered = sum_lot_amounts(moved)
-            unknown_amount = move_amount - covered
+            unknown_amount = remaining_after_consumption(move_amount, covered)
             if dest_amount < move_amount:
                 # The withdrawal is only a snapshot. Charge the quantity difference once
                 # at arrival, preserving the basis of the units still held after any sales.
-                unknown_amount *= dest_amount / move_amount
+                if unknown_amount == ZERO:
+                    net_covered = dest_amount
+                elif covered == ZERO:
+                    net_covered, unknown_amount = ZERO, dest_amount
+                else:
+                    net_covered, unknown_amount = allocate_transfer_amounts(
+                        [covered, unknown_amount], move_amount, dest_amount,
+                    )
                 fee_drained_pool = lots.apply_transfer_fee(
                     bucket=destination,
                     event=event,
                     moved=moved,
                     covered=covered,
-                    fee=covered - (dest_amount - unknown_amount),
+                    fee=remaining_after_consumption(covered, net_covered),
                     exclude_receipts=match.in_id_set,
                 )
             else:

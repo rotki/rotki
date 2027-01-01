@@ -22,6 +22,7 @@ from decimal import getcontext, localcontext
 from itertools import batched, starmap
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
+from rotkehlchen.accounting.cost_basis.base import remaining_after_consumption
 from rotkehlchen.accounting.cost_basis.bitcoin_fork import (
     SharedBitcoinTransfer,
     exclude_shared_bitcoin_history,
@@ -95,6 +96,7 @@ from rotkehlchen.accounting.cost_basis.matched_transfers import (
 from rotkehlchen.accounting.cost_basis.ordering import order_evm_blocks
 from rotkehlchen.accounting.cost_basis.pnl import get_unprocessed_from_ts
 from rotkehlchen.accounting.cost_basis.pools import (
+    ASSET_MOVEMENT_TRANSIT_LOCATION,
     BASIS_TRANSFER_TRANSIT_LOCATION,
     owner_pool,
     pool_key_for,
@@ -2404,9 +2406,12 @@ class _CostBasisPass:
             received: HistoryBaseEntry,
             *,
             record_missing_for: tuple[HistoryBaseEntry, Bucket] | None = None,
+            matched: bool = False,
     ) -> tuple[list[str], FVal]:
         """Deposit extracted lots into `destination`, adding a zero-basis lot for any shortfall."""
-        converted, missing = scale_transferred_lots(moved, source_amount, dest_amount)
+        converted, missing = scale_transferred_lots(
+            moved, source_amount, dest_amount, matched=matched,
+        )
         self.lots.deposit_lots(
             destination=destination, moved=converted, receipt_id=received.identifier,
         )
@@ -2449,11 +2454,15 @@ class _CostBasisPass:
     ) -> tuple[list[ConsumedLot], list[str], FVal]:
         """Move lots between buckets, creating a zero-basis lot for any uncovered remainder."""
         moved = None
+        tracked = (
+            move_amount if untracked_amount == ZERO else
+            remaining_after_consumption(move_amount, untracked_amount)
+        )
         if not self.settings.wallet_based_cost_tracking and move_amount == dest_amount:
             if self.lots.pool_key(source) == self.lots.pool_key(destination):
                 moved = self.lots.preview(
                     source,
-                    move_amount - untracked_amount if wallet_limit is None else wallet_limit,
+                    tracked if wallet_limit is None else wallet_limit,
                 )
             elif (
                 isinstance(self.lots, UKInventory) and
@@ -2465,7 +2474,7 @@ class _CostBasisPass:
         if moved is not None:
             lot_ids, basis = transfer_basis(moved)
             covered = sum_lot_amounts(moved)
-            if (unknown_amount := move_amount - covered) > ZERO:
+            if (unknown_amount := remaining_after_consumption(move_amount, covered)) > ZERO:
                 if is_stale:
                     self.record_missing_cost_basis(
                         event=event,
@@ -2486,7 +2495,7 @@ class _CostBasisPass:
                 )
             return moved, lot_ids, basis
 
-        moved = self.lots.extract(source, event.asset, move_amount - untracked_amount, event)
+        moved = self.lots.extract(source, event.asset, tracked, event)
         incoming = moved
         if (
             self.prefork_btc_lots and event.timestamp < BTC_BCH_FORK_TS * 1000 and
@@ -2499,6 +2508,7 @@ class _CostBasisPass:
         lot_ids, basis = self._deposit_moved_lots(
             destination=destination,
             moved=incoming,
+            matched=source.location == ASSET_MOVEMENT_TRANSIT_LOCATION,
             source_amount=move_amount,
             dest_amount=dest_amount,
             received=received,

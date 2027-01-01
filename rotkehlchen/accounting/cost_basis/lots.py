@@ -207,7 +207,7 @@ class Lot(AssetAcquisitionEvent):
             self.index,
             _serialize_quantity(self.amount),
             _serialize_quantity(self.remaining_amount),
-            str(self.rate),
+            _serialize_quantity(self.rate),
         ]
         if self.basis_source is not None:
             state.append(self.basis_source.value)
@@ -299,10 +299,52 @@ def sum_lot_quantities(quantities: Sequence[Decimal]) -> FVal:
             return FVal._from_decimal(sum(quantities, ZERO.num))
 
 
+def allocate_transfer_amounts(
+        amounts: Sequence[FVal],
+        source_amount: FVal,
+        destination_amount: FVal,
+) -> list[FVal]:
+    """Scale positive weights, leaving the exact remainder for the largest share.
+
+    When the totals are close, apportion the difference so even a tiny fee keeps
+    its sign on every leg. When shrinking by more than half, apportion the net
+    instead so a tiny receipt cannot disappear in the subtraction.
+    """
+    if len(amounts) == 1:
+        return [destination_amount]
+    if source_amount == destination_amount:
+        return list(amounts)
+
+    increase = destination_amount > source_amount
+    difference = (
+        remaining_after_consumption(destination_amount, source_amount) if increase else
+        remaining_after_consumption(source_amount, destination_amount)
+    )
+    target = min(destination_amount, difference)
+    largest = max(range(len(amounts)), key=amounts.__getitem__)
+    shares = [
+        ZERO if i == largest else amount * target / source_amount
+        for i, amount in enumerate(amounts)
+    ]
+    shares[largest] = remaining_after_consumption(
+        target, sum_lot_quantities([share.num for share in shares]),
+    )
+    if target == destination_amount:
+        return shares
+    if increase:
+        return [
+            sum_lot_quantities((amount.num, share.num))
+            for amount, share in zip(amounts, shares, strict=True)
+        ]
+    return list(map(remaining_after_consumption, amounts, shares, strict=True))
+
+
 def scale_transferred_lots(
         moved: list[ConsumedLot],
         source_amount: FVal,
         destination_amount: FVal,
+        *,
+        matched: bool = False,
 ) -> tuple[list[ConsumedLot], FVal]:
     """Return converted lots and the destination units without a source lot.
 
@@ -315,13 +357,22 @@ def scale_transferred_lots(
     if not moved:
         return [], destination_amount
 
-    unknown = max(ZERO, source_amount - sum_lot_amounts(moved))
+    covered = min(source_amount, sum_lot_amounts(moved))
+    unknown = remaining_after_consumption(source_amount, covered)
     if source_amount == destination_amount:
         return moved, unknown
 
     amounts = [entry.amount for entry in moved]
     if unknown > ZERO:
         amounts.append(unknown)
+
+    if matched and destination_amount < source_amount:
+        # Keep the precision of a product through both divisions. A later sale can
+        # draw part of the same acquisition from more than one receipt.
+        with localcontext(prec=getcontext().prec * 2):
+            converted = allocate_transfer_amounts(amounts, source_amount, destination_amount)
+            missing = converted.pop() if unknown > ZERO else ZERO
+            return _rescale_lots(moved, converted), missing
 
     if len(amounts) == 1:
         converted = [destination_amount]
@@ -331,15 +382,22 @@ def scale_transferred_lots(
         precision = max(getcontext().prec, 2 * digits + 1)
         step = Decimal(1).scaleb(destination_amount.num.adjusted() - precision + 1)
         with localcontext(prec=precision + digits + 1):
+            largest = max(range(len(amounts)), key=amounts.__getitem__)
             converted = [
+                ZERO if i == largest else
                 FVal(max(step, (destination_amount * value / source_amount).num.quantize(
                     step, rounding=ROUND_DOWN,
-                ))) for value in amounts
+                ))) for i, value in enumerate(amounts)
             ]
-            largest = max(range(len(amounts)), key=amounts.__getitem__)
-            converted[largest] += destination_amount - sum(converted, start=ZERO)
+            converted[largest] = remaining_after_consumption(
+                destination_amount, sum(converted, start=ZERO),
+            )
 
     missing = converted.pop() if unknown > ZERO else ZERO
+    return _rescale_lots(moved, converted), missing
+
+
+def _rescale_lots(moved: list[ConsumedLot], converted: list[FVal]) -> list[ConsumedLot]:
     # Dividing the cost of each lot by its rounded share can give two equal rates
     # different priorities in the HIFO heap, changing which holding period applies.
     totals: dict[FVal, tuple[FVal, FVal]] = {}
@@ -350,7 +408,7 @@ def scale_transferred_lots(
     return [
         entry._replace(amount=amount, basis_per_unit=rates[entry.basis_per_unit])
         for entry, amount in zip(moved, converted, strict=True)
-    ], missing
+    ]
 
 
 class SpendResult(NamedTuple):
@@ -673,15 +731,37 @@ class BucketLots[K: Hashable]:
             taxable=matched.taxable,
         ) for matched in info.matched_acquisitions if matched.amount > ZERO]
         covered = sum_lot_amounts(consumed)
-        if pool is not None:
+        # Price the combined disposal once, independently of receipt order.
+        taxable_basis, taxfree_basis = info.taxable_bought_cost, info.taxfree_bought_cost
+        if len(consumed) > 1 and all(
+            part.lot.receipt_id is not None and part.taxable == consumed[0].taxable
+            for part in consumed
+        ):
+            if average_basis is not None:
+                basis = average_basis * covered
+                if pool is not None:
+                    pool.debit(covered)
+                elif isinstance(manager, AverageCostBasisMethod):
+                    manager.current_total_acb = average_basis * manager.current_amount
+            else:
+                with localcontext(prec=getcontext().prec * 2):
+                    cost = sum(
+                        (part.amount * part.basis_per_unit for part in consumed), start=ZERO,
+                    )
+                basis = FVal._from_decimal(+cost.num)
+            if consumed[0].taxable:
+                taxable_basis = basis
+            else:
+                taxfree_basis = basis
+        elif pool is not None:
             pool.debit_lots(consumed)
         if isinstance(manager, AverageCostBasisMethod) and manager.current_amount == ZERO:
             self._acb_sources.pop(bucket, None)
         return SpendResult(
             consumed=consumed,
             taxable_amount=info.taxable_amount,
-            taxable_basis=info.taxable_bought_cost,
-            taxfree_basis=info.taxfree_bought_cost,
+            taxable_basis=taxable_basis,
+            taxfree_basis=taxfree_basis,
             uncovered_amount=max(ZERO, amount - covered),
         )
 
@@ -755,7 +835,10 @@ class BucketLots[K: Hashable]:
         remaining_reserved: dict[tuple[str, int], FVal] = {}
         for entry in reserved_lots:
             key = (entry.lot.lot_id, entry.lot.index)
-            remaining_reserved[key] = remaining_reserved.get(key, ZERO) + entry.amount
+            remaining_reserved[key] = (
+                entry.amount if key not in remaining_reserved else
+                sum_lot_quantities((remaining_reserved[key].num, entry.amount.num))
+            )
         if (
             exclude_bucket is not None and
             (excluded := self._buckets.get(self.pool_key(exclude_bucket))) is not None
@@ -763,8 +846,10 @@ class BucketLots[K: Hashable]:
             for excluded_lot in excluded.get_acquisitions():
                 assert isinstance(excluded_lot, Lot)
                 key = (excluded_lot.lot_id, excluded_lot.index)
+                quantity = excluded_lot.remaining_amount
                 remaining_reserved[key] = (
-                    remaining_reserved.get(key, ZERO) + excluded_lot.remaining_amount
+                    quantity if key not in remaining_reserved else
+                    sum_lot_quantities((remaining_reserved[key].num, quantity.num))
                 )
 
         average = self._average_basis(manager, self._pool(source))
@@ -778,11 +863,11 @@ class BucketLots[K: Hashable]:
                 claimed := remaining_reserved.get(key := (lot.lot_id, lot.index))
             ):
                 skip = min(available, claimed)
-                available -= skip
+                available = remaining_after_consumption(available, skip)
                 if skip == claimed:
                     del remaining_reserved[key]
                 else:
-                    remaining_reserved[key] = claimed - skip
+                    remaining_reserved[key] = remaining_after_consumption(claimed, skip)
             if available <= ZERO:
                 continue
             used = min(amount, available)
@@ -859,8 +944,12 @@ class BucketLots[K: Hashable]:
         if fee <= ZERO:
             return False
 
-        pool = self._pool(self.pool_key(bucket))
-        prior_basis = pool.basis if pool is not None else ZERO
+        key = self.pool_key(bucket)
+        pool = self._pool(key)
+        manager = self._buckets.get(key)
+        prior_basis = pool.basis if pool is not None else (
+            manager.current_total_acb if isinstance(manager, AverageCostBasisMethod) else ZERO
+        )
         origins = {(entry.lot.lot_id, entry.lot.index) for entry in moved}
         live = self.extract(
             bucket, event.asset, covered, event,
@@ -872,19 +961,27 @@ class BucketLots[K: Hashable]:
         if available <= fee:
             # The sale exhausted the transferred lots. The fee still reduces the shared pool.
             extra = self.extract(
-                bucket, event.asset, covered - available, event,
+                bucket, event.asset, remaining_after_consumption(covered, available), event,
                 exclude=lambda lot: isinstance(lot, Lot) and lot.receipt_id in exclude_receipts,
             )
             live.extend(extra)
             available = sum_lot_amounts(live)
         if available > fee:
-            converted, _ = scale_transferred_lots(live, available, available - fee)
+            converted, _ = scale_transferred_lots(
+                live, available, remaining_after_consumption(available, fee), matched=True,
+            )
             self.deposit_lots(bucket, converted, receipt_id=event.identifier)
 
         # A capitalized fee removes units but keeps the pool's entire pre-fee cost.
         # The wallet can be empty, with no lot to redeposit, while a custodian holds units.
         if pool is not None and pool.amount > ZERO:
             pool.basis = prior_basis
+        elif (
+            pool is None and
+            isinstance(manager := self._buckets.get(key), AverageCostBasisMethod) and
+            manager.current_amount > ZERO
+        ):
+            manager.current_total_acb = prior_basis
         return (
             available > ZERO and self.settings.cost_basis_method.uses_average_cost and
             self.amount_remaining(bucket) == ZERO and (pool is None or pool.amount == ZERO)

@@ -569,7 +569,13 @@ class AverageCostBasisMethod(BaseCostBasisMethod):
                 'Inconsistent ACB checkpoint: surviving lots do not sum to a positive amount',
             )
 
-        expected_amount = FVal._from_decimal(terms[-1])
+        # A partial debit keeps the exact singleton, which can be wider than the
+        # context. Replacing it with the leading expansion term would reprice it.
+        if len(self._acquisitions_heap) == 1:
+            expected_amount = self._acquisitions_heap[0].acquisition_event.remaining_amount
+            terms = ()
+        else:
+            expected_amount = FVal._from_decimal(terms[-1])
         if current_amount <= ZERO or current_total_acb < ZERO:
             raise DeserializationError(
                 f'Inconsistent ACB checkpoint: surviving lots total {expected_amount} '
@@ -604,7 +610,10 @@ class AverageCostBasisMethod(BaseCostBasisMethod):
             AssetAcquisitionHeapElement(self._count if order is None else order, acquisition),
         )
         self.current_total_acb += acquisition.amount * acquisition.rate
-        self._adjust_current_amount(acquisition.amount.num)
+        if self.current_amount == ZERO:
+            self.current_amount = acquisition.amount
+        else:
+            self._adjust_current_amount(acquisition.amount.num)
         self._count += 1
 
     def consume_result(

@@ -1,5 +1,6 @@
 """Direct unit tests for `rotkehlchen.accounting.cost_basis.matched_transfers`."""
 from contextlib import contextmanager
+from decimal import localcontext
 from typing import TYPE_CHECKING, Final, Literal
 from unittest.mock import MagicMock
 
@@ -543,3 +544,34 @@ def test_multi_in_drained_transit_stays_registered_for_checkpoint() -> None:
     )
     assert resumed_host.lots.has_bucket(match.transit_bucket) is False
     assert matches.check_checkpoint(_ts_ms(35), resumed_host.lots, set()) == (None, False)
+
+
+@pytest.mark.parametrize(('gross', 'first', 'second'), [
+    ('17.1', '7', '10'), ('1.1', '1', '1e-90'), ('1.1', '1e-90', '1'),
+    ('1', '1', '1e-90'), ('0.1', '1e-90', '1'),
+])
+def test_split_transfer_exact_source_shares(
+        database: DBHandler,
+        gross: str,
+        first: str,
+        second: str,
+) -> None:
+    """A positive receipt always has a source share, even across a wide exponent gap."""
+    del database
+    events = {
+        1: _movement(1, 1, HistoryEventSubType.SPEND, amount=gross),
+        2: _evm(2, 2, amount=first),
+        3: _evm(3, 3, amount=second),
+    }
+    match = _build_validated_match([1, 2, 3], events, True, {})
+    assert match is not None
+    with localcontext(prec=200):
+        assert match.total_in_amount == FVal(first) + FVal(second)
+        assert sum(match.in_move_amounts.values(), ZERO) == FVal(gross)
+        for event_id in (2, 3):
+            share = match.move_amount_for_in(event_id)
+            assert share > ZERO
+            if match.total_out_amount > match.total_in_amount:
+                assert share > events[event_id].amount
+            else:
+                assert share <= events[event_id].amount
