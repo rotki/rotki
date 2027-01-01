@@ -433,12 +433,13 @@
           "description_blockscout_rejected": "已保存的 {service} 密钥在 {location} 被拒绝：可能无效、已过期、额度已用完，或所属套餐不支持。请更新密钥，或将其他索引器排在前面。",
           "description_etherscan": "{service} 未使用你自己的密钥运行，这可能会减慢查询。请添加密钥，或将其他索引器排在前面。",
           "description_helius": "没有 {service} 密钥时，Solana 交易查询会很慢。",
+          "description_opensea_rejected": "{service} 拒绝了你保存的密钥。请更新密钥以从 {service} 刷新价格。",
           "description_thegraph": "没有获得授权的 {service} 密钥，无法查询 {location} 数据。",
           "do_not_show_again": "不再显示",
           "get_key": "获取 API Key",
           "guide": "阅读指南",
           "suppress_confirm": {
-            "message": "将不再提示缺少 {service} 密钥。你可以在 设置 > 通用 > 外部服务设置 中重新启用。",
+            "message": "操作中心将不再提示 {service} API Key 缺失或被拒绝。你可以在设置 > 通用 > 外部服务设置中重新启用这些提示。",
             "title": "停止提示此密钥？"
           },
           "title": "{service} API Key",
@@ -3133,7 +3134,7 @@
     "opensea": {
       "description": "用于从 OpenSea 查询 NFT 信息和余额。",
       "hint": "输入你的 OpenSea API Key",
-      "title": "Opensea"
+      "title": "OpenSea"
     },
     "search": "搜索外部服务",
     "set": {
@@ -3425,10 +3426,10 @@
         "clear_all": "全部清除",
         "error": "更新已屏蔽服务出错",
         "label": "已屏蔽的服务",
-        "subtitle": "选择缺少 API Key 时操作中心不予提示的服务。",
+        "subtitle": "选择 API Key 缺失或被拒绝时操作中心不予提示的服务。",
         "success": "已屏蔽服务更新成功",
         "suppress_all": "全部屏蔽",
-        "title": "屏蔽缺少 API Key 的提示"
+        "title": "屏蔽 API Key 警告"
       },
       "title": "外部服务设置",
       "validation": {

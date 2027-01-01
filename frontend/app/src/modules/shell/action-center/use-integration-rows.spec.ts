@@ -150,6 +150,9 @@ describe('modules/shell/action-center/use-integration-rows', () => {
       const row = onlyRow();
 
       expect(row.description).toBe('action_center.rows.integrations.missing_api_key.description_opensea_rejected::OpenSea');
+      expect(row.urgency).toBe(ActionUrgency.DECISION);
+      expect(row.target).toEqual({ kind: 'route', to: { name: '/api-keys/external/', query: { service: 'opensea' } } });
+      expect(option(row, 'get-key').target).toEqual({ kind: 'external', url: externalLinks.openSeaApiKeyReference });
       expect(row.options.map(({ id }) => id)).toEqual(['get-key', 'do-not-show-again']);
 
       set(suppressedServices, ['opensea']);
