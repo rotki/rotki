@@ -113,6 +113,10 @@ const samples = new Map<string, readonly unknown[]>([
   ['historicalBalancesActivity', [undefined]],
   ['historyEventsExportActivity', [undefined]],
   ['historySyncActivity', [undefined]],
+  ['importTransactionActivity', [
+    { associatedAddress: address, blockchain: 'eth', txRef: '0x01' },
+    { associatedAddress: '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045', blockchain: 'eth', txRef: '0x01' },
+  ]],
   ['krakenStakingActivity', [undefined]],
   ['latestPricesActivity', [{ ignoreCache: false, selectedAssets: ['ETH', 'BTC'] }, { ignoreCache: true, selectedAssets: ['ETH', 'BTC'] }]],
   ['latestPricesRefreshActivity', [{ ignoreCache: false, selectedAssets: ['ETH', 'BTC'] }]],
