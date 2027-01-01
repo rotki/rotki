@@ -5,11 +5,13 @@ from unittest.mock import patch
 import pytest
 
 from rotkehlchen.assets.utils import get_or_create_evm_token
+from rotkehlchen.chain.aggregator import ChainsAggregator
 from rotkehlchen.chain.evm.manual_price_nfts import CIRCLES_HUB, GNOSIS_POAP, is_manual_price_nft
 from rotkehlchen.constants import ONE
 from rotkehlchen.constants.assets import A_USD
 from rotkehlchen.constants.prices import ZERO_PRICE
 from rotkehlchen.constants.timing import DAY_IN_SECONDS
+from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.price import HistoricalPriceBatch, PriceHistorian
 from rotkehlchen.history.types import HistoricalPrice, HistoricalPriceOracle
@@ -75,3 +77,31 @@ def test_manual_price_nfts(database: DBHandler, price_historian: PriceHistorian)
         current.assert_not_called()
         for query in history:
             query.assert_not_called()
+
+
+def test_cached_nft_balance_prices(database: DBHandler) -> None:
+    token = get_or_create_evm_token(
+        userdb=database, chain_id=ChainID.GNOSIS, evm_address=GNOSIS_POAP,
+        token_kind=TokenKind.ERC721, collectible_id='7', name='POAP', symbol='POAP', decimals=0,
+    )
+    assert GlobalDBHandler.add_single_historical_price(HistoricalPrice(
+        from_asset=token, to_asset=A_USD, timestamp=(ts := Timestamp(1700000000)),
+        source=HistoricalPriceOracle.DEFILLAMA, price=Price(ONE),
+    ))
+    assert ChainsAggregator.get_price_for_cached_balances(
+        asset=token, timestamp=ts, main_currency=A_USD, price_cache={},
+        manual_current_prices={}, only_cache=True,
+    ) == ZERO_PRICE
+
+    assert GlobalDBHandler.add_single_historical_price(HistoricalPrice(
+        from_asset=token, to_asset=A_USD, timestamp=Timestamp(ts + 1),
+        source=HistoricalPriceOracle.MANUAL, price=Price(FVal(2)),
+    ))
+    assert ChainsAggregator.get_price_for_cached_balances(
+        asset=token, timestamp=ts, main_currency=A_USD, price_cache={},
+        manual_current_prices={}, only_cache=True,
+    ) == 2
+    assert ChainsAggregator.get_price_for_cached_balances(
+        asset=token, timestamp=ts, main_currency=A_USD, price_cache={},
+        manual_current_prices={token.identifier: (A_USD, Price(ONE))}, only_cache=True,
+    ) == ONE

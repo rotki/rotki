@@ -5,6 +5,9 @@ import { z } from 'zod';
 import { CollectionCommonFields } from '@/modules/core/common/collection';
 import { PriceOracle, PriceOracleEnum } from '@/modules/settings/types/price-oracle';
 
+/** A settled zero for an asset that only has a price when the user sets one. */
+export const DEFAULT_PRICE_SOURCE = 'default';
+
 const AssetPriceInput = z.tuple([NumericString, z.number()]);
 
 export const AssetPrice = z.object({
@@ -30,7 +33,7 @@ export type AssetPrices = z.infer<typeof AssetPrices>;
 
 export const AssetPriceResponse = z.object({
   assets: z.record(z.string(), AssetPriceInput),
-  oracles: z.partialRecord(PriceOracleEnum.or(z.literal('default')), z.number()),
+  oracles: z.partialRecord(PriceOracleEnum.or(z.literal(DEFAULT_PRICE_SOURCE)), z.number()),
   targetAsset: z.string(),
 }).transform((response) => {
   const mappedAssets: AssetPrices = {};

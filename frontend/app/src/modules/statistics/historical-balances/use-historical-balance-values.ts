@@ -3,6 +3,7 @@ import type { HistoricalAssetGroup } from '@/modules/statistics/historical-balan
 import { watchImmediate } from '@vueuse/core';
 import { get, set } from '@vueuse/shared';
 import { computed, type ComputedRef, type MaybeRefOrGetter, shallowRef, toValue, watch } from 'vue';
+import { DEFAULT_PRICE_SOURCE } from '@/modules/assets/prices/price-types';
 import { useHistoricPriceCache } from '@/modules/assets/prices/use-historic-price-cache';
 import { usePriceUtils } from '@/modules/assets/prices/use-price-utils';
 import { useAssetInfoCache } from '@/modules/assets/use-asset-info-cache';
@@ -61,7 +62,7 @@ export function useHistoricalBalanceValues(
   const released = shallowRef<ReadonlySet<string>>(new Set());
 
   const { createKey, getHistoricPrice, getIsPending } = useHistoricPriceCache();
-  const { getAssetPrice, hasCachedPrice, isPricePending } = usePriceUtils();
+  const { getAssetPrice, getAssetPriceOracle, hasCachedPrice, isPricePending } = usePriceUtils();
   const { getAssetInfo } = useAssetInfoRetrieval();
   const { isPending: isAssetInfoPending } = useAssetInfoCache();
 
@@ -83,7 +84,7 @@ export function useHistoricalBalanceValues(
 
   function latestPriceRow(group: HistoricalAssetGroup): HistoricalAssetRow {
     const price = getAssetPrice(group.asset);
-    if (!price?.isGreaterThan(0))
+    if (!price || (price.isZero() && getAssetPriceOracle(group.asset) !== DEFAULT_PRICE_SOURCE))
       return { ...group, price: undefined, priceStatus: PriceStatus.MISSING, value: undefined };
     return { ...group, price, priceStatus: PriceStatus.PRICED, value: group.amount.times(price) };
   }

@@ -2,6 +2,7 @@ import type { BigNumber } from '@rotki/common';
 import { get } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
 import { computed, type ComputedRef, type MaybeRefOrGetter, toValue } from 'vue';
+import { DEFAULT_PRICE_SOURCE } from '@/modules/assets/prices/price-types';
 import { useBalancePricesStore } from '@/modules/balances/use-balance-prices-store';
 import { PriceOracle } from '@/modules/settings/types/price-oracle';
 
@@ -86,11 +87,7 @@ export function usePriceUtils(): UsePriceUtilsReturn {
    * (`price-utils.ts`); without one it falls back to the values the backend attached to whichever
    * chains have reported so far, which is a fraction of the amount shown beside it.
    *
-   * A price reads zero-ish in three different situations and only one of them is an answer:
-   * absent or negative means nothing has been fetched; a plain zero means a refresh is coming,
-   * since `usePriceRefresh` queues exactly the assets with no cached price; a zero carrying
-   * `priceMissing` means every oracle was asked and none could price it, which is knowledge and
-   * renders as "unknown" rather than as a wait.
+   * Both a missing quote and a default zero are settled. Other zeroes await a refresh.
    */
   function isPricePending(asset: string): boolean {
     const price = get(prices)[asset];
@@ -100,7 +97,7 @@ export function usePriceUtils(): UsePriceUtilsReturn {
     if (price.value.isNegative())
       return true;
 
-    return price.value.isZero() && price.priceMissing !== true;
+    return price.value.isZero() && price.priceMissing !== true && price.oracle !== DEFAULT_PRICE_SOURCE;
   }
 
   return {

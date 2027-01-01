@@ -1,10 +1,12 @@
-import type { AssetPrices } from '@/modules/assets/prices/price-types';
 import { bigNumberify, Blockchain } from '@rotki/common';
+import { createTestBalance } from '@test/utils/create-data';
 import { get, set } from '@vueuse/shared';
 import { cloneDeep } from 'es-toolkit';
 import { createPinia, setActivePinia, storeToRefs } from 'pinia';
 import { beforeEach, describe, expect, it } from 'vitest';
+import { AssetPriceResponse, type AssetPrices } from '@/modules/assets/prices/price-types';
 import { useAssetsStore } from '@/modules/assets/use-assets-store';
+import { useBlockchainTotalSummary } from '@/modules/balances/blockchain/use-blockchain-total-summary';
 import { useBalancePricesStore } from '@/modules/balances/use-balance-prices-store';
 import { useBalancesStore } from '@/modules/balances/use-balances-store';
 import { useSettingsRepo } from '@/modules/settings/settings-repo';
@@ -40,6 +42,40 @@ describe('useBalancesStore', () => {
 
     expect(Object.keys(get(visibleBalances).eth['0xacc'].assets)).toEqual(['eip155:1/erc721:0xC/3']);
     expect(Object.keys(get(balances).eth['0xacc'].assets)).toHaveLength(3);
+  });
+
+  it('should settle the Gnosis total at the remaining holdings after removing a manual POAP price', () => {
+    const poap = 'eip155:100/erc721:0x22C1f6050E56d2876009903609a2cC3fEf83B415/7';
+    const { prices } = storeToRefs(useBalancePricesStore());
+    const { blockchainTotals } = useBlockchainTotalSummary();
+    store.updateBalances(Blockchain.GNOSIS, {
+      perAccount: {
+        gnosis: {
+          '0xacc': {
+            assets: {
+              [poap]: { address: createTestBalance(1, 0) },
+              XDAI: { address: createTestBalance(10, 10) },
+            },
+            liabilities: {},
+          },
+        },
+      },
+      totals: { assets: {}, liabilities: {} },
+    });
+
+    function applyPrice(price: string, oracle: number): void {
+      set(prices, AssetPriceResponse.parse({
+        assets: { [poap]: [price, oracle], XDAI: ['1', 1] },
+        oracles: { coingecko: 1, default: 12, manualcurrent: 4 },
+        targetAsset: 'USD',
+      }));
+      store.updatePrices(prices);
+    }
+
+    applyPrice('42', 4);
+    expect(get(blockchainTotals)).toEqual([{ chain: 'gnosis', loading: false, value: bigNumberify(52) }]);
+    applyPrice('0', 12);
+    expect(get(blockchainTotals)).toEqual([{ chain: 'gnosis', loading: false, value: bigNumberify(10) }]);
   });
 
   it('should update the balance prices and value', () => {

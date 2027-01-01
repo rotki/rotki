@@ -69,6 +69,7 @@ from rotkehlchen.chain.evm.decoding.hop.balances import HopBalances
 from rotkehlchen.chain.evm.decoding.morpho_blue.balances import MorphoBlueBalances
 from rotkehlchen.chain.evm.decoding.woo_fi.balances import WoofiBalances
 from rotkehlchen.chain.evm.liquidity_positions import is_liquidity_position
+from rotkehlchen.chain.evm.manual_price_nfts import is_manual_price_nft
 from rotkehlchen.chain.evm.nft_prices import find_nft_token_prices
 from rotkehlchen.chain.evm.types import EvmIndexer
 from rotkehlchen.chain.gnosis.modules.giveth.balances import GivethBalances as GivethGnosisBalances
@@ -111,6 +112,7 @@ from rotkehlchen.externalapis.etherscan_like import HasChainActivity
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
 from rotkehlchen.history.deserialization import deserialize_price
+from rotkehlchen.history.types import HistoricalPriceOracle
 from rotkehlchen.inquirer import Inquirer
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.oracles.structures import CurrentPriceOracle
@@ -722,6 +724,7 @@ class ChainsAggregator(CacheableMixIn, LockableQueryMixIn):
             to_asset=main_currency,
             timestamp=timestamp,
             max_seconds_distance=HOUR_IN_SECONDS,
+            sources=(HistoricalPriceOracle.MANUAL,) if is_manual_price_nft(asset.identifier) else None,  # noqa: E501
         )) is not None:
             price = FVal(price_entry.price)
         else:

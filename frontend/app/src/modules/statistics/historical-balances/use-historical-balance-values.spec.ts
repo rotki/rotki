@@ -14,7 +14,7 @@ const { getHistoricPrice, infoPending, infos, latestPrices, pricePending, prices
     getHistoricPrice: vi.fn<(asset: string, timestamp: number) => BigNumber>(),
     infoPending: reactive(new Set<string>()),
     infos: reactive(new Map<string, InfoStub>()),
-    latestPrices: reactive(new Map<string, { priceMissing?: boolean; value: BigNumber }>()),
+    latestPrices: reactive(new Map<string, { oracle?: string; priceMissing?: boolean; value: BigNumber }>()),
     pricePending: reactive(new Set<string>()),
     prices: reactive(new Map<string, string>()),
   };
@@ -30,12 +30,13 @@ vi.mock('@/modules/assets/prices/use-historic-price-cache', () => ({
 vi.mock('@/modules/assets/prices/use-price-utils', () => ({
   usePriceUtils: (): Record<string, unknown> => ({
     getAssetPrice: (asset: string): BigNumber | undefined => latestPrices.get(asset)?.value,
+    getAssetPriceOracle: (asset: string): string => latestPrices.get(asset)?.oracle ?? '',
     hasCachedPrice: (asset: string): boolean => latestPrices.has(asset),
     isPricePending: (asset: string): boolean => {
       const entry = latestPrices.get(asset);
       if (!entry || entry.value.isNegative())
         return true;
-      return entry.value.isZero() && entry.priceMissing !== true;
+      return entry.value.isZero() && entry.priceMissing !== true && entry.oracle !== 'default';
     },
   }),
 }));
@@ -165,6 +166,15 @@ describe('useHistoricalBalanceValues', () => {
     expect(getHistoricPrice).not.toHaveBeenCalledWith('ETH', expect.any(Number));
     expect(getHistoricPrice).not.toHaveBeenCalledWith('SPAMMY', expect.any(Number));
     expect(getHistoricPrice).toHaveBeenCalledWith('BTC', 100);
+  });
+
+  it('should count a default zero as priced on Today without a historical lookup', async () => {
+    latestPrices.set('POAP', { oracle: 'default', value: bigNumberify(0) });
+    const values = create([known('POAP')], true);
+    await nextTick();
+
+    expect(get(values.rows)[0]).toMatchObject({ priceStatus: PriceStatus.PRICED, value: bigNumberify(0) });
+    expect(getHistoricPrice).not.toHaveBeenCalled();
   });
 
   it('should count an asset whose price settled empty as missing, not pending', async () => {
