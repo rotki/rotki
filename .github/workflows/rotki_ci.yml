@@ -641,20 +641,23 @@ jobs:
 
   done:
     name: 'Success check'
-    if: ${{ always() }}
+    # A skipped required check permits merging. Only failures and coverage reports need a runner.
+    if: >-
+      always() && (
+        contains(needs.*.result, 'failure') ||
+        (!cancelled() && github.event_name == 'pull_request' &&
+          (needs.unittest-frontend.result != 'skipped' || needs.test-e2e.result != 'skipped'))
+      )
     needs: [ 'check-changes', 'lint-frontend', 'check-backend-mapping-keys', 'unittest-frontend', 'docs', 'lint-colibri', 'lint-starling', 'test-starling-windows', 'lint-backend', 'mypy', 'test-backend', 'test-e2e' ]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     permissions:
       id-token: write  # authenticate the Codecov notification with OIDC
     steps:
       - name: Check if any task failed
+        if: ${{ always() && contains(needs.*.result, 'failure') }}
         run: |
-          if echo "${RESULT}" | jq -e '.[] | select(. == "failure")' > /dev/null 2>&1; then
-              echo "::error::At least one required task failed"
-              exit 1
-          fi
-        env:
-          RESULT: ${{ toJSON(needs.*.result) }}
+          echo "::error::At least one required task failed"
+          exit 1
 
       # .codecov.yml sets manual_trigger, so the PR comment waits for this call instead of
       # appearing after the first upload and rewriting itself as the rest land.
