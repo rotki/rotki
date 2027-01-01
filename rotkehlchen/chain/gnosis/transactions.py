@@ -125,7 +125,9 @@ class GnosisTransactions(EvmTransactions):
                 log_iteration_cb_arguments=progress,
             )
         except (RemoteError, DeserializationError) as e:
-            log.error(f'Failed to query Gnosis bridge logs from {from_ts} for {addresses}: {e}')
+            log.error(
+                'Failed to query Gnosis bridge logs from %s for %s: %s', from_ts, addresses, e,
+            )
         finally:
             DEGRADED_INDEXERS.reset(token)
             if progress.pending_block is not None:
@@ -145,7 +147,9 @@ class GnosisTransactions(EvmTransactions):
                 full_transactions=False,
             )
         except (KeyError, RemoteError, DeserializationError) as e:
-            log.error(f'Failed to query Gnosis bridge block {last_block} for {addresses}: {e}')
+            log.error(
+                'Failed to query Gnosis bridge block %s for %s: %s', last_block, addresses, e,
+            )
             return
 
         if query_end is not None:
