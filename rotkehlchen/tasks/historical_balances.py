@@ -236,9 +236,7 @@ buckets with the HyperEVM ones of the same address.
 """
 
 METRICS_BATCH_SIZE: Final = 500
-# How many events to process before voluntarily releasing the GIL, so concurrent
-# DB readers (e.g. the history page) interleave instead of waiting out the switch
-# interval per row while this pure-Python loop runs.
+# Give DB readers a chance to run when they share a CPU with event processing.
 MIN_EVENTS_PROCESSED_TO_SLEEP: Final = 25
 
 
@@ -1307,7 +1305,7 @@ def process_historical_balances(
                     applied_at_tie = 0
 
             if idx % MIN_EVENTS_PROCESSED_TO_SLEEP == 0:
-                time.sleep(0)  # release the GIL so concurrent DB readers interleave
+                time.sleep(0)
 
             if idx % send_ws_every == 0:
                 msg_aggregator.add_message(
@@ -1330,7 +1328,6 @@ def process_historical_balances(
                     return False
                 first_batch_written, metrics_batch = True, []
                 checkpoint()  # cancellation checkpoint of the balance processing loop
-                time.sleep(0)
 
         apply_forks(ASSET_FORKS[-1].timestamp)
         if (len(metrics_batch) != 0 or not first_batch_written) and not _flush_metrics_batch(
