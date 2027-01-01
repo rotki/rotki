@@ -209,6 +209,7 @@ class MessagesAggregator:
         # Messages are added from any worker thread and drained by the api or at logout
         self._lock = threading.Lock()
         self._seq = 0
+        self._generation = 0
         self._events: deque[HeldMessage] = deque()
         self._states: OrderedDict[str, HeldMessage] = OrderedDict()
         self._reports: OrderedDict[str, HeldMessage] = OrderedDict()
@@ -257,7 +258,12 @@ class MessagesAggregator:
         from rotkehlchen.serialization.serialize import process_result
         return process_result({'type': message_type, 'data': data})
 
-    def _hold(self, envelope: dict[str, Any], delivery: Delivery) -> None:
+    def _hold(
+            self,
+            envelope: dict[str, Any],
+            delivery: Delivery,
+            generation: int | None = None,
+    ) -> None:
         """Keep a message no client received, as its delivery policy says.
 
         A full store drops its oldest entry, so one kind of message can only ever crowd out
@@ -280,6 +286,10 @@ class MessagesAggregator:
         now = ts_now()
         dropped: HeldMessage | None = None
         with self._lock:
+            # A socket may outlive logout. Check under the same lock as clear() so
+            # old broadcasts cannot repopulate the next session's polling queue.
+            if generation is not None and generation != self._generation:
+                return
             self._seq += 1
             if delivery.policy == DeliveryPolicy.EVENT:
                 self._events.append(HeldMessage(
@@ -365,9 +375,14 @@ class MessagesAggregator:
             self,
             message_type: WSMessageType,
             data: dict[str, Any] | list[Any],
+            generation: int,
     ) -> None:
         if (delivery := delivery_of(message_type, data)).policy != DeliveryPolicy.LIVE:
-            self._hold(envelope=self._envelope(message_type, data), delivery=delivery)
+            self._hold(
+                envelope=self._envelope(message_type, data),
+                delivery=delivery,
+                generation=generation,
+            )
 
     def _drain_locked(self, select: Callable[[HeldMessage], bool]) -> list[HeldMessage]:
         """Remove the held messages `select` picks, in the order they were last sent.
@@ -423,18 +438,22 @@ class MessagesAggregator:
             data: dict[str, Any] | list[Any],
     ) -> None:
         """Send a websocket message, or hold it for the next client if none receives it."""
+        generation = self._generation
         if self.rotki_notifier is None:
-            self._hold_message(message_type=message_type, data=data)
+            self._hold_message(message_type=message_type, data=data, generation=generation)
             return
 
         self.rotki_notifier.broadcast(
             message_type=message_type,
             to_send_data=data,
             failure_callback=self._hold_message,
-            failure_callback_args={'message_type': message_type, 'data': data},
+            generation=generation,
+            failure_callback_args={
+                'message_type': message_type, 'data': data, 'generation': generation,
+            },
         )
 
-    def requeue_undelivered(self, raw_message: str) -> None:
+    def requeue_undelivered(self, raw_message: str, generation: int | None = None) -> None:
         """Hold a message that was queued to a websocket client which disconnected before
         receiving it, as if its send had failed outright."""
         try:
@@ -445,7 +464,7 @@ class MessagesAggregator:
             return
 
         if (delivery := delivery_of(message_type, message['data'])).policy != DeliveryPolicy.LIVE:
-            self._hold(envelope=message, delivery=delivery)
+            self._hold(envelope=message, delivery=delivery, generation=generation)
 
     def consume_held(self) -> tuple[list[dict[str, Any]], int]:
         """Drain every held message for a client, with how many were dropped for room.
@@ -462,6 +481,7 @@ class MessagesAggregator:
     def clear(self) -> None:
         """Drop every held message, so none leaks into the next user's session."""
         with self._lock:
+            self._generation += 1
             self._drain_locked(lambda _: True)
             self._dropped = 0
 
