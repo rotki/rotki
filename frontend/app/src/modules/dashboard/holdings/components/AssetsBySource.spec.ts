@@ -1,14 +1,15 @@
 import { bigNumberify, Zero } from '@rotki/common';
 import { mount, type VueWrapper } from '@vue/test-utils';
 import { get, set } from '@vueuse/shared';
+import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { computed, nextTick, ref } from 'vue';
+import { useBalanceRefreshState } from '@/modules/balances/use-balance-refresh-state';
 import AssetsBySource from '@/modules/dashboard/holdings/components/AssetsBySource.vue';
 import { type SourceContribution, SourceKind } from '@/modules/dashboard/holdings/core/holdings-types';
 import { summarizeSources } from '@/modules/dashboard/holdings/core/source-summary';
 import '@test/i18n';
 
-const netWorthLoading = ref<boolean>(true);
 const contributions = ref<SourceContribution[]>([]);
 const tracksNothing = ref<boolean>(false);
 
@@ -17,10 +18,6 @@ vi.mock('@/modules/accounts/use-tracked-accounts-row', () => ({
     raised: computed<boolean>(() => get(tracksNothing)),
     row: computed(() => ({ id: 'no-tracked-accounts' })),
   }),
-}));
-
-vi.mock('@/modules/dashboard/use-net-worth-loading', () => ({
-  useNetWorthLoading: vi.fn(() => computed<boolean>(() => get(netWorthLoading))),
 }));
 
 vi.mock('@/modules/dashboard/holdings/use-dashboard-holdings', () => ({
@@ -48,9 +45,41 @@ function createWrapper(): VueWrapper<InstanceType<typeof AssetsBySource>> {
 
 describe('assetsBySource', () => {
   beforeEach(() => {
-    set(netWorthLoading, true);
+    setActivePinia(createPinia());
     set(contributions, []);
     set(tracksNothing, false);
+  });
+
+  it('should keep cached amounts partial until uncached chains settle', async () => {
+    const state = useBalanceRefreshState();
+    set(contributions, [{ chain: 'eth', kind: SourceKind.BLOCKCHAIN, loading: false, value: bigNumberify(50) }]);
+    const wrapper = createWrapper();
+    state.settleCachedLoad(true);
+    await nextTick();
+
+    expect(wrapper.find('fiat-display-stub').exists()).toBe(true);
+    expect(wrapper.get('[data-testid=dashboard-source-partial]').text()).toBe('dashboard.holdings.partial');
+    expect(wrapper.find('percentage-display-stub').exists()).toBe(false);
+    expect(wrapper.find('[data-testid=source-bar]').exists()).toBe(false);
+
+    set(contributions, [...get(contributions), { chain: 'btc', kind: SourceKind.BLOCKCHAIN, loading: false, value: bigNumberify(100) }]);
+    state.settleFirstLoad();
+    await nextTick();
+
+    expect(wrapper.find('[data-testid=dashboard-source-partial]').exists()).toBe(false);
+    expect(wrapper.find('percentage-display-stub').exists()).toBe(true);
+    expect(wrapper.find('[data-testid=source-bar]').exists()).toBe(true);
+  });
+
+  it('should show known sources before the total without premature percentages or add actions', () => {
+    set(contributions, [{ kind: SourceKind.MANUAL, loading: false, location: 'external', value: bigNumberify(50) }]);
+    const wrapper = createWrapper();
+
+    expect(wrapper.get('[data-testid=dashboard-source-legend-row]').attributes('data-kind')).toBe('manual');
+    expect(wrapper.find('fiat-display-stub').exists()).toBe(true);
+    expect(wrapper.find('percentage-display-stub').exists()).toBe(false);
+    expect(wrapper.find('[data-testid=add-source-menu]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid=source-bar]').exists()).toBe(false);
   });
 
   it('should hold a skeleton, not the empty state, until the net worth has loaded', () => {
@@ -61,7 +90,7 @@ describe('assetsBySource', () => {
   });
 
   it('should render the tracked accounts row in place of the legend when nothing is added', async () => {
-    set(netWorthLoading, false);
+    useBalanceRefreshState().settleFirstLoad();
     set(tracksNothing, true);
     const wrapper = createWrapper();
     await nextTick();
@@ -72,7 +101,7 @@ describe('assetsBySource', () => {
   });
 
   it('should keep the legend, not the getting-started row, when a source is added but holds nothing', async () => {
-    set(netWorthLoading, false);
+    useBalanceRefreshState().settleFirstLoad();
     set(contributions, [{ kind: SourceKind.EXCHANGE, loading: false, location: 'kraken', value: Zero }]);
     const wrapper = createWrapper();
     await nextTick();
@@ -82,7 +111,7 @@ describe('assetsBySource', () => {
   });
 
   it('should drop the row for the legend once a source is added', async () => {
-    set(netWorthLoading, false);
+    useBalanceRefreshState().settleFirstLoad();
     set(tracksNothing, true);
     const wrapper = createWrapper();
     await nextTick();
@@ -98,7 +127,7 @@ describe('assetsBySource', () => {
   });
 
   it('should hold the bar back until every source is priced, since its shares are partial until then', async () => {
-    set(netWorthLoading, false);
+    useBalanceRefreshState().settleFirstLoad();
     set(contributions, [
       { chain: 'btc', kind: SourceKind.BLOCKCHAIN, loading: true, value: Zero },
       { kind: SourceKind.MANUAL, loading: false, location: 'external', value: bigNumberify(50) },

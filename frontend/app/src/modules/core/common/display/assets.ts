@@ -244,7 +244,7 @@ export function getSortItems<T extends AssetBalance>(getInfo: (identifier: strin
 
       const aElement = a[sortByElement];
       const bElement = b[sortByElement];
-      return (sortByDesc ? bElement.minus(aElement) : aElement.minus(bElement)).toNumber();
+      return (sortByDesc ? bElement.comparedTo(aElement) : aElement.comparedTo(bElement)) ?? 0;
     });
   };
 }

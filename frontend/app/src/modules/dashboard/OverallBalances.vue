@@ -41,9 +41,8 @@ const provisional = computed<boolean>(() => !refreshState.firstLoadSettled);
  * Whether the delta and the chart have a total worth drawing.
  *
  * @remarks
- * Wider than the header's own latch, which waits for the first load only. A delta computed from a
- * half-loaded total is a number that is wrong while it moves, so these two wait for every load. The
- * latch is what carries them through the first frames, before any balance activity is submitted.
+ * A refresh can temporarily leave the portfolio incomplete. Keep the delta muted and the live
+ * point off the chart until it settles. Saved snapshots remain available throughout.
  */
 const isBusy = computed<boolean>(() => get(loadingNetWorth) || get(provisional) || get(isLoading));
 
@@ -62,8 +61,12 @@ async function retryNetValue(): Promise<void> {
 }
 
 const { balanceDelta, modelZoomRange, percentage, setTimeframe, startingDate, timeframe, timeframeData, visibleTimeframes } = useNetValueTimeframe({
+  livePending: isBusy,
   onTimeframeChange: () => get(netWorthChart)?.resetZoom(),
 });
+
+/** Keep saved points interactive while the appended live balance is still incomplete. */
+const showSnapshots = computed<boolean>(() => get(isBusy) && get(timeframeData).snapshotCount > 0);
 
 /** Some snapshots are converted at a stand-in rate while their own day's rate is not known yet. */
 const hasEstimates = computed<boolean>(() => !get(isHistory) && get(timeframeData).estimated?.some(Boolean) === true);
@@ -110,7 +113,22 @@ const hasEstimates = computed<boolean>(() => !get(isHistory) && get(timeframeDat
             :chart-data="timeframeData"
           />
           <div
-            v-if="isBusy"
+            v-if="showSnapshots && !statisticsStore.netValueError"
+            class="pointer-events-none absolute top-1 end-2 flex items-center gap-1 bg-rui-surface/90 px-2 py-1 rounded text-xs text-rui-text-secondary"
+            data-testid="net-value-updating"
+            role="status"
+          >
+            <RuiProgress
+              circular
+              variant="indeterminate"
+              color="primary"
+              size="14"
+              thickness="2"
+            />
+            {{ t('overall_balances.loading') }}
+          </div>
+          <div
+            v-else-if="isBusy && !showSnapshots"
             class="absolute top-0 h-full w-full flex flex-col gap-3 items-center justify-center text-caption text-rui-text-secondary bg-rui-surface/80 dark:bg-rui-surface/90 z-6"
           >
             <RuiProgress

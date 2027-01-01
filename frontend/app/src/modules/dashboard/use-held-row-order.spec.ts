@@ -43,6 +43,15 @@ describe('useHeldRowOrder', () => {
     expect(order()).toEqual(['B', 'A']);
   });
 
+  it('should keep every row in live order within a repeated asset key during a hold', async () => {
+    const rows = ref<Row[]>([row('A', 10), row('B', 5)]);
+    const held = useHeldRowOrder({ holding: true, key: item => item.asset, resortOn: [], rows });
+
+    set(rows, [row('B', 50), row('A', 30), row('A', 10)]);
+    await nextTick();
+    expect(get(held)).toEqual([row('A', 30), row('A', 10), row('B', 50)]);
+  });
+
   it('should re-sort once when the hold ends', async () => {
     const { holding, order, rows } = setup([row('A', 1), row('B', 2)], true);
     set(rows, [row('A', 3), row('B', 2)]);

@@ -1,7 +1,7 @@
 import { startPromise } from '@shared/utils';
 import { get } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
-import { onScopeDispose } from 'vue';
+import { onScopeDispose, watch } from 'vue';
 import { useMainStore } from '@/modules/core/common/use-main-store';
 import { useTaskMonitor } from '@/modules/core/tasks/use-task-monitor';
 import { useTaskStore } from '@/modules/core/tasks/use-task-store';
@@ -51,10 +51,11 @@ interface UseTaskPollingSchedulerReturn {
  */
 export function useTaskPollingScheduler(): UseTaskPollingSchedulerReturn {
   const { monitor } = useTaskMonitor();
-  const { hasRunningTasks, hasUnknownTasks, tasks } = storeToRefs(useTaskStore());
+  const { hasRunningTasks, hasUnknownTasks, taskById } = storeToRefs(useTaskStore());
   const { connected } = storeToRefs(useMainStore());
 
   let timeoutId: NodeJS.Timeout | undefined;
+  let scheduledAt = 0;
   let running = false;
   let activeDelay = ACTIVE_POLLING_MS;
   let lastSeen = '';
@@ -64,7 +65,7 @@ export function useTaskPollingScheduler(): UseTaskPollingSchedulerReturn {
    * finishing resets the pace: either is a sign that more is about to happen.
    */
   function outstanding(): string {
-    return Object.keys(get(tasks)).join(',');
+    return Object.keys(get(taskById)).join(',');
   }
 
   function nextDelay(): number {
@@ -86,14 +87,16 @@ export function useTaskPollingScheduler(): UseTaskPollingSchedulerReturn {
     return activeDelay;
   }
 
-  function schedule(): void {
+  function schedule(delay = nextDelay()): void {
     if (!running)
       return;
 
-    timeoutId = setTimeout(() => startPromise(tick()), nextDelay());
+    scheduledAt = Date.now() + delay;
+    timeoutId = setTimeout(() => startPromise(tick()), delay);
   }
 
   async function tick(): Promise<void> {
+    timeoutId = undefined;
     try {
       if (get(connected))
         await monitor();
@@ -122,6 +125,17 @@ export function useTaskPollingScheduler(): UseTaskPollingSchedulerReturn {
       timeoutId = undefined;
     }
   }
+
+  /** Bring a sleeping poll forward for new work. A running pass schedules its own successor. */
+  watch(taskById, (current, previous) => {
+    if (timeoutId === undefined || scheduledAt <= Date.now() + ACTIVE_POLLING_MS)
+      return;
+
+    if (Object.keys(current).some(id => !(id in previous))) {
+      clearTimeout(timeoutId);
+      schedule(ACTIVE_POLLING_MS);
+    }
+  });
 
   onScopeDispose(stop);
 

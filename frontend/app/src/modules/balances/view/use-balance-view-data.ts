@@ -67,23 +67,25 @@ export function useBalanceViewData(isHistory: ComputedRef<boolean> = useIsHistor
   const { nftValue, totalNetWorth } = storeToRefs(useStatisticsStore());
   const nftsInNetValue = useSetting('nftsInNetValue');
 
+  const liveBalances = computed<AssetBalanceWithPriceAndChains[]>(() => getBalances());
   const historyBalances = computed<AssetBalanceWithPriceAndChains[]>(() => history.getBalances());
+  const liveLiabilities = computed<AssetBalanceWithPriceAndChains[]>(() => getLiabilities());
   const historyLiabilities = computed<AssetBalanceWithPriceAndChains[]>(() => history.getLiabilities());
 
   function viewRows(
     live: AssetBalanceWithPriceAndChains[],
-    derived: readonly AssetBalanceWithPriceAndChains[],
+    derived: ComputedRef<AssetBalanceWithPriceAndChains[]>,
   ): AssetBalanceWithPriceAndChains[] {
     if (!get(hasData))
       return live;
-    return get(isHistory) ? withMissingAssets(derived, live) : withMissingAssets(live, derived);
+    return get(isHistory) ? withMissingAssets(get(derived), live) : withMissingAssets(live, get(derived));
   }
 
   /** Live rows; once history has data, each view also lists at zero what only the other holds. */
-  const balances = computed<AssetBalanceWithPriceAndChains[]>(() => viewRows(getBalances(), get(historyBalances)));
+  const balances = computed<AssetBalanceWithPriceAndChains[]>(() => viewRows(get(liveBalances), historyBalances));
 
   /** Live and history liabilities, keeping zero rows for liabilities held only in the other view. */
-  const liabilities = computed<AssetBalanceWithPriceAndChains[]>(() => viewRows(getLiabilities(), get(historyLiabilities)));
+  const liabilities = computed<AssetBalanceWithPriceAndChains[]>(() => viewRows(get(liveLiabilities), historyLiabilities));
 
   const historyNetWorth = computed<BigNumber>(() => sumValues(get(historyBalances).filter(({ asset }) => !isCollectible(asset)))
     .plus(get(nftsInNetValue) ? get(nftValue) : Zero)
@@ -94,10 +96,10 @@ export function useBalanceViewData(isHistory: ComputedRef<boolean> = useIsHistor
   const manualNetValue = computed<BigNumber>(() => history.getManualNetValue());
 
   const comparisons = computed<Map<string, AssetComparison>>(() =>
-    compareByAsset(get(historyBalances), getBalances(), history.getManualBalances()));
+    compareByAsset(get(historyBalances), get(liveBalances), history.getManualBalances()));
 
   const liabilityComparisons = computed<Map<string, AssetComparison>>(() =>
-    compareByAsset(get(historyLiabilities), getLiabilities(), history.getManualLiabilities()));
+    compareByAsset(get(historyLiabilities), get(liveLiabilities), history.getManualLiabilities()));
 
   function getAssetPriceInfo(identifier: string, groupCollection = false): AssetPriceInfo {
     return get(isHistory)
@@ -128,7 +130,7 @@ export function useBalanceViewData(isHistory: ComputedRef<boolean> = useIsHistor
     getAssetPriceInfo,
     isHistory,
     liabilities,
-    liabilitiesHeld: computed<boolean>(() => getLiabilities().length > 0 || (get(hasData) && get(historyLiabilities).length > 0)),
+    liabilitiesHeld: computed<boolean>(() => get(liveLiabilities).length > 0 || (get(hasData) && get(historyLiabilities).length > 0)),
     liabilityComparisons,
     manualNetValue,
     netWorth,

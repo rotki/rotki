@@ -6,8 +6,8 @@ import { useBalanceRefreshState } from '@/modules/balances/use-balance-refresh-s
 /**
  * Whether the dashboard header has nothing to put in the net worth yet.
  *
- * The source legend, the location tiles and the asset tables read it too: they break the same
- * total down, so they wait for it rather than showing parts of a number that is still a skeleton.
+ * The legend and location tiles can already show individual holdings. Their percentages wait
+ * for the total, and the asset table holds its row order while balances arrive.
  *
  * The net worth is a sum, so it is zero until balances land and then climbs as each source arrives.
  * Neither end of that is worth showing: a large "0.00" reads as a real balance, and a total that

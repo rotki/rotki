@@ -130,6 +130,20 @@ describe('overallBalances', () => {
     expect(wrapper.text()).not.toContain('balance_view.chart_live');
   });
 
+  it('should show saved snapshots while the live point is incomplete', async () => {
+    useBalanceRefreshState().reset();
+    state.chart = { data: [100, 200, 0].map(value => bigNumberify(value)), snapshotCount: 2, times: [1, 2, 3] };
+    wrapper = createWrapper();
+
+    const chart = wrapper.getComponent({ name: 'NetWorthChart' });
+    expect(chart.props('chartData').missingValues).toEqual([false, false, true]);
+    expect(wrapper.find('[data-testid=net-value-updating]').exists()).toBe(true);
+    useBalanceRefreshState().settleFirstLoad();
+    await nextTick();
+    expect(chart.props('chartData').missingValues).toBeUndefined();
+    expect(wrapper.find('[data-testid=net-value-updating]').exists()).toBe(false);
+  });
+
   it('should show a skeleton instead of a zero while the first balances load', () => {
     state.loading = true;
     state.netWorthLoading = true;

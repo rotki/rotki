@@ -4,9 +4,6 @@ import type {
   ProtocolBalanceEntries,
 } from '@/modules/balances/aggregation/core/aggregation-types';
 import { type AssetBalanceWithPriceAndChains, Zero } from '@rotki/common';
-import { pipe } from 'plainfp';
-import { groupBy } from 'plainfp/arrays';
-import { fromNullable, match } from 'plainfp/option';
 import { addBalanceEntry } from '@/modules/balances/aggregation/core/balance-entry';
 import {
   type AssetHolding,
@@ -17,17 +14,6 @@ import {
   standaloneRow,
   toHolding,
 } from '@/modules/balances/aggregation/core/rows';
-
-interface Member {
-  readonly holding: AssetHolding;
-  readonly collectionId: string | undefined;
-}
-
-type CollectionMember = Member & { readonly collectionId: string };
-
-function isInCollection(member: Member): member is CollectionMember {
-  return !!member.collectionId;
-}
 
 function chainOf(identifier: string): string {
   return identifier.slice(0, Math.max(0, identifier.indexOf('/')));
@@ -75,47 +61,50 @@ function collapse(main: AssetHolding, holdings: readonly AssetHolding[]): AssetB
 }
 
 /**
- * The rows for one collection: a single row headed by its main asset, or each member on its own
- * when the main asset is not known.
+ * One row per asset, with the members of each collection folded into a single row.
  *
  * @remarks
- * The main asset may hold no balance, in which case it is added empty to head the group.
+ * A sibling can identify the main asset before its own mapping arrives. In that case the
+ * collection must take the main holding out of the standalone rows to avoid a second header
+ * with the same asset identifier.
  */
-function collectionRows(
-  collectionId: string,
-  holdings: readonly AssetHolding[],
-  context: Pick<AggregationContext, 'mainAssetOf' | 'priceOf'>,
-): AssetBalanceWithPriceAndChains[] {
-  return pipe(
-    fromNullable(context.mainAssetOf(collectionId)),
-    match({
-      none: () => holdings.map(standaloneRow),
-      some: (mainAsset) => {
-        const held = holdings.find(holding => holding.asset === mainAsset);
-        const main = held ?? emptyHolding(mainAsset, context);
-        const members = held ? holdings : [...holdings, main];
-        return [members.length === 1 ? standaloneRow(main) : collapse(main, members)];
-      },
-    }),
-  );
-}
-
-/** One row per asset, with the members of each collection folded into a single row. */
 export function groupByCollection(
   merged: AssetBalanceEntries,
   context: Pick<AggregationContext, 'collectionOf' | 'mainAssetOf' | 'priceOf'>,
 ): AssetBalanceWithPriceAndChains[] {
-  const members: Member[] = Object.entries(merged).map(([asset, perProtocol]) => ({
-    collectionId: context.collectionOf(asset),
-    holding: toHolding(asset, perProtocol, context),
-  }));
+  const standalone = new Map<string, AssetHolding>();
+  const byCollection = new Map<string, AssetHolding[]>();
+  for (const [asset, perProtocol] of Object.entries(merged)) {
+    const holding = toHolding(asset, perProtocol, context);
+    const collection = context.collectionOf(asset);
+    if (!collection) {
+      standalone.set(asset, holding);
+      continue;
+    }
 
-  const standalone = members.filter(member => !isInCollection(member)).map(member => standaloneRow(member.holding));
-  const byCollection = groupBy(members.filter(isInCollection), member => member.collectionId);
+    const members = byCollection.get(collection);
+    if (members)
+      members.push(holding);
+    else
+      byCollection.set(collection, [holding]);
+  }
 
-  return [
-    ...standalone,
-    ...Object.entries(byCollection).flatMap(([collectionId, collected]) =>
-      collectionRows(collectionId, collected.map(member => member.holding), context)),
-  ];
+  const grouped: AssetBalanceWithPriceAndChains[] = [];
+  for (const [collection, members] of byCollection) {
+    const mainAsset = context.mainAssetOf(collection);
+    if (mainAsset === undefined) {
+      grouped.push(...members.map(standaloneRow));
+      continue;
+    }
+
+    let main = members.find(holding => holding.asset === mainAsset);
+    if (!main) {
+      main = standalone.get(mainAsset) ?? emptyHolding(mainAsset, context);
+      standalone.delete(mainAsset);
+      members.push(main);
+    }
+    grouped.push(members.length === 1 ? standaloneRow(main) : collapse(main, members));
+  }
+
+  return Array.from(standalone.values(), standaloneRow).concat(grouped);
 }

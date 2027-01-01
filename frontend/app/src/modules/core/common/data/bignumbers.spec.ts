@@ -78,6 +78,10 @@ describe('core/common/data/bignumbers', () => {
   });
 
   describe('sortDesc', () => {
+    it('should distinguish amounts smaller than the smallest positive JavaScript number', () => {
+      expect(sortDesc(Zero, bigNumberify('1e-400'))).toBeGreaterThan(0);
+    });
+
     it('should order the larger value first', () => {
       const values = [bigNumberify('1'), bigNumberify('3'), bigNumberify('2')];
       expect(values.sort(sortDesc).map(value => value.toFixed())).toEqual(['3', '2', '1']);

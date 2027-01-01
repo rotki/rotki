@@ -4,10 +4,12 @@ import { Blockchain, toCapitalCase, toSentenceCase } from '@rotki/common';
 import { RuiButton, RuiCard, RuiChip, RuiSkeletonLoader } from '@rotki/ui-library';
 import { useElementSize, useSessionStorage } from '@vueuse/core';
 import { get } from '@vueuse/shared';
+import { storeToRefs } from 'pinia';
 import { computed, useTemplateRef } from 'vue';
 import { useI18n } from 'vue-i18n';
 import Eth2ValidatorLimitTooltip from '@/modules/accounts/blockchain/eth2/Eth2ValidatorLimitTooltip.vue';
 import { FiatDisplay } from '@/modules/assets/amount-display/components';
+import { useBalanceRefreshState } from '@/modules/balances/use-balance-refresh-state';
 import { calculatePercentage } from '@/modules/core/common/data/calculation';
 import { useLocations } from '@/modules/core/common/use-locations';
 import { useSupportedChains } from '@/modules/core/common/use-supported-chains';
@@ -16,11 +18,8 @@ import { tileRoute } from '@/modules/dashboard/holdings/tile-route';
 import { useDashboardHoldings } from '@/modules/dashboard/holdings/use-dashboard-holdings';
 import { useLocationsStrip } from '@/modules/dashboard/holdings/use-locations-strip';
 import { useSourceKindLabel } from '@/modules/dashboard/holdings/use-source-kind-label';
-import { useNetWorthLoading } from '@/modules/dashboard/use-net-worth-loading';
 
 const selectedKind = defineModel<SourceKind | undefined>('selectedKind');
-
-const LOADING_TILES = 8;
 
 const { t } = useI18n({ useScope: 'global' });
 
@@ -28,13 +27,13 @@ const grid = useTemplateRef<HTMLElement>('grid');
 const modelExpanded = useSessionStorage<boolean>('rotki.dashboard.locations.expanded', false);
 
 const { holdings } = useDashboardHoldings();
-const isInitialLoading = useNetWorthLoading();
+const { firstLoadSettled } = storeToRefs(useBalanceRefreshState());
 const { getBlockchainRedirectLink, getChainName } = useSupportedChains();
 const { getLocationData } = useLocations();
 const kindLabel = useSourceKindLabel();
 const { width } = useElementSize(grid);
 
-const { base, canExpand, hiddenCount, hiddenValue, visible } = useLocationsStrip({
+const { base, canExpand, hiddenCount, hiddenValue, pricing, visible } = useLocationsStrip({
   holdings,
   kind: selectedKind,
   modelExpanded,
@@ -52,7 +51,8 @@ function labelOf(location: string | undefined, chain: string | undefined): strin
 
 <template>
   <RuiCard
-    v-if="isInitialLoading || hasHoldings"
+    v-if="!firstLoadSettled || hasHoldings"
+    :aria-busy="!firstLoadSettled || pricing"
     data-testid="dashboard-locations"
   >
     <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
@@ -74,21 +74,18 @@ function labelOf(location: string | undefined, chain: string | undefined): strin
       ref="grid"
       class="grid grid-cols-[repeat(auto-fill,minmax(210px,1fr))] gap-2"
     >
-      <template v-if="isInitialLoading">
-        <RuiSkeletonLoader
-          v-for="tile in LOADING_TILES"
-          :key="tile"
-          class="h-14 rounded-md"
-        />
-      </template>
+      <RuiSkeletonLoader
+        v-if="!firstLoadSettled && !hasHoldings"
+        class="col-span-full h-14.5 rounded-md"
+      />
       <template v-else>
         <LocationTile
           v-for="holding in visible"
           :key="holding.place.key"
           :holding="holding"
           :label="labelOf(holding.place.location, holding.place.chain)"
-          :to="tileRoute(holding.target, getBlockchainRedirectLink)"
-          :share="calculatePercentage(holding.value, base)"
+          :to="firstLoadSettled ? tileRoute(holding.target, getBlockchainRedirectLink) : undefined"
+          :share="!firstLoadSettled || pricing ? undefined : calculatePercentage(holding.value, base)"
           :show-kinds="!selectedKind"
         >
           <template
@@ -101,7 +98,7 @@ function labelOf(location: string | undefined, chain: string | undefined): strin
       </template>
     </div>
     <div
-      v-if="!isInitialLoading && canExpand"
+      v-if="firstLoadSettled && canExpand"
       class="flex justify-center mt-2"
     >
       <RuiButton
@@ -116,7 +113,10 @@ function labelOf(location: string | undefined, chain: string | undefined): strin
         >
           <span class="text-rui-primary dark:text-rui-primary-lighter">{{ t('dashboard.holdings.locations.show_more', { count: hiddenCount }) }}</span>
           <span class="inline-flex items-center gap-1.5 text-rui-text-secondary before:content-['·']">
-            <FiatDisplay :value="hiddenValue" />
+            <FiatDisplay
+              :value="hiddenValue"
+              :loading="pricing"
+            />
           </span>
         </span>
         <span

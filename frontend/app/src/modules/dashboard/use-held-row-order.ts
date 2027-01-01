@@ -4,7 +4,7 @@ import { computed, type ComputedRef, type MaybeRefOrGetter, shallowRef, toValue,
 interface UseHeldRowOrderOptions<T> {
   /** The rows in their live order, already filtered and sorted. */
   rows: MaybeRefOrGetter<T[]>;
-  /** The key a row keeps while its values change. */
+  /** Rows sharing a key keep their relative live order within that position. */
   key: (row: T) => string;
   /** While true, rows keep the place they had; when it turns false, the live order takes over. */
   holding: MaybeRefOrGetter<boolean>;
@@ -64,8 +64,20 @@ export function useHeldRowOrder<T>(options: UseHeldRowOrderOptions<T>): Computed
     if (!order)
       return current;
 
-    const rank = new Map(order.map((rowKey, index) => [rowKey, index]));
-    // a stable sort keeps rows the watcher has not placed yet in their live order, at the bottom
-    return [...current].sort((a, b) => (rank.get(key(a)) ?? order.length) - (rank.get(key(b)) ?? order.length));
+    const remaining = new Map(current.map(row => [key(row), row]));
+    if (remaining.size !== current.length) {
+      const rank = new Map(order.map((rowKey, index) => [rowKey, index]));
+      return [...current].sort((a, b) => (rank.get(key(a)) ?? order.length) - (rank.get(key(b)) ?? order.length));
+    }
+
+    const ordered: T[] = [];
+    for (const rowKey of order) {
+      const row = remaining.get(rowKey);
+      if (row !== undefined) {
+        ordered.push(row);
+        remaining.delete(rowKey);
+      }
+    }
+    return ordered.concat(Array.from(remaining.values()));
   });
 }

@@ -2,15 +2,16 @@
 import type { LegendJump, SourceKind, SourceTotal } from '@/modules/dashboard/holdings/core/holdings-types';
 import { RuiSkeletonLoader } from '@rotki/ui-library';
 import { get } from '@vueuse/shared';
+import { storeToRefs } from 'pinia';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useTrackedAccountsRow } from '@/modules/accounts/use-tracked-accounts-row';
+import { useBalanceRefreshState } from '@/modules/balances/use-balance-refresh-state';
 import ActionEmptyState from '@/modules/core/action-center/ActionEmptyState.vue';
 import SourceBar from '@/modules/dashboard/holdings/components/SourceBar.vue';
 import SourceLegend from '@/modules/dashboard/holdings/components/SourceLegend.vue';
 import { useDashboardHoldings } from '@/modules/dashboard/holdings/use-dashboard-holdings';
 import { useSourceKindLabel } from '@/modules/dashboard/holdings/use-source-kind-label';
-import { useNetWorthLoading } from '@/modules/dashboard/use-net-worth-loading';
 import { useSetting } from '@/modules/settings/use-setting';
 
 const selectedKind = defineModel<SourceKind | undefined>('selectedKind');
@@ -24,7 +25,7 @@ const JUMP_TARGETS: Record<LegendJump, string> = {
 const { t } = useI18n({ useScope: 'global' });
 
 const { summary } = useDashboardHoldings();
-const isInitialLoading = useNetWorthLoading();
+const { firstLoadSettled } = storeToRefs(useBalanceRefreshState());
 const shouldShowPercentage = useSetting('shouldShowPercentage');
 const kindLabel = useSourceKindLabel();
 
@@ -67,14 +68,14 @@ function jump(target: LegendJump): void {
       <ActionEmptyState :item="trackedAccountsRow" />
     </div>
     <SourceBar
-      v-else-if="!isInitialLoading && !summary.loading && summary.sources.length > 0"
+      v-else-if="firstLoadSettled && !summary.loading && summary.sources.length > 0"
       :sources="barSources"
       :show-shares="shouldShowPercentage"
       :selected-kind="selectedKind"
       :label="shouldShowPercentage ? barLabel : t('dashboard.holdings.title')"
     />
     <RuiSkeletonLoader
-      v-else-if="isInitialLoading || summary.loading"
+      v-else-if="!firstLoadSettled || summary.loading"
       class="h-2.5"
       data-testid="dashboard-source-bar-loading"
     />
@@ -82,7 +83,7 @@ function jump(target: LegendJump): void {
       v-if="!isEmpty"
       :summary="summary"
       :selected-kind="selectedKind"
-      :loading="isInitialLoading"
+      :loading="!firstLoadSettled"
       @select="selectedKind = $event"
       @jump="jump($event)"
     />

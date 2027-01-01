@@ -67,7 +67,7 @@ const { mark } = useAssetSpamEstimates(() => balances.map(({ asset }) => asset))
 </script>
 
 <template>
-  <DashboardExpandableTable :count="balances.length">
+  <DashboardExpandableTable :count="loading && balances.length === 0 ? undefined : balances.length">
     <template #title>
       {{ title }}
     </template>
