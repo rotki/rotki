@@ -121,7 +121,6 @@ from rotkehlchen.chain.evm.token_query_failures import (
 )
 from rotkehlchen.concurrency import checkpoint
 from rotkehlchen.constants import ZERO
-from rotkehlchen.db.constants import EVM_ACCOUNTS_DETAILS_NFT_CUTOFF
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.filtering import (
     DBTransactionsExcludedHashesFilter,
@@ -1670,23 +1669,6 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             )
         return self._nft_spam_verdicts[key]
 
-    def _nft_encounter(
-            self,
-            transaction: EvmTransaction,
-            from_address: ChecksumEvmAddress,
-            to_address: ChecksumEvmAddress,
-    ) -> TokenEncounterInfo:
-        """Only accounts already tracked at the v54 upgrade have a historical backfill."""
-        with self.database.conn.read_ctx() as cursor:
-            backfill = cursor.execute(
-                'SELECT 1 FROM evm_accounts_details WHERE account IN (?, ?) AND chain_id=? '
-                'AND key=? AND CAST(value AS INTEGER)>? LIMIT 1',
-                (from_address, to_address, transaction.chain_id.serialize_for_db(),
-                 EVM_ACCOUNTS_DETAILS_NFT_CUTOFF, transaction.timestamp),
-            ).fetchone() is not None
-
-        return TokenEncounterInfo(tx_ref=transaction.tx_hash, should_notify=not backfill)
-
     def _get_or_create_erc721_token(
             self,
             tx_log: EvmTxReceiptLog,
@@ -1728,7 +1710,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             decimals=0 if is_spam else None,
             protocol=SPAM_PROTOCOL if is_spam is True else None,
             evm_inquirer=None if is_spam else self.evm_inquirer,
-            encounter=self._nft_encounter(transaction, *participants),
+            encounter=self.base.nft_encounter(transaction, *participants),
         )
 
     def _maybe_decode_erc1155_transfer(
@@ -1782,7 +1764,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
                 collectible_id=str(token_id),
             )) is None:
                 if encounter is None:
-                    encounter = self._nft_encounter(transaction, from_address, to_address)
+                    encounter = self.base.nft_encounter(transaction, from_address, to_address)
                 is_spam = self._nft_spam_verdict(
                     address=tx_log.address,
                     token_kind=TokenKind.ERC1155,

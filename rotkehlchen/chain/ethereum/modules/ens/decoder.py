@@ -6,7 +6,7 @@ from eth_abi import decode as decode_abi
 from eth_abi.exceptions import DecodingError
 from eth_utils import keccak, to_checksum_address
 
-from rotkehlchen.assets.utils import TokenEncounterInfo, get_or_create_evm_token
+from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.decoding.utils import maybe_reshuffle_events
 from rotkehlchen.chain.ethereum.abi import decode_event_data_abi_str
 from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
@@ -660,6 +660,7 @@ class EnsDecoder(GovernableDecoderInterface, EnsCommonDecoder):
             return DEFAULT_EVM_DECODING_OUTPUT
 
         events: list[EvmEvent] = []
+        encounter = self.base.nft_encounter(context.transaction, from_address, to_address)
         for token_id, amount_raw in zip(token_ids, amounts, strict=False):
             if amount_raw == 0:
                 continue
@@ -673,7 +674,7 @@ class EnsDecoder(GovernableDecoderInterface, EnsCommonDecoder):
                 name=WRAPPED_NAME_TOKEN_NAME,
                 collectible_id=str(token_id),
                 evm_inquirer=self.ethereum,
-                encounter=TokenEncounterInfo(tx_ref=context.transaction.tx_hash),
+                encounter=encounter,
                 skip_spam_check=True,  # the NameWrapper is the ENS contract for names
             )
             if (event := self.base.decode_erc1155_transfer(
