@@ -77,6 +77,14 @@ describe('useDashboardAssetData', () => {
     expect(isAssetMissing(balance('BTC', 1))).toBe(false);
   });
 
+  it('should place zero placeholders above negative values without changing the source order', () => {
+    const balances = [balance('BTC', 100), balance('ETH', -1), balance('DAI', 0)];
+    const { sorted } = useDashboardAssetData(balances, { column: 'value', direction: 'desc' });
+
+    expect(get(sorted).map(row => row.asset)).toEqual(['BTC', 'DAI', 'ETH']);
+    expect(balances.map(row => row.asset)).toEqual(['BTC', 'ETH', 'DAI']);
+  });
+
   it('should return all balances sorted when there is no search', () => {
     const balances = [balance('BTC', 100), balance('ETH', 200)];
     const { sorted } = useDashboardAssetData(balances, noSort);

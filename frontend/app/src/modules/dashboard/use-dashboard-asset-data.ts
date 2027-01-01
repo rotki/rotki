@@ -47,8 +47,16 @@ export function useDashboardAssetData(
     return calculatePercentage(value, get(total));
   }
 
-  const sorted = computed<AssetBalanceWithPrice[]>(() =>
-    prioritizeExactMatches(sortAssetBalances([...get(matches)], toValue(sort), getAssetInfo)));
+  const sorted = computed<AssetBalanceWithPrice[]>(() => {
+    const rows = get(matches);
+    const order = toValue(sort);
+    if (!Array.isArray(order) && order?.column === 'value' && order.direction === 'desc'
+      && rows.every(({ value }, i) => i === 0 || rows[i - 1].value.gte(value))) {
+      return prioritizeExactMatches(rows);
+    }
+
+    return prioritizeExactMatches(sortAssetBalances([...rows], order, getAssetInfo));
+  });
 
   return {
     isAssetMissing,
