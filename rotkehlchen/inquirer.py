@@ -90,6 +90,7 @@ from rotkehlchen.chain.evm.decoding.velodrome.constants import CPT_AERODROME, CP
 from rotkehlchen.chain.evm.decoding.velodrome.utils import get_slipstream_position_price
 from rotkehlchen.chain.evm.decoding.woo_fi.constants import CPT_WOO_FI
 from rotkehlchen.chain.evm.decoding.woo_fi.utils import query_woo_fi_token_price
+from rotkehlchen.chain.evm.manual_price_nfts import is_manual_price_nft
 from rotkehlchen.chain.evm.protocol_constants import (
     EVM_PROTOCOLS_WITH_PRICE_LOGIC,
     LP_TOKEN_AS_POOL_PROTOCOLS,
@@ -852,7 +853,14 @@ class Inquirer:
         for from_asset, price in prices.items():
             found_prices[from_asset] = price, CurrentPriceOracle.MANUALCURRENT
 
-        return unpriced_assets, found_prices
+        remaining = []
+        for asset in unpriced_assets:
+            if is_manual_price_nft(asset.identifier):
+                found_prices[asset] = ZERO_PRICE, CurrentPriceOracle.DEFAULT
+            else:
+                remaining.append(asset)
+
+        return remaining, found_prices
 
     @staticmethod
     def _get_special_prices(
@@ -1049,7 +1057,7 @@ class Inquirer:
         seen_to_check: set[Asset] = set()
         collection_main_assets = AssetResolver.get_collection_main_assets({
             asset.identifier for asset in from_assets
-            if asset not in (A_ETH2, to_asset)
+            if asset not in (A_ETH2, to_asset) and not is_manual_price_nft(asset.identifier)
         })
         for from_asset in from_assets:
             if from_asset == to_asset:

@@ -60,6 +60,7 @@ from rotkehlchen.chain.evm.decoding.gearbox.gearbox_cache import (
 from rotkehlchen.chain.evm.decoding.velodrome.velodrome_cache import (
     query_velodrome_like_data,
 )
+from rotkehlchen.chain.evm.manual_price_nfts import is_manual_price_nft
 from rotkehlchen.chain.evm.nft_prices import (
     delete_nft_token_manual_price,
     find_nft_token_prices,
@@ -733,13 +734,16 @@ class AssetsService:
                 ).items():
                     result['assets'][asset.identifier][ts] = str(price)
             else:
-                for price_result in PriceHistorian.get_cached_prices(
+                prices = PriceHistorian.get_cached_prices(
                     assets_timestamp=assets_timestamp,
                     target_asset=target_asset,
                     max_seconds_distance=only_cache_period,
-                ):
+                )
+                for (asset, ts), price_result in zip(assets_timestamp, prices, strict=True):
                     if price_result is not None:
                         result['assets'][price_result.from_asset.identifier][price_result.timestamp] = str(price_result.price)  # noqa: E501
+                    elif is_manual_price_nft(asset.identifier):
+                        result['assets'][asset.identifier][ts] = str(ZERO_PRICE)
 
             return OkResult(result)
 
@@ -797,7 +801,10 @@ class AssetsService:
                 for x in HistoricalPriceOracle
                 if x not in NOT_EXPOSED_SOURCES
             ],
-            'current': [{'id': str(x), 'name': str(x).capitalize()} for x in CurrentPriceOracle],
+            'current': [
+                {'id': str(x), 'name': str(x).capitalize()} for x in CurrentPriceOracle
+                if x != CurrentPriceOracle.DEFAULT
+            ],
         }
         return OkResult(data)
 

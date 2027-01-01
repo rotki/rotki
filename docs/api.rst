@@ -2631,6 +2631,8 @@ Query the latest price of assets
 
    Querying this endpoint with a list of assets and a target asset will return a mapping of assets to their prices in the target asset and an integer representing the oracle the price was gotten from. Providing an empty list or no target asset is an error.
 
+   For Gnosis POAP (ERC721) and Circles Hub (ERC1155) tokens without a manual price, the ``default`` source (12) indicates an intentional zero. No external quote or missing-price prompt is needed.
+
    .. note::
       This endpoint can also be queried asynchronously by using ``"async_query": true``.
 
@@ -2939,6 +2941,8 @@ Query the historical price of assets
 
    Querying this endpoint with a list of lists of asset and timestamp, and a target asset will return an object with the price of the assets at the given timestamp in the target asset currency. Providing an empty list or no target asset is an error. Timestamps for which no price is found will be omitted from the response.
    With ``only_cache_period``, the endpoint uses cached prices within the specified number of seconds of each timestamp. If a direct price is missing, it can combine a cached USD quote with a cached exchange rate. Both prices must be within the requested window, and the exchange rate must be from the requested UTC day.
+
+   For Gnosis POAP and Circles Hub tokens, the endpoint returns the applicable manual historical price or zero. This also applies to cache-only requests.
 
    .. note::
       This endpoint can also be queried asynchronously by using ``"async_query": true``.

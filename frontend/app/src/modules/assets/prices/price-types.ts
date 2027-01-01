@@ -30,7 +30,7 @@ export type AssetPrices = z.infer<typeof AssetPrices>;
 
 export const AssetPriceResponse = z.object({
   assets: z.record(z.string(), AssetPriceInput),
-  oracles: z.partialRecord(PriceOracleEnum, z.number()),
+  oracles: z.partialRecord(PriceOracleEnum.or(z.literal('default')), z.number()),
   targetAsset: z.string(),
 }).transform((response) => {
   const mappedAssets: AssetPrices = {};

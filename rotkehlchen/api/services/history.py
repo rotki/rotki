@@ -17,6 +17,7 @@ from rotkehlchen.api.rest_helpers.downloads import (
 from rotkehlchen.api.result import ApiResult, FailResult, OkResult
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.chain.ethereum.constants import CPT_KRAKEN
+from rotkehlchen.chain.evm.manual_price_nfts import is_manual_price_nft
 from rotkehlchen.chain.structures import TimestampOrBlockRange
 from rotkehlchen.connections.types import connection_range_name
 from rotkehlchen.constants import HOUR_IN_SECONDS, ZERO
@@ -476,7 +477,7 @@ class HistoryService:
         missing_prices: list[tuple[Asset, Timestamp]] = []
         cached_db_prices: defaultdict[Asset, defaultdict[Timestamp, FVal]] = defaultdict(lambda: defaultdict(lambda: ZERO))  # noqa: E501
         for (asset, _, timestamp), db_price in zip(query_data, prices_from_db, strict=True):
-            if db_price is not None:
+            if db_price is not None and not is_manual_price_nft(asset.identifier):
                 cached_db_prices[db_price.from_asset][db_price.timestamp] = db_price.price
             else:
                 missing_prices.append((asset, timestamp))

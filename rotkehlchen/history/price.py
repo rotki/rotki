@@ -20,6 +20,7 @@ from rotkehlchen.chain.evm.decoding.uniswap.constants import CPT_UNISWAP_V2, CPT
 from rotkehlchen.chain.evm.decoding.uniswap.v3.utils import query_uniswap_v3_position_price
 from rotkehlchen.chain.evm.decoding.velodrome.constants import CPT_AERODROME, CPT_VELODROME
 from rotkehlchen.chain.evm.decoding.velodrome.utils import query_slipstream_position_price
+from rotkehlchen.chain.evm.manual_price_nfts import is_manual_price_nft
 from rotkehlchen.chain.evm.utils import (
     DailyPositionPrices,
     query_lp_price_from_uniswaplike_pool_contract,
@@ -238,6 +239,8 @@ class HistoricalPriceBatch:
         mains = AssetResolver.get_collection_main_assets({a.identifier for a in self.assets})
         candidates = set()
         for asset in self.assets:
+            if is_manual_price_nft(asset.identifier):
+                continue
             try:
                 components = _daily_price_components(asset, mains.get(asset.identifier))
                 if components is None or len(components) > 1:
@@ -445,6 +448,19 @@ class PriceHistorian:
         - NoPriceForGivenTimestamp if we can't find a price for the asset in the given
         timestamp from the external service.
         """
+        if is_manual_price_nft(from_asset.identifier):
+            if (manual := GlobalDBHandler.get_historical_price(
+                from_asset=from_asset,
+                to_asset=to_asset,
+                timestamp=timestamp,
+                max_seconds_distance=HOUR_IN_SECONDS if max_seconds_distance is None else max_seconds_distance,  # noqa: E501
+                sources=(HistoricalPriceOracle.MANUAL,),
+                same_day=SAME_DAY_PRICES.get(),
+            )) is not None:
+                return manual.price
+
+            return ZERO_PRICE
+
         if (component := _fixed_price_component(from_asset)) is not None:
             base_asset, factor = component
             price = PriceHistorian._get_cached_price_or_query(
@@ -806,11 +822,27 @@ class PriceHistorian:
             include_current=False,
             same_day=same_day,
         )
-        missing = [
-            (idx, asset, ts) for idx, (asset, ts) in enumerate(assets_timestamp)
-            if prices[idx] is None and not asset.is_fiat()
-        ]
-        if not missing:
+        missing = []
+        stale = []
+        for idx, (asset, ts) in enumerate(assets_timestamp):
+            if is_manual_price_nft(asset.identifier):
+                if (row := prices[idx]) is not None and row.source != HistoricalPriceOracle.MANUAL:
+                    stale.append(idx)
+            elif prices[idx] is None and not asset.is_fiat():
+                missing.append((idx, asset, ts))
+
+        if stale:  # Older oracle quotes may be closer than the user's manual prices.
+            manual = GlobalDBHandler.get_historical_prices(
+                query_data=[(assets_timestamp[i][0], target_asset, assets_timestamp[i][1])
+                            for i in stale],
+                max_seconds_distance=max_seconds_distance,
+                source=HistoricalPriceOracle.MANUAL,
+                same_day=same_day,
+            )
+            for idx, manual_quote in zip(stale, manual, strict=True):
+                prices[idx] = manual_quote
+
+        if len(missing) == 0:
             return prices
 
         # Avoid rechecking every missing day for markets that were never cached.
@@ -820,7 +852,7 @@ class PriceHistorian:
             source=HistoricalPriceOracle.COINBASE,
         )
         for quote in COINBASE_FALLBACK_QUOTES:
-            if not missing:
+            if len(missing) == 0:
                 break
             if quote == target_asset:
                 continue
@@ -937,7 +969,7 @@ class PriceHistorian:
             if direct is not None and direct.source == HistoricalPriceOracle.MANUAL:
                 return direct.price
 
-            if key in positions and not positions[key]:
+            if is_manual_price_nft(asset.identifier) or (key in positions and not positions[key]):
                 resolved[key] = ZERO_PRICE
             elif legs := positions.get(key, components[asset]):
                 total = ZERO
