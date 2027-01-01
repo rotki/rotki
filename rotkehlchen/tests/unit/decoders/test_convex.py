@@ -48,22 +48,15 @@ def test_booster_deposit(
         evm_inquirer=ethereum_inquirer,
         tx_hash=(tx_hash := deserialize_evm_tx_hash('0x8f643dc245ce64085197692ed98309a94fd176a1e7394e8967ae7bfa10ad1f8f')),  # noqa: E501
     )
-    mocked_notifier = database.msg_aggregator.rotki_notifier
-    assert mocked_notifier.pop_message() == MockedWsMessage(
-        message_type=WSMessageType.NEW_TOKEN_DETECTED,
-        data={
-            'token_kind': 'evm',
-            'token_identifier': 'eip155:1/erc20:0x9518c9063eB0262D791f38d8d6Eb0aca33c63ed0',  # cvxsteCRV  # noqa: E501
-            'seen_tx_reference': str(tx_hash),
-        },
-    )
-    assert mocked_notifier.pop_message() == MockedWsMessage(
+    # cvxsteCRV moves only between the booster and reward contracts.
+    assert EvmToken('eip155:1/erc20:0x9518c9063eB0262D791f38d8d6Eb0aca33c63ed0').symbol == 'cvxsteCRV'  # noqa: E501
+    assert database.msg_aggregator.rotki_notifier.messages == [MockedWsMessage(
         message_type=WSMessageType.REFRESH_BALANCES,
         data={
             'type': 'blockchain_balances',
             'blockchain': 'eth',
         },
-    )
+    )]
     assert events == [
         EvmEvent(
             tx_ref=tx_hash,
