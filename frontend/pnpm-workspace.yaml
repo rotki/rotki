@@ -40,7 +40,7 @@ overrides:
   katex@<0.18.2: 0.18.11
   # GHSA-g3hv-75wg-m249 and GHSA-3924-r96c-gp9w, pulled in by electron-builder
   # and the lint tooling
-  minimatch@>=7.0.0 <11.0.10: 11.0.12
+  minimatch@>=7.0.0 <11.0.10: 11.0.25
   # GHSA-rfgr-cjwv-66j6, electron-updater and app-builder-lib pin ~7.7.3
   semver@>=7.0.0 <7.8.6: 7.8.6
   tinypool: 2.2.0
