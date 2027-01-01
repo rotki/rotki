@@ -11,13 +11,17 @@ from datetime import date, datetime, time
 from typing import TYPE_CHECKING, Final
 from zoneinfo import ZoneInfo
 
-from rotkehlchen.accounting.cost_basis.base import remaining_after_consumption
+from rotkehlchen.accounting.cost_basis.base import (
+    AverageCostBasisMethod,
+    remaining_after_consumption,
+)
 from rotkehlchen.accounting.cost_basis.lots import (
     BasisSource,
     BucketLots,
     ConsumedLot,
     Lot,
     SpendResult,
+    allocate_transfer_amounts,
     sum_lot_amounts,
     sum_lot_quantities,
 )
@@ -114,7 +118,8 @@ class _Day:
 @dataclass(slots=True)
 class _HeldMatch:
     """Direct units on hand between their purchase and a later same-day sale."""
-    amount: FVal
+    amount: FVal  # Original quantity reserved for sales still to come.
+    net: FVal  # Units left after fees that exceeded Section 104.
     fee_rate: FVal = ZERO
     fee_receipts: tuple[int, ...] = ()
 
@@ -407,12 +412,17 @@ class UKMatching:
 
         direct = remaining_after_consumption(lot.amount, lot.remaining_amount)
         if direct > sold:
-            self.held_matches[pool][event_id] = _HeldMatch(
-                remaining_after_consumption(direct, sold),
-            )
+            held = remaining_after_consumption(direct, sold)
+            self.held_matches[pool][event_id] = _HeldMatch(amount=held, net=held)
         return lot
 
-    def carry_transfer_fee(self, pool: Bucket, receipt_id: int, cost: FVal) -> None:
+    def carry_transfer_fee(
+            self,
+            pool: Bucket,
+            receipt_id: int,
+            cost: FVal,
+            shortfall: FVal,
+    ) -> None:
         """If the fee used the last pooled units, carry their cost on the direct units
         still held. Earlier sales and purchases yet to arrive cannot absorb this cost.
         A zero cost may reflect a missing price, so keep the pool link in that case too.
@@ -420,20 +430,29 @@ class UKMatching:
         if not (held := self.held_matches.get(pool)):
             return
 
+        # A purchase can be fully matched even though part of the transfer lacks
+        # history. Only its net units can then fund the sale. Keep its full cost.
+        if shortfall > ZERO:
+            amounts = [match.net for match in held.values()]
+            total = sum_lot_quantities([amount.num for amount in amounts])
+            if shortfall < total:
+                for match, net in zip(held.values(), allocate_transfer_amounts(
+                    amounts, total, remaining_after_consumption(total, shortfall),
+                ), strict=True):
+                    match.net = net
+
         rate = cost / sum_lot_quantities([match.amount.num for match in held.values()])
         for match in held.values():
             match.fee_rate += rate
             match.fee_receipts += (receipt_id,)
 
-    def spend(
+    def consume_matches(
             self,
             pool: Bucket,
-            event: HistoryBaseEntry,
-            amount: FVal,
+            event_id: int,
             matched: list[ConsumedLot],
-            pooled: SpendResult,
-    ) -> SpendResult:
-        """Add direct matches to the Section 104 part, reserving any later purchases."""
+    ) -> None:
+        """Apply held fees before computing the sale's Section 104 portion."""
         held = self.held_matches[pool]
         for i, part in enumerate(matched):
             key = part.lot.index
@@ -444,23 +463,54 @@ class UKMatching:
                 continue
 
             if match.fee_receipts:
-                assert event.identifier is not None
-                self.transfer_fees[event.identifier].update(match.fee_receipts)
-                matched[i] = part._replace(basis_per_unit=part.basis_per_unit + match.fee_rate)
+                self.transfer_fees[event_id].update(match.fee_receipts)
+                rate = part.basis_per_unit + match.fee_rate
+                if match.net != match.amount:
+                    net = match.net
+                    if part.amount < match.amount:
+                        net, _ = allocate_transfer_amounts(
+                            [part.amount, remaining_after_consumption(match.amount, part.amount)],
+                            match.amount, match.net,
+                        )
+                    rate = rate * part.amount / net
+                    matched[i] = part._replace(amount=net, basis_per_unit=rate)
+                else:
+                    matched[i] = part._replace(basis_per_unit=rate)
             if match.amount == part.amount:
                 del held[key]
             else:
                 match.amount = remaining_after_consumption(match.amount, part.amount)
-        return SpendResult(
-            consumed=matched + pooled.consumed,
-            taxable_amount=amount,
-            taxable_basis=sum(
-                (part.basis_per_unit * part.amount for part in matched),
-                start=pooled.taxable_basis,
-            ),
-            taxfree_basis=ZERO,
-            uncovered_amount=pooled.uncovered_amount,
+                match.net = remaining_after_consumption(match.net, matched[i].amount)
+
+
+class _Section104(BucketLots[Bucket]):
+    def debit_fee(
+            self,
+            bucket: Bucket,
+            event: HistoryBaseEntry,
+            fee: FVal,
+            exclude_receipts: frozenset[int],
+    ) -> tuple[FVal, FVal | None]:
+        """Return the fee paid from Section 104 and the cost of any exhausted pool.
+
+        A prior sibling's uncovered receipt is still protected. Surviving pooled
+        units keep their original identity and the whole pre-fee pool cost.
+        """
+        if not self.has_bucket(bucket):
+            return ZERO, None
+
+        manager = self._for_write(self.pool_key(bucket))
+        assert isinstance(manager, AverageCostBasisMethod)
+        cost = manager.current_total_acb
+        consumed = self.extract(
+            bucket, event.asset, fee, event,
+            exclude=lambda lot: isinstance(lot, Lot) and lot.receipt_id in exclude_receipts,
         )
+        if consumed and manager.current_amount == ZERO:
+            return sum_lot_amounts(consumed), cost
+
+        manager.current_total_acb = cost
+        return sum_lot_amounts(consumed), None
 
 
 class _MatchedTransfer(ConsumedLot):
@@ -482,7 +532,7 @@ class UKInventory(BucketLots[Bucket]):
     def __init__(self, settings: DBSettings, matching: UKMatching) -> None:
         super().__init__(settings, pool_key=pool_key_for(False), manager_factory=UKCustody)
         self.matching = matching
-        self.section104 = BucketLots[Bucket](settings, pool_key=owner_pool)
+        self.section104 = _Section104(settings, pool_key=owner_pool)
         self._charging_fee = False
 
     def obtain(
@@ -538,10 +588,11 @@ class UKInventory(BucketLots[Bucket]):
 
         event_id = event.identifier if event is not None else None
         matched = self.matching.disposals.get(event_id) if event_id is not None else None
-        remaining = (
-            remaining_after_consumption(amount, sum_lot_amounts(matched)) if matched else amount
-        )
         pool = owner_pool(bucket)
+        remaining = amount
+        if matched and event_id is not None:
+            self.matching.consume_matches(pool, event_id, matched)
+            remaining = remaining_after_consumption(amount, sum_lot_amounts(matched))
         if remaining > ZERO:
             pooled = self.section104.spend(bucket, asset, remaining, timestamp, event)
             if pool in self.matching.gaps.pools:
@@ -553,7 +604,16 @@ class UKInventory(BucketLots[Bucket]):
             pooled = SpendResult([], ZERO, ZERO, ZERO)
         if not matched or event is None:
             return pooled
-        return self.matching.spend(pool, event, amount, matched, pooled)
+        return SpendResult(
+            consumed=matched + pooled.consumed,
+            taxable_amount=amount,
+            taxable_basis=sum(
+                (part.basis_per_unit * part.amount for part in matched),
+                start=pooled.taxable_basis,
+            ),
+            taxfree_basis=ZERO,
+            uncovered_amount=pooled.uncovered_amount,
+        )
 
     def uncovered_prices(self, bucket: Bucket, amount: FVal) -> frozenset[tuple[str, int]]:
         """Transfer the missing quantity once, even when it funds multiple payouts."""
@@ -647,19 +707,23 @@ class UKInventory(BucketLots[Bucket]):
         Replaying the physical withdrawal and net deposit into Section 104 would
         reintroduce the direct matches that never belonged to the pool.
         """
+        if fee <= ZERO:
+            return False
+
         self._charging_fee = True
         try:
             super().apply_transfer_fee(bucket, event, moved, covered, fee, exclude_receipts)
         finally:
             self._charging_fee = False
-        cost = self.section104.basis_remaining(bucket)
-        depleted = self.section104.apply_transfer_fee(
-            bucket, event, moved, covered, fee, exclude_receipts,
-        )
-        if depleted:
+
+        used, cost = self.section104.debit_fee(bucket, event, fee, exclude_receipts)
+        if cost is not None or used < fee:
             assert event.identifier is not None
-            self.matching.carry_transfer_fee(owner_pool(bucket), event.identifier, cost)
-        return depleted
+            self.matching.carry_transfer_fee(
+                owner_pool(bucket), event.identifier, cost if cost is not None else ZERO,
+                remaining_after_consumption(fee, used),
+            )
+        return cost is not None
 
     def move_principal(
             self,
