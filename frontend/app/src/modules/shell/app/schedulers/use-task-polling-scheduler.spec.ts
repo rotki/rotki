@@ -90,6 +90,17 @@ describe('useTaskPollingScheduler', () => {
     expect(monitor).toHaveBeenCalledOnce();
   });
 
+  it('should wake a sleeping poller without postponing it when more work arrives', async () => {
+    const { start } = createScheduler();
+    start(false);
+    await vi.advanceTimersByTimeAsync(100);
+    runTask();
+    await vi.advanceTimersByTimeAsync(300);
+    useTaskStore().add({ id: 2, label: 'second' });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(monitor).toHaveBeenCalledOnce();
+  });
+
   it('should poll quickly as soon as a task is outstanding', async () => {
     runTask();
     const { start } = createScheduler();
@@ -123,7 +134,7 @@ describe('useTaskPollingScheduler', () => {
     expect(monitor).toHaveBeenCalledTimes(2);
 
     useTaskStore().add({ id: 2, label: 'second' });
-    await vi.advanceTimersByTimeAsync(SECOND_GAP_MS * BACKOFF_FACTOR + 50);
+    await vi.advanceTimersByTimeAsync(ACTIVE_POLLING_MS + 50);
     expect(monitor).toHaveBeenCalledTimes(3);
 
     await vi.advanceTimersByTimeAsync(ACTIVE_POLLING_MS + 50);
