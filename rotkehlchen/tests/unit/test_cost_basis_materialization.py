@@ -63,6 +63,7 @@ from rotkehlchen.chain.ethereum.modules.makerdao.constants import CPT_VAULT
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V2, CPT_AAVE_V3
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
+from rotkehlchen.chain.evm.manual_price_nfts import CIRCLES_HUB, GNOSIS_POAP
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.concurrency import TaskCancelledError
 from rotkehlchen.constants import ZERO
@@ -80,6 +81,7 @@ from rotkehlchen.constants.assets import (
     A_USDC,
     A_USDT,
     A_WETH,
+    A_XDAI,
 )
 from rotkehlchen.constants.timing import DAY_IN_SECONDS, SAI_DAI_MIGRATION_TS
 from rotkehlchen.db.accounting_rules import DBAccountingRules
@@ -171,6 +173,7 @@ from rotkehlchen.types import (
     SupportedBlockchain,
     Timestamp,
     TimestampMS,
+    TokenKind,
 )
 
 if TYPE_CHECKING:
@@ -239,12 +242,13 @@ def _event(
         sequence_index: int = 0,
         address: ChecksumEvmAddress | None = None,
         counterparty: str | None = None,
+        location: LocationIdentifier = LOCATION_ETHEREUM,
 ) -> EvmEvent:
     return EvmEvent(
         tx_ref=make_evm_tx_hash() if tx_ref is None else tx_ref,
         sequence_index=sequence_index,
         timestamp=_ts_ms(at),
-        location=LOCATION_ETHEREUM,
+        location=location,
         event_type=event_type,
         event_subtype=event_subtype,
         asset=asset,
@@ -1829,6 +1833,54 @@ def test_swap_does_not_pair_a_spend_with_a_fee_when_the_receive_is_ignored(
     )
     assert _spend_row(database, fee) == ([(acquired, FVal('0.1'))], FVal(0), FVal(100), FVal(900))
     assert manager.get_issue(issues[0].id).state == IssueState.RESOLVED
+
+
+@pytest.mark.parametrize('should_mock_price_queries', [False])
+@pytest.mark.usefixtures('price_historian')
+@pytest.mark.parametrize('paid_in_circles', [False, True])
+def test_poap_receipt_and_sale(database: DBHandler, paid_in_circles: bool) -> None:
+    """Free badges need no price, but a subsequent sale must use the payment received."""
+    poap = get_or_create_evm_token(
+        userdb=database, chain_id=ChainID.GNOSIS, evm_address=GNOSIS_POAP,
+        token_kind=TokenKind.ERC721, collectible_id='7', name='POAP', symbol='POAP', decimals=0,
+    )
+    payment: Asset
+    if paid_in_circles:
+        payment = get_or_create_evm_token(
+            userdb=database, chain_id=ChainID.GNOSIS, evm_address=CIRCLES_HUB,
+            token_kind=TokenKind.ERC1155, collectible_id='1', name='Circles', symbol='CRC',
+            decimals=18,
+        )
+    else:
+        payment = A_XDAI
+        assert GlobalDBHandler.add_single_historical_price(HistoricalPrice(
+            from_asset=A_DAI, to_asset=A_EUR, source=HistoricalPriceOracle.MANUAL,
+            timestamp=_ts(2), price=Price(FVal(1)),
+        ))
+
+    with patch('requests.sessions.Session.send', side_effect=AssertionError('unexpected query')):
+        _process(database=database, method=CostBasisMethod.FIFO, main_currency=A_EUR, events=[
+            _event(
+                at=1, amount='1', asset=poap, event_type=HistoryEventType.RECEIVE,
+                location=LOCATION_GNOSIS,
+            ),
+            _event(
+                at=2, amount='1', asset=poap, event_type=HistoryEventType.TRADE,
+                location=LOCATION_GNOSIS,
+                event_subtype=HistoryEventSubType.SPEND, tx_ref=(tx := make_evm_tx_hash()),
+            ),
+            _event(
+                at=2, amount='30', asset=payment, event_type=HistoryEventType.TRADE,
+                location=LOCATION_GNOSIS,
+                event_subtype=HistoryEventSubType.RECEIVE, tx_ref=tx, sequence_index=1,
+            ),
+        ])
+    assert _rows(database, 'basis_per_unit, basis_source, realized_pnl') == [
+        ('0', 'free_acquisition', None),
+        (None, None, '0' if paid_in_circles else '30'),
+        ('0', 'free_acquisition', None) if paid_in_circles else ('1', 'price_oracle', None),
+    ]
+    assert DataIssuesManager(database).list_issues(DataIssueFilters(kind=IssueKind.MISSING_PRICE)) == []  # noqa: E501
 
 
 @pytest.mark.parametrize('method', list(CostBasisMethod))
