@@ -996,6 +996,8 @@ class OnchainPriceOracle(HistoricalPriceOracleInterface):
             chain_id: ChainID,
             token_addrs: list[ChecksumEvmAddress],
             known_decimals: dict[ChecksumEvmAddress, int],
+            *,
+            cacheable_miss: bool,
     ) -> dict[ChecksumEvmAddress, FVal]:
         evm_inquirer = Inquirer().get_evm_manager(chain_id).node_inquirer
         block_number = evm_inquirer.get_blocknumber_by_time(timestamp)
@@ -1005,7 +1007,7 @@ class OnchainPriceOracle(HistoricalPriceOracleInterface):
                 from_asset=from_asset,
                 to_asset=to_asset,
                 time=timestamp,
-                cacheable_miss=True,
+                cacheable_miss=cacheable_miss,
             )
 
         try:
@@ -1028,7 +1030,7 @@ class OnchainPriceOracle(HistoricalPriceOracleInterface):
                 from_asset=from_asset,
                 to_asset=to_asset,
                 time=timestamp,
-                cacheable_miss=True,
+                cacheable_miss=cacheable_miss,
             ) from e
         except RemoteError as e:
             if e.cause not in TRANSIENT_FAILURE_CAUSES:
@@ -1036,7 +1038,7 @@ class OnchainPriceOracle(HistoricalPriceOracleInterface):
                     from_asset=from_asset,
                     to_asset=to_asset,
                     time=timestamp,
-                    cacheable_miss=True,
+                    cacheable_miss=cacheable_miss,
                 ) from e
             raise
 
@@ -1083,6 +1085,7 @@ class OnchainPriceOracle(HistoricalPriceOracleInterface):
             chain_id=from_token.chain_id,
             token_addrs=target_addrs,
             known_decimals=known_decimals,
+            cacheable_miss=True,
         )
         if (from_usd := usd_prices.get(from_token.evm_address)) is None or from_usd <= ZERO:
             raise NoPriceForGivenTimestamp(
@@ -1112,6 +1115,7 @@ class OnchainPriceOracle(HistoricalPriceOracleInterface):
                 chain_id=to_token.chain_id,
                 token_addrs=[to_token.evm_address],
                 known_decimals=to_known,
+                cacheable_miss=False,
             )
             to_usd = to_chain_usd.get(to_token.evm_address)
             if to_usd is None and to_token.evm_address in {
@@ -1120,11 +1124,7 @@ class OnchainPriceOracle(HistoricalPriceOracleInterface):
                 to_usd = ONE
 
         if to_usd is None or to_usd <= ZERO:
-            raise NoPriceForGivenTimestamp(
-                from_asset=from_asset,
-                to_asset=to_asset,
-                time=timestamp,
-                cacheable_miss=True,
-            )
+            # A missing quote cannot invalidate the base asset's price in other currencies.
+            raise NoPriceForGivenTimestamp(from_asset, to_asset, timestamp)
 
         return Price(from_usd / to_usd)

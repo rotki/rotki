@@ -555,3 +555,37 @@ def test_onchain_oracle_historical_cutoffs_and_pruned_fail_fast(
         arb_test_token,
         (miss_ts,),
     )
+
+
+@pytest.mark.parametrize('should_mock_price_queries', [False])
+@pytest.mark.parametrize('quote', [A_ETH, A_OP])
+def test_onchain_quote_miss_preserves_usd_price(
+        inquirer_defi: Inquirer,
+        price_historian,
+        globaldb: GlobalDBHandler,
+        quote: Asset,
+) -> None:
+    """A missing same-chain quote or a pruned quote chain must not suppress a valid USD price."""
+    assert (oracle := inquirer_defi._onchain) is not None
+    price_historian._onchain = oracle
+    price_historian.set_oracles_order([HistoricalPriceOracle.ONCHAIN])
+    timestamp = Timestamp(1700000111)
+    eth = inquirer_defi.get_evm_manager(ChainID.ETHEREUM).node_inquirer
+    optimism = inquirer_defi.get_evm_manager(ChainID.OPTIMISM).node_inquirer
+    link_prices = {A_LINK.resolve_to_evm_token().evm_address: FVal('9.5')}
+
+    def query_prices(chain_id: ChainID, **_kwargs) -> dict[ChecksumEvmAddress, FVal]:
+        if chain_id == ChainID.OPTIMISM:
+            raise RemoteError('missing trie node', cause=FailureCause.UNSUPPORTED)
+        return link_prices
+
+    with (
+        patch.object(eth, 'get_blocknumber_by_time', return_value=18000000),
+        patch.object(optimism, 'get_blocknumber_by_time', return_value=110000000),
+        patch.object(oracle, '_query_chain_usd_via_multicall', side_effect=query_prices),
+    ):
+        with pytest.raises(NoPriceForGivenTimestamp):
+            price_historian.query_historical_price(A_LINK, quote, timestamp)
+
+        assert globaldb.get_historical_price_misses(A_LINK, (timestamp,)) == set()
+        assert price_historian.query_historical_price(A_LINK, A_USD, timestamp) == FVal('9.5')
