@@ -66,6 +66,22 @@ describe('groupByCollection', () => {
     expect(result[0].breakdown?.map(row => row.asset)).toEqual([solanaToken, mainAsset]);
   });
 
+  it('should include the held main asset once while only its siblings have mappings', () => {
+    const merged: AssetBalanceEntries = {
+      'USDC': { address: createTestBalance(10, 10) },
+      'eip155:10/erc20:usdc': { address: createTestBalance(20, 20) },
+      'eip155:137/erc20:usdc': { address: createTestBalance(30, 30) },
+    };
+    const siblings = Object.keys(merged).slice(1);
+    const pending = groupByCollection(merged, inCollection(siblings, 'USDC', 1));
+
+    expect(pending).toHaveLength(1);
+    expect(pending[0].asset).toBe('USDC');
+    expect(pending[0].value.toString()).toBe('60');
+    expect(pending[0].breakdown).toHaveLength(3);
+    expect(pending).toEqual(groupByCollection(merged, inCollection(Object.keys(merged), 'USDC', 1)));
+  });
+
   it('should show a lone main asset as an ordinary row with no breakdown', () => {
     const merged: AssetBalanceEntries = { USDC: { kraken: createTestBalance(5, 5) } };
 
