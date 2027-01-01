@@ -1,9 +1,15 @@
 import { I18nTStub } from '@test/stubs/I18nT';
 import { mount, RouterLinkStub, type VueWrapper } from '@vue/test-utils';
+import flushPromises from 'flush-promises';
 import { createPinia, setActivePinia } from 'pinia';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { err } from 'plainfp/result';
+import { assert, beforeEach, describe, expect, it } from 'vitest';
 import { msg } from '@/message-key';
 import { accountAddActivity } from '@/modules/accounts/accounts.activity';
+import { FailureCause } from '@/modules/core/api/failure-cause';
+import { TaskFailed } from '@/modules/core/tasks/task-result';
+import { accountSyncActivity } from '@/modules/history/events/tx/sync.activity';
+import { useTransactionRetries } from '@/modules/history/events/tx/use-transaction-retries';
 import { useSettingsRepo } from '@/modules/settings/settings-repo';
 import DockActivityRow from '@/modules/task-center/components/DockActivityRow.vue';
 import {
@@ -14,6 +20,7 @@ import {
   makeActivityId,
   WaitingReason,
 } from '@/modules/task-center/core/types';
+import { useTaskOrchestrator } from '@/modules/task-center/use-task-orchestrator';
 
 const NOW = 1_000_000;
 
@@ -454,6 +461,40 @@ describe('dockActivityRow', () => {
       const wrapper = createWrapper({ activity: activity({ status: ActivityStatus.FAILED }) });
 
       expect(wrapper.find('[data-testid=cancel-activity]').exists()).toBe(false);
+    });
+
+    it('should show a scheduled retry and let the user cancel it without losing manual retry or the error', async () => {
+      const account = { address: ADDRESS, chain: 'eth' };
+      const failed = activity({
+        failureCause: 'network',
+        id: accountSyncActivity.id(account),
+        reason: 'Indexer unreachable',
+        rerunnable: true,
+        settledAt: NOW,
+        status: ActivityStatus.FAILED,
+      });
+      const wrapper = createWrapper({ activity: failed });
+      const root = createWrapper({ activity: activity({ kind: ActivityKind.HISTORY_SYNC }) });
+      const { pending, schedule } = useTransactionRetries();
+      useTaskOrchestrator().submit({
+        id: failed.id,
+        kind: failed.kind,
+        run: async () => err(TaskFailed({ failureCause: FailureCause.NETWORK, message: 'Indexer unreachable' })),
+        title: failed.title,
+      });
+      await flushPromises();
+      schedule([account], 1);
+      const retry = pending.get(failed.id);
+      assert(retry);
+      await wrapper.setProps({ now: retry.due - 90_000 });
+      expect(wrapper.get('[data-testid=activity-auto-retry]').text()).toContain('task_dock.panel.auto_retry::1, 1m 30s');
+      expect(root.get('[data-testid=activity-scheduled-retries]').text()).toBe('task_dock.panel.scheduled_retries::1');
+      expect(wrapper.get('[data-testid=retry-activity]').text()).toBe('task_dock.panel.retry_now');
+      await wrapper.get('[data-testid=activity-cancel-retry]').trigger('click');
+      expect(wrapper.find('[data-testid=activity-auto-retry]').exists()).toBe(false);
+      expect(root.find('[data-testid=activity-scheduled-retries]').exists()).toBe(false);
+      expect(wrapper.get('[data-testid=activity-reason]').text()).toBe('Indexer unreachable');
+      expect(wrapper.get('[data-testid=retry-activity]').text()).toBe('pending_task.retry');
     });
 
     it('should offer retry on a failed activity that can run again, and emit it', async () => {

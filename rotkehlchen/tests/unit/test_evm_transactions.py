@@ -51,6 +51,7 @@ from rotkehlchen.errors.misc import (
     IncompleteTransactionsQuery,
     RemoteError,
     RequestTooLargeError,
+    cause_of,
 )
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
@@ -2585,6 +2586,36 @@ def test_sync_resolves_its_end_once(
                 ) == (start_ts, end_ts)
 
 
+@pytest.mark.parametrize(('internal_cause', 'expected'), [
+    (FailureCause.RATE_LIMITED, FailureCause.RATE_LIMITED),
+    (FailureCause.AUTH, FailureCause.AUTH),
+])
+def test_incomplete_sync_preserves_required_causes(
+        ethereum_manager: EthereumManager,
+        internal_cause: FailureCause,
+        expected: FailureCause,
+) -> None:
+    """Optional NFT failures must not change whether the failed account can recover."""
+    transactions = ethereum_manager.transactions
+    with (
+        patch.object(transactions, '_resolve_query_end', return_value=QueryEnd(
+            timestamp=(end_ts := Timestamp(100)), block=10, failed=frozenset(),
+        )),
+        patch.object(transactions, '_query_range_in_splittable_chunks', side_effect=[
+            RemoteError('private URL', cause=cause)
+            for cause in (
+                FailureCause.NETWORK, internal_cause, FailureCause.NETWORK, FailureCause.BAD_DATA,
+            )
+        ]),
+        patch.object(transactions, 'get_chain_specific_multiaddress_data'),
+        pytest.raises(IncompleteTransactionsQuery) as error,
+    ):
+        transactions.query_chain(Timestamp(0), end_ts, [make_evm_address()])
+
+    assert error.value.cause == expected
+    assert 'private URL' not in str(error.value)
+
+
 def test_sync_settles_every_address_when_query_end_is_unknown(
         ethereum_manager: EthereumManager,
 ) -> None:
@@ -2618,7 +2649,7 @@ def test_sync_settles_every_address_when_query_end_is_unknown(
                 attribute='get_blocknumber_by_time',
                 side_effect=RemoteError(
                     'https://indexer.example/api?apikey=SECRET',
-                    cause=FailureCause.NETWORK,
+                    cause=FailureCause.RATE_LIMITED,
                 ),
             ))
         get_transactions = stack.enter_context(patch.object(inquirer, 'get_transactions'))
@@ -2637,6 +2668,7 @@ def test_sync_settles_every_address_when_query_end_is_unknown(
         wait([task], timeout=10)
 
     assert isinstance(error := exception_of(task), IncompleteTransactionsQuery)
+    assert cause_of(error, FailureCause.INTERNAL) == FailureCause.RATE_LIMITED
     assert all(address in str(error) for address in addresses)
     assert 'SECRET' not in str(error)
     assert get_transactions.call_count == 0

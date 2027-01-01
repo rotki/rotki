@@ -8,7 +8,8 @@ from eth_abi.exceptions import DecodingError
 
 from rotkehlchen.constants.resolver import evm_address_to_identifier
 from rotkehlchen.db.cache import mark_stale_from_ts
-from rotkehlchen.errors.misc import InputError, RemoteError
+from rotkehlchen.errors.cause import FailureCause
+from rotkehlchen.errors.misc import InputError, RemoteError, cause_of
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.locations.chains import location_from_chain_id
 from rotkehlchen.logging import RotkehlchenLogsAdapter
@@ -76,6 +77,7 @@ def discover_flows(
         transactions: EvmTransactions,
         account: ChecksumEvmAddress,
         to_block: int,
+        failure_causes: set[FailureCause] | None = None,
 ) -> bool:
     """Backfill both indexed endpoints for known users, including third-party starts.
 
@@ -157,6 +159,8 @@ def discover_flows(
     except (RemoteError, InputError, DeserializationError, DecodingError, KeyError, ValueError,
             TypeError, AttributeError, OverflowError) as e:
         log.warning('Could not verify Superfluid flows for %s on %s: %s', account, chain, e)
+        if failure_causes is not None:
+            failure_causes.add(cause_of(e, FailureCause.BAD_DATA))
         return False
 
     with database.user_write() as cursor:

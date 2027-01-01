@@ -3,6 +3,7 @@ import { onScopeDispose } from 'vue';
 import { useTokenDetectionOrchestrator } from '@/modules/balances/blockchain/use-token-detection-orchestrator';
 import { logger } from '@/modules/core/common/logging/logging';
 import { useBalanceInvestigationRecovery } from '@/modules/history/data-issues/use-data-issues-auto-reload';
+import { useTransactionRetryScheduler } from '@/modules/history/events/tx/use-transaction-retry-scheduler';
 import { useMonitorWatchers } from '@/modules/shell/app/use-monitor-watchers';
 import { useBalanceRefreshScheduler } from './schedulers/use-balance-refresh-scheduler';
 import { useEvmStatusScheduler } from './schedulers/use-evm-status-scheduler';
@@ -36,6 +37,7 @@ export function useSessionMonitor(): SessionMonitor {
   const passwordCheckScheduler = usePasswordCheckScheduler();
 
   useMonitorWatchers();
+  useTransactionRetryScheduler();
   useBalanceInvestigationRecovery(connected);
   useTokenDetectionOrchestrator();
 

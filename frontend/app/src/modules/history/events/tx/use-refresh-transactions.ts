@@ -12,6 +12,7 @@ import { historySyncFlow } from '@/modules/history/events/tx/history-sync.flow';
 import { historySyncActivity } from '@/modules/history/events/tx/sync.activity';
 import { HISTORY_STALE_AFTER, type RefreshTargets, useHistoryRefreshPolicy } from '@/modules/history/events/tx/use-history-refresh-policy';
 import { useRefreshHandlers } from '@/modules/history/events/tx/use-refresh-handlers';
+import { useTransactionRetries } from '@/modules/history/events/tx/use-transaction-retries';
 import { useTransactionSync } from '@/modules/history/events/tx/use-transaction-sync';
 import { UNDECODED_BREAKDOWN_ID, useUndecodedTransactionsStatus } from '@/modules/history/events/tx/use-undecoded-transactions-status';
 import { useDecodingStatusStore } from '@/modules/history/use-decoding-status-store';
@@ -20,6 +21,7 @@ import { type ActivityId, useNativeTask } from '@/modules/task-center/use-native
 
 interface UseRefreshTransactionsReturn {
   refreshTransactions: (params?: RefreshTransactionsParams) => Promise<void>;
+  retryTransactions: (accounts: RefreshTargets['accounts'], attempt: number) => Promise<void>;
 }
 
 /**
@@ -49,6 +51,7 @@ export function useRefreshTransactions(): UseRefreshTransactionsReturn {
   const { fetchUndecodedTransactionsBreakdown } = useUndecodedTransactionsStatus();
   const { resetUndecodedTransactionsStatus } = useDecodingStatusStore();
 
+  const { schedule } = useTransactionRetries();
   const { syncTransactionsByChains } = useTransactionSync();
   const {
     detectNovelty,
@@ -231,7 +234,7 @@ export function useRefreshTransactions(): UseRefreshTransactionsReturn {
    * that tests it from inside `run` is handed the in-flight promise and the branch never executes.
    */
   async function refreshOnce(params: RefreshTransactionsParams, wave: RefreshWave): Promise<void> {
-    const { chains = [], disableEvmEvents = false, payload = {}, userInitiated = false } = params;
+    const { chains = [], payload = {}, userInitiated = false } = params;
     const fullRefresh = Object.keys(payload).length === 0;
 
     const accountRead = accountsPending();
@@ -260,6 +263,33 @@ export function useRefreshTransactions(): UseRefreshTransactionsReturn {
       userInitiated,
     });
 
+    await submitRefresh(targets, wave, params);
+    if (wave === RefreshWave.INITIAL)
+      drainPending(params);
+  }
+
+  /** Recovery has an exact scope, independent of freshness and accounts added since the failure. */
+  async function retryTransactions(accounts: RefreshTargets['accounts'], attempt: number): Promise<void> {
+    await submitRefresh({
+      accounts,
+      banks: [],
+      decodableAccounts: accounts,
+      exchanges: [],
+      fullRefresh: false,
+      queryBanks: false,
+      queryExchanges: false,
+      shouldShowSyncProgress: false,
+      usedBanks: [],
+      usedExchanges: [],
+    }, RefreshWave.CONTINUATION, {}, attempt);
+  }
+
+  async function submitRefresh(
+    targets: RefreshTargets,
+    wave: RefreshWave,
+    { userInitiated = false, disableEvmEvents = false, payload }: RefreshTransactionsParams,
+    attempt = 0,
+  ): Promise<void> {
     const umbrellaId = historySyncActivity.id();
 
     await submitTask({
@@ -269,11 +299,14 @@ export function useRefreshTransactions(): UseRefreshTransactionsReturn {
       rerunnable: false,
       staleAfter: HISTORY_STALE_AFTER,
       userStarted: userInitiated,
-      run: async (): Promise<Result<void, TaskError>> => {
+      run: async ({ cancelled }): Promise<Result<void, TaskError>> => {
         initializeRefresh(targets, wave);
 
         try {
-          return await executeOperations(targets, disableEvmEvents, payload.queries, umbrellaId);
+          const outcome = await executeOperations(targets, disableEvmEvents, payload?.queries, umbrellaId);
+          if (!cancelled())
+            schedule(targets.accounts, attempt + 1);
+          return outcome;
         }
         catch (error) {
           logger.error(error);
@@ -286,9 +319,6 @@ export function useRefreshTransactions(): UseRefreshTransactionsReturn {
       },
       title: t('task_center.group.history_sync'),
     });
-
-    if (wave === RefreshWave.INITIAL)
-      drainPending(params);
   }
 
   async function refreshTransactions(params: RefreshTransactionsParams = {}): Promise<void> {
@@ -302,5 +332,6 @@ export function useRefreshTransactions(): UseRefreshTransactionsReturn {
 
   return {
     refreshTransactions,
+    retryTransactions,
   };
 }
