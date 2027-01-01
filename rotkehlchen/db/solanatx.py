@@ -139,6 +139,10 @@ class DBSolanaTx(DBCommonTx[SolanaAddress, SolanaTransaction, Signature, SolanaT
                     for account_index, address in enumerate(tx.account_keys)
                 ],
             )
+            account_indices: dict[SolanaAddress, int] = {}
+            for index, address in enumerate(tx.account_keys):
+                account_indices.setdefault(address, index)  # First index wins for duplicates.
+
             for instruction in tx.instructions:  # insert instructions
                 instruction_id, _, _ = self.db.write_single_tuple(
                     write_cursor=write_cursor,
@@ -148,7 +152,7 @@ class DBSolanaTx(DBCommonTx[SolanaAddress, SolanaTransaction, Signature, SolanaT
                         tx_id,
                         instruction.execution_index,
                         TOP_LEVEL_PARENT if instruction.parent_execution_index is None else instruction.parent_execution_index,  # noqa: E501
-                        tx.account_keys.index(instruction.program_id),
+                        account_indices[instruction.program_id],
                         instruction.data,
                     ),
                     relevant_address=None,
@@ -159,7 +163,7 @@ class DBSolanaTx(DBCommonTx[SolanaAddress, SolanaTransaction, Signature, SolanaT
                         tuple_type='solana_instruction_account',
                         query='INSERT OR IGNORE INTO solana_tx_instruction_accounts(instruction_id, account_order, account_index, tx_id) VALUES (?, ?, ?, ?)',  # noqa: E501
                         tuples=[  # insert instruction accounts
-                            (instruction_id, order, tx.account_keys.index(account_address), tx_id)
+                            (instruction_id, order, account_indices[account_address], tx_id)
                             for order, account_address in enumerate(instruction.accounts)
                         ],
                     )

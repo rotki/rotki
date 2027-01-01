@@ -686,7 +686,8 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
         - a flag which is True if balances refresh is needed
         - A list of decoders to reload or None if no need
         """
-        log.debug(f'Starting decoding of solana transaction {transaction.signature!s}')
+        signature = str(transaction.signature)
+        log.debug(f'Starting decoding of solana transaction {signature}')
 
         if (tx_id := transaction.db_id) == -1:
             with self.database.conn.read_ctx() as read_cursor:
@@ -694,12 +695,12 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
 
         if len(transaction.account_keys) == 0 or len(transaction.instructions) == 0:
             log.warning(
-                f'Solana transaction {transaction.signature!s} '
+                f'Solana transaction {signature} '
                 f'has empty instructions or accounts. Ignoring this transaction.',
             )
             self._write_new_tx_events_to_the_db(
                 events=[],  # marks the tx as decoded and adds to the ignored action ids since there are no events.  # noqa: E501
-                action_id=str(transaction.signature),
+                action_id=signature,
                 db_id=tx_id,
                 write_buffer=write_buffer,
             )
@@ -712,7 +713,7 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
             events = [fee_event] if fee_event is not None else []
             self._write_new_tx_events_to_the_db(
                 events=events,
-                action_id=str(transaction.signature),
+                action_id=signature,
                 db_id=tx_id,
                 write_buffer=write_buffer,
             )
@@ -743,7 +744,7 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
                     self.msg_aggregator,
                     SupportedBlockchain.SOLANA,
                     method,
-                    str(context.transaction.signature),
+                    signature,
                     *(context, *args),
                 )
                 if err:
@@ -771,7 +772,7 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
 
         self._write_new_tx_events_to_the_db(
             events=events,
-            action_id=str(transaction.signature),
+            action_id=signature,
             db_id=tx_id,
             write_buffer=write_buffer,
         )
