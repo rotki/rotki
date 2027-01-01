@@ -27,8 +27,7 @@
       "coingecko",
       "defillama",
       "cryptocompare",
-      "uniswapv2",
-      "uniswapv3"
+      "onchain"
     ],
     "historical_price_oracles": [
       "cryptocompare",

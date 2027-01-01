@@ -345,7 +345,7 @@ def test_set_settings(rotkehlchen_api_server: APIServer) -> None:
         elif setting == 'btc_mempool_api':
             value = 'http://localhost:4080'
         elif setting == 'current_price_oracles':
-            value = ['coingecko', 'cryptocompare', 'uniswapv2', 'uniswapv3']
+            value = ['coingecko', 'cryptocompare', 'onchain']
         elif setting == 'historical_price_oracles':
             value = ['coingecko', 'cryptocompare']
         elif setting == 'evm_indexers_order':

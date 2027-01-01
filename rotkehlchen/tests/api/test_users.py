@@ -17,9 +17,16 @@ from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.concurrency import cancellable_sleep
 from rotkehlchen.constants.misc import USERDB_NAME, USERSDIR_NAME
+from rotkehlchen.data_migrations.manager import MIGRATION_LIST, DataMigrationManager
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.drivers.sqlite import DBConnection, DBConnectionType
-from rotkehlchen.db.settings import ROTKEHLCHEN_DB_VERSION, DBSettings
+from rotkehlchen.db.settings import (
+    DEFAULT_CURRENT_PRICE_ORACLES,
+    DEFAULT_HISTORICAL_PRICE_ORACLES,
+    ROTKEHLCHEN_DB_VERSION,
+    CachedSettings,
+    DBSettings,
+)
 from rotkehlchen.errors.api import (
     AuthenticationError,
     PremiumAuthenticationError,
@@ -731,8 +738,7 @@ def test_user_logout(
     assert requests.get(
         api_url_for(rotkehlchen_api_server, 'specific_async_tasks_resource', task_id=task_id),
     ).json()['result']['status'] == 'not-found'
-    assert Inquirer._uniswapv2 is None
-    assert Inquirer._uniswapv3 is None
+    assert Inquirer._onchain is None
     with pytest.raises(AssertionError):
         PriceHistorian()  # raises error because we don't have any instance and we aren't providing the init arguments here.  # noqa: E501
 
@@ -812,6 +818,42 @@ def test_user_logout_under_concurrent_api_load(
     # and the server must still answer normally after the dust settles
     response = requests.get(api_url_for(rotkehlchen_api_server, 'usersresource'))
     assert assert_proper_sync_response_with_result(response)[username] == 'loggedout'
+
+
+@pytest.mark.parametrize('include_cryptocompare_key', [False])
+def test_oracle_defaults_on_first_login_after_migration(
+        rotkehlchen_api_server: APIServer,
+        username: str,
+        db_password: str,
+) -> None:
+    """Removing the only configured oracle must activate the defaults before login returns."""
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    with rotki.data.db.user_write() as cursor:
+        cursor.executemany('INSERT OR REPLACE INTO settings(name, value) VALUES (?, ?)', [
+            ('last_data_migration', '24'),
+            ('current_price_oracles', '["cryptocompare"]'),
+            ('historical_price_oracles', '["cryptocompare"]'),
+        ])
+
+    url = api_url_for(rotkehlchen_api_server, 'usersbynameresource', name=username)
+    assert_simple_ok_response(requests.patch(url, json={'action': 'logout'}))
+    migrate = DataMigrationManager.maybe_migrate_data
+    with ExitStack() as stack:
+        patch_no_op_unlock(rotki, stack, should_mock_settings=False)
+        stack.enter_context(patch.object(DataMigrationManager, 'maybe_migrate_data', migrate))
+        stack.enter_context(patch(
+            'rotkehlchen.data_migrations.manager.MIGRATION_LIST',
+            [migration for migration in MIGRATION_LIST if migration.version == 25],
+        ))
+        assert_proper_sync_response_with_result(requests.post(url, json={
+            'password': db_password, 'sync_approval': 'unknown', 'async_query': False,
+        }))
+
+    settings = CachedSettings().get_settings()
+    assert settings.historical_price_oracles == DEFAULT_HISTORICAL_PRICE_ORACLES
+    assert settings.current_price_oracles == DEFAULT_CURRENT_PRICE_ORACLES
+    assert PriceHistorian()._oracles == DEFAULT_HISTORICAL_PRICE_ORACLES
+    assert Inquirer()._oracles == list(DEFAULT_CURRENT_PRICE_ORACLES)
 
 
 def test_user_login(

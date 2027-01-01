@@ -16,7 +16,7 @@ from rotkehlchen.chain.ethereum.utils import should_update_protocol_cache
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE, CPT_AAVE_V2, CPT_AAVE_V3
 from rotkehlchen.chain.evm.decoding.compound.v3.constants import CPT_COMPOUND_V3
 from rotkehlchen.chain.evm.decoding.spark.constants import CPT_SPARK
-from rotkehlchen.constants.assets import A_PAX, A_SOL, A_STETH, A_USD, A_USDT
+from rotkehlchen.constants.assets import A_ETH, A_PAX, A_SOL, A_STETH, A_USD, A_USDT
 from rotkehlchen.constants.misc import GLOBALDB_NAME, GLOBALDIR_NAME
 from rotkehlchen.constants.prices import (
     BITCOIN_GENESIS_BLOCK_TS,
@@ -1962,8 +1962,14 @@ def test_upgrade_v18_v19(
             (A_USDT.identifier, AssetFlag.REBASING),
         )
         assert write_cursor.execute(
-            "SELECT COUNT(*) FROM price_history_source_types WHERE type IN ('L', 'M')",
+            "SELECT COUNT(*) FROM price_history_source_types WHERE type IN ('L', 'M', 'N')",
         ).fetchone()[0] == 0
+        write_cursor.executemany(
+            'INSERT INTO price_history(from_asset, to_asset, source_type, timestamp, price) '
+            "VALUES ('ETH', 'USD', ?, ?, ?)",
+            [('G', 1700000000, '10.1234567890123456789'), ('H', 1700000001, '20'),
+             ('G', 1700000002, '30'), ('H', 1700000002, '31'), ('A', 1700000002, '32')],
+        )
         assert not table_exists(write_cursor, 'historical_price_misses')
         assert not table_exists(write_cursor, 'nft_metadata')
         assert write_cursor.execute(
@@ -2065,8 +2071,27 @@ def test_upgrade_v18_v19(
     assert A_USDT.identifier in GlobalDBHandler.get_asset_ids_with_flag(AssetFlag.REBASING)
     with globaldb.conn.read_ctx() as cursor:
         assert cursor.execute(
-            "SELECT seq FROM price_history_source_types WHERE type IN ('L', 'M') ORDER BY seq",
-        ).fetchall() == [(12,), (13,)]
+            "SELECT seq FROM price_history_source_types WHERE type IN ('L', 'M', 'N') ORDER BY seq",  # noqa: E501
+        ).fetchall() == [(12,), (13,), (14,)]
+        assert cursor.execute(
+            "SELECT type FROM price_history_source_types WHERE type IN ('G', 'H')",
+        ).fetchone() is None
+        assert cursor.execute(
+            "SELECT timestamp, source_type, price FROM price_history WHERE from_asset='ETH' "
+            "AND to_asset='USD' AND timestamp BETWEEN 1700000000 AND 1700000002 "
+            "ORDER BY timestamp, source_type",
+        ).fetchall() == [
+            (1700000000, 'N', '10.1234567890123456789'), (1700000001, 'N', '20'),
+            (1700000002, 'A', '32'), (1700000002, 'N', '31'),
+        ]
+        assert (price := globaldb.get_historical_price(
+            from_asset=A_ETH,
+            to_asset=A_USD,
+            timestamp=Timestamp(1700000002),
+            max_seconds_distance=0,
+            sources=(HistoricalPriceOracle.ONCHAIN,),
+        )) is not None
+        assert price.price == 31
         assert cursor.execute(
             "SELECT seq FROM token_kinds WHERE token_kind='F'",
         ).fetchone() == (6,)
@@ -2121,6 +2146,53 @@ def test_upgrade_v18_v19(
         all_flagged = unsupported_ids | supply_ids | debt_ids
         assert spark_savings_v1_ids.isdisjoint(all_flagged)
         assert spark_savings_v2_spusdc not in all_flagged
+
+
+@pytest.mark.parametrize('has_onchain', [False, True])
+def test_reopen_v19_with_uniswap_sources(
+        globaldb: GlobalDBHandler,
+        messages_aggregator: MessagesAggregator,
+        has_onchain: bool,
+) -> None:
+    """Earlier development builds wrote v19 with legacy sources and cached misses."""
+    with globaldb.conn.write_ctx() as cursor:
+        cursor.executemany(
+            'INSERT INTO price_history_source_types(type, seq) VALUES (?, ?)',
+            [('G', 7), ('H', 8)],
+        )
+        if has_onchain:
+            cursor.execute("INSERT INTO price_history VALUES('ETH', 'USD', 'N', 123, '42')")
+            cursor.execute("INSERT INTO historical_price_misses VALUES('ETH', 'N', 100, 200)")
+        else:
+            cursor.execute("DELETE FROM price_history_source_types WHERE type='N'")
+        cursor.executemany(
+            "INSERT INTO price_history VALUES('ETH', 'USD', ?, 123, ?)",
+            [('G', '12'), ('H', '22')],
+        )
+        cursor.executemany(
+            "INSERT INTO historical_price_misses VALUES('ETH', ?, 100, 200)", [('G',), ('B',)],
+        )
+
+    for _ in range(2):
+        maybe_upgrade_globaldb(
+            connection=globaldb.conn,
+            global_dir=globaldb._data_directory / GLOBALDIR_NAME,  # type: ignore
+            db_filename=GLOBALDB_NAME,
+            msg_aggregator=messages_aggregator,
+        )
+        with globaldb.conn.read_ctx() as cursor:
+            assert cursor.execute(
+                "SELECT source_type, price FROM price_history WHERE from_asset='ETH' "
+                "AND to_asset='USD' AND timestamp=123",
+            ).fetchall() == [('N', '42' if has_onchain else '22')]
+            assert cursor.execute(
+                "SELECT type FROM price_history_source_types WHERE type IN ('G', 'H')",
+            ).fetchone() is None
+            assert cursor.execute(
+                "SELECT source_type FROM historical_price_misses WHERE from_asset='ETH' "
+                'AND timestamp=100',
+            ).fetchall() == [('B',)]
+            assert cursor.execute('PRAGMA foreign_key_check').fetchone() is None
 
 
 @pytest.mark.parametrize('custom_globaldb', ['v2_global.db'])

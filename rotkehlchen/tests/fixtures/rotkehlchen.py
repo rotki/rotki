@@ -514,8 +514,7 @@ def initialize_mock_rotkehlchen_instance(
         historical_price_oracles_order = (
             HistoricalPriceOracle.COINGECKO,
             HistoricalPriceOracle.DEFILLAMA,
-            HistoricalPriceOracle.UNISWAPV3,
-            HistoricalPriceOracle.UNISWAPV2,
+            HistoricalPriceOracle.ONCHAIN,
         )
     PriceHistorian().set_oracles_order(historical_price_oracles_order)
     inquirer_inject_evm_managers_set_order(

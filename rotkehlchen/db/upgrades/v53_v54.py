@@ -587,6 +587,34 @@ def _convert_margin_positions(db: DBHandler, write_cursor: DBCursor) -> None:
             )
 
 
+def replace_uniswap_oracles(write_cursor: DBCursor) -> None:
+    """Keep the first position of either legacy oracle in each configured order."""
+    rows = write_cursor.execute(
+        "SELECT name, value FROM settings WHERE name IN "
+        "('current_price_oracles', 'historical_price_oracles') AND value LIKE '%uniswapv%'",
+    ).fetchall()
+    for setting_name, value in rows:
+        try:
+            oracles = json.loads(value)
+        except (TypeError, json.JSONDecodeError) as e:
+            log.warning('Leaving %s that cannot be parsed as it is: %s', setting_name, e)
+            continue
+
+        if not isinstance(oracles, list) or not all(isinstance(x, str) for x in oracles):
+            continue
+        if not any(oracle in ('uniswapv2', 'uniswapv3') for oracle in oracles):
+            continue
+
+        new_oracles = list(dict.fromkeys(
+            'onchain' if oracle in ('uniswapv2', 'uniswapv3') else oracle
+            for oracle in oracles
+        ))
+        write_cursor.execute(
+            'UPDATE settings SET value=? WHERE name=?',
+            (json.dumps(new_oracles), setting_name),
+        )
+
+
 @enter_exit_debug_log(name='UserDB v53->v54 upgrade')
 def upgrade_v53_to_v54(db: DBHandler, progress_handler: DBUpgradeProgressHandler) -> None:
     """Upgrades the DB from v53 to v54. This happened in 1.45."""
@@ -1414,5 +1442,9 @@ CREATE TABLE IF NOT EXISTS cost_basis_checkpoints (
     @progress_step(description='Converting closed margin positions to history events')
     def _add_margin_events(write_cursor: DBCursor) -> None:
         _convert_margin_positions(db, write_cursor)
+
+    @progress_step(description='Replace Uniswap V2 and V3 price oracles with onchain prices.')
+    def _replace_uniswap_oracles(write_cursor: DBCursor) -> None:
+        replace_uniswap_oracles(write_cursor)
 
     perform_userdb_upgrade_steps(db=db, progress_handler=progress_handler, should_vacuum=True)

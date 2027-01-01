@@ -422,6 +422,19 @@ def test_historical_price_write_requires_source_type(
         )
 
 
+def test_onchain_price_source(rotkehlchen_api_server: APIServer) -> None:
+    """Only the unified onchain source can be written for Uniswap prices."""
+    url = api_url_for(rotkehlchen_api_server, 'historicalassetspriceresource')
+    payload = {'from_asset': 'ETH', 'to_asset': 'USD', 'timestamp': 1700000111, 'price': '2000'}
+    for source in ('uniswapv2', 'uniswapv3'):
+        assert_error_response(
+            response=requests.put(url, json={**payload, 'source_type': source}),
+            contained_in_msg=f'Invalid historical price oracle: {source}',
+            status_code=HTTPStatus.BAD_REQUEST,
+        )
+    assert_simple_ok_response(requests.put(url, json={**payload, 'source_type': 'onchain'}))
+
+
 def test_oracle_historical_price_write_operations(
         rotkehlchen_api_server: APIServer,
         globaldb: GlobalDBHandler,

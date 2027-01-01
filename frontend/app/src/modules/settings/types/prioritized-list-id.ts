@@ -76,14 +76,9 @@ export const KRAKEN_PRIO_LIST_ITEM: PrioritizedListItemData<PriceOracle> = {
   identifier: PriceOracle.KRAKEN,
 };
 
-export const UNISWAP2_PRIO_LIST_ITEM: PrioritizedListItemData<PriceOracle> = {
-  icon: getPublicProtocolImagePath('uniswap.svg'),
-  identifier: PriceOracle.UNISWAP2,
-};
-
-export const UNISWAP3_PRIO_LIST_ITEM: PrioritizedListItemData<PriceOracle> = {
-  icon: getPublicProtocolImagePath('uniswap.svg'),
-  identifier: PriceOracle.UNISWAP3,
+export const ONCHAIN_PRIO_LIST_ITEM: PrioritizedListItemData<PriceOracle> = {
+  icon: getPublicProtocolImagePath('ethereum.svg'),
+  identifier: PriceOracle.ONCHAIN,
 };
 
 export const ETHERSCAN_PRIO_LIST_ITEM: PrioritizedListItemData<EvmIndexer> = {

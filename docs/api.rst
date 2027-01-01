@@ -301,7 +301,7 @@ Query oracle prices
 
    :query string[optional] from_asset: Filter by ``price_history.from_asset``
    :query string[optional] to_asset: Filter by ``price_history.to_asset``
-   :query string[optional] source_type: Price oracle/source filter. Accepted values are db chars ``A``..``I`` and ``M`` (case-insensitive) or oracle names ``manual``, ``coingecko``, ``cryptocompare``, ``fiat`` (preferred), ``xratescom`` (legacy alias), ``manualcurrent``/``manual_current``, ``defillama``, ``uniswap2``/``uniswapv2``, ``uniswap3``/``uniswapv3``, ``alchemy``, ``ecb``. ``blockchain`` is rejected because it is not stored in ``price_history``.
+   :query string[optional] source_type: Price oracle/source filter. Accepted values are db chars ``A``..``F``, ``I``, ``M`` and ``N`` (case-insensitive) or oracle names ``manual``, ``coingecko``, ``cryptocompare``, ``fiat`` (preferred), ``xratescom`` (legacy alias), ``manualcurrent``/``manual_current``, ``defillama``, ``onchain``, ``alchemy``, ``ecb``. ``blockchain`` is rejected because it is not stored in ``price_history``.
    :query integer[optional] from_timestamp: Inclusive lower bound for ``timestamp``
    :query integer[optional] to_timestamp: Inclusive upper bound for ``timestamp``
    :query integer[optional] limit: Number of rows to return. Defaults to ``100``.
@@ -310,7 +310,7 @@ Query oracle prices
    :resjson list result.entries: A list of matching ``price_history`` rows.
    :resjson string from_asset: The source asset identifier.
    :resjson string to_asset: The quote asset identifier.
-   :resjson string source_type: Oracle source name (``manual``, ``coingecko``, ``cryptocompare``, ``fiat``, ``manualcurrent``, ``defillama``, ``uniswapv2``, ``uniswapv3``, ``alchemy``, ``ecb``).
+   :resjson string source_type: Oracle source name (``manual``, ``coingecko``, ``cryptocompare``, ``fiat``, ``manualcurrent``, ``defillama``, ``onchain``, ``alchemy``, ``ecb``).
    :resjson integer timestamp: UNIX timestamp in seconds.
    :resjson string price: Price stored as string.
    :resjson int result.entries_found: The number of entries matching the requested supplied filters.
@@ -2664,24 +2664,23 @@ Query the latest price of assets
               "assets": {
                   "BTC": ["34758.11", 1],
                   "ETH": ["1302.62", 2],
-                  "EUR": ["1.209", 7],
+                  "EUR": ["1.209", 6],
                   "eip155:1/erc20:0x514910771AF9Ca656af840dff83E8264EcF986CA": ["20.29", 1],
-                  "USD": ["1", 7]
+                  "USD": ["1", 4]
               },
               "target_asset": "USD",
               "oracles": {
                 "coingecko": 1,
                 "cryptocompare": 2,
-                "uniswapv2": 3,
-                "uniswapv3": 4,
-                "manualcurrent": 5,
-                "blockchain": 6,
-                "fiat": 7,
-                "defillama": 8,
-                "kraken": 9,
-                "alchemy": 10,
-                "moralis": 11,
-                "birdeye": 12
+                "onchain": 3,
+                "manualcurrent": 4,
+                "blockchain": 5,
+                "fiat": 6,
+                "defillama": 7,
+                "kraken": 8,
+                "alchemy": 9,
+                "moralis": 10,
+                "birdeye": 11
               }
           },
           "message": ""
@@ -3022,7 +3021,7 @@ Query the historical price of assets
    :reqjson string to_asset: The asset against which the price is given.
    :reqjson int timestamp: The unix timestamp for which to save the price.
    :reqjson string price: Price at the timestamp given.
-   :reqjson string source_type: Required. Historical price source/oracle. Common values include ``manual``, ``coingecko``, ``cryptocompare``, ``fiat``, ``defillama``, ``uniswapv2``, ``uniswapv3`` and ``alchemy``.
+   :reqjson string source_type: Required. Historical price source/oracle. Common values include ``manual``, ``coingecko``, ``cryptocompare``, ``fiat``, ``defillama``, ``onchain`` and ``alchemy``.
 
 
    **Example Response**:

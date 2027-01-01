@@ -22,8 +22,7 @@ const sourceLabels: Record<string, string> = {
   manual: 'Manual',
   manualcurrent: 'Manual (current)',
   moralis: 'Moralis',
-  uniswapv2: 'Uniswap V2',
-  uniswapv3: 'Uniswap V3',
+  onchain: 'Onchain prices',
   xratescom: 'x-rates.com',
 };
 

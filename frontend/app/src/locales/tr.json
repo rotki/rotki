@@ -4837,8 +4837,7 @@
   },
   "oracles": {
     "manual_current": "Özel fiyat",
-    "uniswap_v2": "Uniswap V2",
-    "uniswap_v3": "Uniswap V3"
+    "onchain": "Zincir üstü fiyatlar"
   },
   "overall_balances": {
     "loading": "YÜKLENİYOR",

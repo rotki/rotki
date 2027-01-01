@@ -149,8 +149,7 @@ export const SUGGESTION_PROVIDERS: SuggestionProvider[] = [
       suggestedValue: [
         PriceOracle.DEFILLAMA,
         PriceOracle.COINGECKO,
-        PriceOracle.UNISWAP2,
-        PriceOracle.UNISWAP3,
+        PriceOracle.ONCHAIN,
       ],
       description: t('settings_suggestions.current_price_oracles_v1_43'),
     }),
@@ -163,8 +162,7 @@ export const SUGGESTION_PROVIDERS: SuggestionProvider[] = [
       suggestedValue: [
         PriceOracle.DEFILLAMA,
         PriceOracle.COINGECKO,
-        PriceOracle.UNISWAP3,
-        PriceOracle.UNISWAP2,
+        PriceOracle.ONCHAIN,
       ],
       description: t('settings_suggestions.historical_price_oracles_v1_43'),
     }),

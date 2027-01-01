@@ -197,7 +197,7 @@ if TYPE_CHECKING:
     from rotkehlchen.chain.arbitrum_one.manager import ArbitrumOneManager
     from rotkehlchen.chain.base.manager import BaseManager
     from rotkehlchen.chain.ethereum.manager import EthereumManager
-    from rotkehlchen.chain.ethereum.oracles.uniswap import UniswapV2Oracle, UniswapV3Oracle
+    from rotkehlchen.chain.ethereum.oracles.onchain import OnchainPriceOracle
     from rotkehlchen.chain.evm.manager import EvmManager
     from rotkehlchen.chain.gnosis.manager import GnosisManager
     from rotkehlchen.chain.optimism.manager import OptimismManager
@@ -240,8 +240,7 @@ CurrentPriceOracleInstance = Union[
     'Defillama',
     'Kraken',
     'Moralis',
-    'UniswapV3Oracle',
-    'UniswapV2Oracle',
+    'OnchainPriceOracle',
     'ManualCurrentOracle',
 ]
 
@@ -470,8 +469,7 @@ class Inquirer:
     _defillama: Defillama
     _kraken: Kraken
     _manualcurrent: ManualCurrentOracle
-    _uniswapv2: UniswapV2Oracle | None = None
-    _uniswapv3: UniswapV3Oracle | None = None
+    _onchain: OnchainPriceOracle | None = None
     _evm_managers: dict[ChainID, EvmManager]
     _oracle_state: CurrentOracleState | None = None
     _msg_aggregator: MessagesAggregator
@@ -617,11 +615,9 @@ class Inquirer:
 
     @staticmethod
     def add_defi_oracles(
-            uniswap_v2: UniswapV2Oracle | None,
-            uniswap_v3: UniswapV3Oracle | None,
+            onchain: OnchainPriceOracle | None,
     ) -> None:
-        Inquirer()._uniswapv2 = uniswap_v2
-        Inquirer()._uniswapv3 = uniswap_v3
+        Inquirer()._onchain = onchain
 
     @staticmethod
     def get_cached_current_price_entry(
@@ -679,7 +675,7 @@ class Inquirer:
         new_oracles_not_onchain: list[CurrentPriceOracle] = []
         new_oracle_instances_not_onchain = []
         for oracle, oracle_instance in zip(new_oracles, new_oracle_instances, strict=True):
-            if oracle not in (CurrentPriceOracle.UNISWAPV2, CurrentPriceOracle.UNISWAPV3):
+            if oracle != CurrentPriceOracle.ONCHAIN:
                 new_oracles_not_onchain.append(oracle)
                 new_oracle_instances_not_onchain.append(oracle_instance)
 
@@ -2188,8 +2184,7 @@ class Inquirer:
         again is required.
         """
         inquirer = Inquirer()
-        inquirer._uniswapv2 = None
-        inquirer._uniswapv3 = None
+        inquirer._onchain = None
         inquirer._oracle_state = None
         Inquirer.valuation_excluded_ids = frozenset()
         # Calls of the old session may outlive the logout. Wake their waiters and drop their

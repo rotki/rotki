@@ -1,5 +1,5 @@
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from rotkehlchen.logging import enter_exit_debug_log
 from rotkehlchen.types import ExternalService
@@ -10,11 +10,7 @@ if TYPE_CHECKING:
     from rotkehlchen.rotkehlchen import Rotkehlchen
 
 
-CRYPTOCOMPARE_ORACLE = 'cryptocompare'
-ORACLE_SETTINGS_DEFAULTS = {
-    'current_price_oracles': ['defillama', 'coingecko', 'uniswapv2', 'uniswapv3'],
-    'historical_price_oracles': ['defillama', 'coingecko', 'uniswapv3', 'uniswapv2'],
-}
+CRYPTOCOMPARE_ORACLE: Final = 'cryptocompare'
 
 
 @enter_exit_debug_log()
@@ -31,7 +27,7 @@ def data_migration_25(rotki: Rotkehlchen, progress_handler: MigrationProgressHan
             ).fetchone()[0] != 0:
                 return
 
-            for setting_name, default_oracles in ORACLE_SETTINGS_DEFAULTS.items():
+            for setting_name in ('current_price_oracles', 'historical_price_oracles'):
                 if (result := write_cursor.execute(
                     'SELECT value FROM settings WHERE name=?',
                     (setting_name,),
@@ -43,12 +39,12 @@ def data_migration_25(rotki: Rotkehlchen, progress_handler: MigrationProgressHan
                     continue
 
                 new_oracles = [oracle for oracle in oracles if oracle != CRYPTOCOMPARE_ORACLE]
-                write_cursor.execute(
-                    'UPDATE settings SET value=? WHERE name=?',
-                    (
-                        json.dumps(new_oracles if len(new_oracles) != 0 else default_oracles),
-                        setting_name,
-                    ),
-                )
+                if not new_oracles:  # A missing setting uses the current default order.
+                    write_cursor.execute('DELETE FROM settings WHERE name=?', (setting_name,))
+                else:
+                    write_cursor.execute(
+                        'UPDATE settings SET value=? WHERE name=?',
+                        (json.dumps(new_oracles), setting_name),
+                    )
 
     perform_userdb_migration_steps(rotki, progress_handler, should_vacuum=False)

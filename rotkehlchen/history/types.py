@@ -7,7 +7,7 @@ from rotkehlchen.utils.mixins.enums import DBCharEnumMixIn
 from .deserialization import deserialize_price
 
 if TYPE_CHECKING:
-    from rotkehlchen.chain.ethereum.oracles.uniswap import UniswapV2Oracle, UniswapV3Oracle
+    from rotkehlchen.chain.ethereum.oracles.onchain import OnchainPriceOracle
     from rotkehlchen.externalapis.alchemy import Alchemy
     from rotkehlchen.externalapis.birdeye import Birdeye
     from rotkehlchen.externalapis.coingecko import Coingecko
@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from rotkehlchen.externalapis.moralis import Moralis
     from rotkehlchen.history.price_oracles.coinbase import CoinbaseHistoricalPriceOracle
 
-HistoricalPriceOracleInstance = Union['Coingecko', 'Cryptocompare', 'Defillama', 'Alchemy', 'Moralis', 'Birdeye', 'CoinbaseHistoricalPriceOracle', 'UniswapV2Oracle', 'UniswapV3Oracle']  # noqa: E501
+HistoricalPriceOracleInstance = Union['Coingecko', 'Cryptocompare', 'Defillama', 'Alchemy', 'Moralis', 'Birdeye', 'CoinbaseHistoricalPriceOracle', 'OnchainPriceOracle']  # noqa: E501
 
 
 class HistoricalPriceOracle(DBCharEnumMixIn, OracleSource):
@@ -27,13 +27,12 @@ class HistoricalPriceOracle(DBCharEnumMixIn, OracleSource):
     XRATESCOM = 4
     MANUAL_CURRENT = 5
     DEFILLAMA = 6
-    UNISWAPV2 = 7
-    UNISWAPV3 = 8
     ALCHEMY = 9
     MORALIS = 10
     COINBASE = 11
     BIRDEYE = 12
     ECB = 13
+    ONCHAIN = 14
 
 
 NOT_EXPOSED_SOURCES = (
@@ -44,8 +43,7 @@ NOT_EXPOSED_SOURCES = (
 DEFAULT_HISTORICAL_PRICE_ORACLES_ORDER = (
     HistoricalPriceOracle.DEFILLAMA,
     HistoricalPriceOracle.COINGECKO,
-    HistoricalPriceOracle.UNISWAPV3,
-    HistoricalPriceOracle.UNISWAPV2,
+    HistoricalPriceOracle.ONCHAIN,
 )
 
 # Oracles whose historical endpoint has daily granularity: one price per UTC day.

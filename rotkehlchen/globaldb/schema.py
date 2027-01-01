@@ -247,10 +247,6 @@ INSERT OR IGNORE INTO price_history_source_types(type, seq) VALUES ('D', 4);
 INSERT OR IGNORE INTO price_history_source_types(type, seq) VALUES ('E', 5);
 /* DEFILLAMA */
 INSERT OR IGNORE INTO price_history_source_types(type, seq) VALUES ('F', 6);
-/* UNISWAPV2 */
-INSERT OR IGNORE INTO price_history_source_types(type, seq) VALUES ('G', 7);
-/* UNISWAPV3 */
-INSERT OR IGNORE INTO price_history_source_types(type, seq) VALUES ('H', 8);
 /* ALCHEMY */
 INSERT OR IGNORE INTO price_history_source_types(type, seq) VALUES ('I', 9);
 /* MORALIS */
@@ -261,6 +257,8 @@ INSERT OR IGNORE INTO price_history_source_types(type, seq) VALUES ('K', 11);
 INSERT OR IGNORE INTO price_history_source_types(type, seq) VALUES ('L', 12);
 /* ECB */
 INSERT OR IGNORE INTO price_history_source_types(type, seq) VALUES ('M', 13);
+/* ONCHAIN */
+INSERT OR IGNORE INTO price_history_source_types(type, seq) VALUES ('N', 14);
 """
 
 DB_CREATE_PRICE_HISTORY = """

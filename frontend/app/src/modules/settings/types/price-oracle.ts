@@ -13,8 +13,7 @@ export const PriceOracle = {
   MANUAL: 'manual',
   MANUALCURRENT: 'manualcurrent',
   MORALIS: 'moralis',
-  UNISWAP2: 'uniswapv2',
-  UNISWAP3: 'uniswapv3',
+  ONCHAIN: 'onchain',
 } as const;
 
 export type PriceOracle = typeof PriceOracle[keyof typeof PriceOracle];

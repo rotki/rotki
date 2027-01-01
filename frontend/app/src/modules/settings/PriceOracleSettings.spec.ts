@@ -105,7 +105,7 @@ describe('priceOracleSettings', () => {
     it('should keep only real oracles when the order changes', async () => {
       wrapper = createWrapper();
 
-      list(1).vm.$emit('update:modelValue', [PriceOracle.DEFILLAMA, 'not_an_oracle', PriceOracle.COINGECKO]);
+      list(1).vm.$emit('update:modelValue', [PriceOracle.DEFILLAMA, 'uniswapv3', PriceOracle.COINGECKO]);
 
       expect(get(historic.model)).toEqual([PriceOracle.DEFILLAMA, PriceOracle.COINGECKO]);
     });
@@ -159,9 +159,9 @@ describe('priceOracleSettings', () => {
     it('should keep only real oracles when the order changes', async () => {
       wrapper = createWrapper();
 
-      list(0).vm.$emit('update:modelValue', ['not_an_oracle', PriceOracle.UNISWAP3]);
+      list(0).vm.$emit('update:modelValue', ['uniswapv2', PriceOracle.ONCHAIN]);
 
-      expect(get(current.model)).toEqual([PriceOracle.UNISWAP3]);
+      expect(get(current.model)).toEqual([PriceOracle.ONCHAIN]);
     });
 
     it('should drop the previous message once the order changes again', async () => {

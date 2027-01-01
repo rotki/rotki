@@ -158,8 +158,7 @@ def add_settings_to_test_db(
         'historical_price_oracles': [
             HistoricalPriceOracle.COINGECKO,
             HistoricalPriceOracle.DEFILLAMA,
-            HistoricalPriceOracle.UNISWAPV3,
-            HistoricalPriceOracle.UNISWAPV2,
+            HistoricalPriceOracle.ONCHAIN,
         ],
     }
     # Set the given db_settings. The pre-set values have priority unless overridden here
@@ -248,8 +247,7 @@ def populate_test_db(
         'historical_price_oracles': [
             HistoricalPriceOracle.COINGECKO,
             HistoricalPriceOracle.DEFILLAMA,
-            HistoricalPriceOracle.UNISWAPV3,
-            HistoricalPriceOracle.UNISWAPV2,
+            HistoricalPriceOracle.ONCHAIN,
         ],
     }
     if db_settings is not None:

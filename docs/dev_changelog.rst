@@ -40,6 +40,16 @@ Subtract it independently of the debt tokens in ``liability_assets``. The two
 balance series share timestamps and use the same full or changes-only format.
 The debt token classifier now covers Aave V2 and bridged Spark assets such as USDC.e.
 
+Onchain prices
+---------------
+
+Use ``onchain`` in current and historical oracle settings and historical price requests.
+It replaces ``uniswapv2`` and ``uniswapv3`` at the first configured position of either
+oracle. Current price clients should read IDs from the response's ``oracles`` mapping.
+Colibri accepts ``onchain`` or ``N`` as the source filter. The global database migrates
+cached prices to ``N``. For the same asset pair and timestamp, it keeps an existing
+onchain price first, then a V3 price, then a V2 price.
+
 Daily cached prices
 -------------------
 

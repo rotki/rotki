@@ -4715,8 +4715,7 @@
   },
   "oracles": {
     "manual_current": "自定义价格",
-    "uniswap_v2": "Uniswap V2",
-    "uniswap_v3": "Uniswap V3"
+    "onchain": "链上价格"
   },
   "overall_balances": {
     "loading": "加载中",

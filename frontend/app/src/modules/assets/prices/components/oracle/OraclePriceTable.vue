@@ -74,8 +74,7 @@ const sourceBrandColors: Record<string, string> = {
   [PriceOracle.DEFILLAMA]: '#2172e5',
   [PriceOracle.FIAT]: '#85bb65',
   [PriceOracle.MORALIS]: '#1ac6ff',
-  [PriceOracle.UNISWAP2]: '#ff007a',
-  [PriceOracle.UNISWAP3]: '#e50887',
+  [PriceOracle.ONCHAIN]: '#627eea',
 };
 
 type ChipColor = 'grey' | 'primary' | 'secondary' | 'error' | 'warning' | 'info' | 'success';

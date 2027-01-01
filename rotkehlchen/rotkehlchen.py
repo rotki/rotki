@@ -39,7 +39,7 @@ from rotkehlchen.chain.decoding.decoder import decoding_lock
 from rotkehlchen.chain.dogecoin.manager import DogecoinManager
 from rotkehlchen.chain.ethereum.manager import EthereumManager
 from rotkehlchen.chain.ethereum.node_inquirer import EthereumInquirer
-from rotkehlchen.chain.ethereum.oracles.uniswap import UniswapV2Oracle, UniswapV3Oracle
+from rotkehlchen.chain.ethereum.oracles.onchain import OnchainPriceOracle
 from rotkehlchen.chain.evm.contracts import EvmContracts
 from rotkehlchen.chain.evm.names import NamePrioritizer
 from rotkehlchen.chain.evm.nodes import populate_rpc_nodes_in_database
@@ -77,6 +77,7 @@ from rotkehlchen.constants.misc import CONTRACT_TAG_NAME, NFT_DIRECTIVE
 from rotkehlchen.constants.prices import ZERO_PRICE
 from rotkehlchen.data_handler import DataHandler
 from rotkehlchen.data_import.manager import CSVDataImporter
+from rotkehlchen.data_migrations.constants import LAST_USERDB_DATA_MIGRATION
 from rotkehlchen.data_migrations.manager import DataMigrationManager
 from rotkehlchen.db.addressbook import DBAddressbook
 from rotkehlchen.db.cache import DBCacheStatic
@@ -694,15 +695,11 @@ class Rotkehlchen:
             moralis=self.moralis,
             birdeye=self.birdeye,
             coinbase=CoinbaseHistoricalPriceOracle(exchange_manager=self.exchange_manager),
-            uniswapv2=(uniswap_v2_oracle := UniswapV2Oracle()),
-            uniswapv3=(uniswap_v3_oracle := UniswapV3Oracle()),
+            onchain=(onchain_oracle := OnchainPriceOracle()),
         )
         price_historian.set_oracles_order(settings.historical_price_oracles)
 
-        Inquirer().add_defi_oracles(
-            uniswap_v2=uniswap_v2_oracle,
-            uniswap_v3=uniswap_v3_oracle,
-        )
+        Inquirer().add_defi_oracles(onchain=onchain_oracle)
         Inquirer().set_oracles_order(settings.current_price_oracles)
         self.data.load_valuation_excluded_assets()
 
@@ -738,6 +735,15 @@ class Rotkehlchen:
         )
 
         self.migration_manager.maybe_migrate_data()
+        if settings.last_data_migration < LAST_USERDB_DATA_MIGRATION:
+            # Migrations can remove the only configured oracle. Use the resulting defaults
+            # immediately, including when a restored profile is opened for the first time.
+            with self.data.db.conn.read_ctx() as cursor:
+                settings = self.get_settings(cursor)
+            CachedSettings().initialize(settings)
+            price_historian.set_oracles_order(settings.historical_price_oracles)
+            Inquirer().set_oracles_order(settings.current_price_oracles)
+
         self.premium_sync_manager.finish_restore_after_migrations()
         self.task_supervisor.spawn_and_track(
             after_seconds=None,
