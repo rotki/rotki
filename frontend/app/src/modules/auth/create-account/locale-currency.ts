@@ -58,18 +58,48 @@ const REGION_CURRENCIES = new Map<string, SupportedCurrency>([
   ['SG', 'SGD'],
   ['TR', 'TRY'],
   ['TW', 'TWD'],
+  ['US', CURRENCY_USD],
   ['ZA', 'ZAR'],
 ]);
 
+interface CurrencyHints {
+  countryCode?: string;
+  timeZone?: string;
+}
+
+/** Older browsers expose the same regional time zones as a property or omit them entirely. */
+type RegionalLocale = Intl.Locale & {
+  getTimeZones?: () => string[] | undefined;
+  timeZones?: string[];
+};
+
+function currencyForTimeZone(timeZone?: string): SupportedCurrency | undefined {
+  if (!timeZone || timeZone === 'UTC')
+    return undefined;
+
+  for (const [region, currency] of REGION_CURRENCIES) {
+    const locale: RegionalLocale = new Intl.Locale(`und-${region}`);
+    const zones = locale.getTimeZones?.() ?? locale.timeZones;
+    if (!zones)
+      return undefined;
+    if (zones.includes(timeZone))
+      return currency;
+  }
+}
+
 /**
- * Suggests a main currency from a BCP 47 locale such as `navigator.language`.
- *
- * @remarks
- * The locale names a language, not where someone files taxes, so this is only a starting point the
- * user sees and can change. A locale without a country takes its likeliest one (`de` is Germany).
- * Anything unrecognised, or a country whose currency rotki does not support, falls back to USD.
+ * Prefer the OS region and local time zone because the browser language may be a preference
+ * unrelated to where the user lives. A language without a region takes its likeliest one.
  */
-export function suggestCurrency(locale: string): SupportedCurrency {
+export function suggestCurrency(locale: string, { countryCode, timeZone }: CurrencyHints = {}): SupportedCurrency {
+  const regionalCurrency = countryCode && REGION_CURRENCIES.get(countryCode.toUpperCase());
+  if (regionalCurrency)
+    return regionalCurrency;
+
+  const localCurrency = currencyForTimeZone(timeZone);
+  if (localCurrency)
+    return localCurrency;
+
   try {
     const region = new Intl.Locale(locale).maximize().region;
     return (region ? REGION_CURRENCIES.get(region) : undefined) ?? CURRENCY_USD;

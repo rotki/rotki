@@ -1,8 +1,8 @@
-import type { SupportedCurrency } from '@/modules/assets/amount-display/currencies';
 import type { CreateAccountMode, CreateAccountStepId } from '@/modules/auth/create-account/types';
 import type { CreateAccountPayload, LoginCredentials, PremiumSetup } from '@/modules/auth/login';
 import { get, set } from '@vueuse/shared';
 import { type Ref, ref, shallowRef } from 'vue';
+import { CURRENCY_USD, type SupportedCurrency } from '@/modules/assets/amount-display/currencies';
 import { suggestCurrency } from '@/modules/auth/create-account/locale-currency';
 import { stepPosition } from '@/modules/auth/create-account/use-create-account-steps';
 
@@ -19,7 +19,7 @@ interface UseCreateAccountWizardReturn {
   modelPasswordConfirm: Ref<string>;
   /** Whether the user has acknowledged that a lost password cannot be recovered. */
   modelUserPrompted: Ref<boolean>;
-  /** The currency a created profile starts in, suggested from the system locale until the user picks. */
+  /** The currency a created profile starts in, suggested until the user picks. */
   modelMainCurrency: Ref<SupportedCurrency>;
   /** Whether anonymous usage analytics are submitted. */
   modelSubmitUsageAnalytics: Ref<boolean>;
@@ -33,6 +33,16 @@ interface UseCreateAccountWizardReturn {
   selectMode: (selected: CreateAccountMode) => void;
   /** Collects the answers into the payload the account is created from. */
   buildPayload: () => CreateAccountPayload;
+}
+
+function initialCurrency(): SupportedCurrency {
+  if (typeof window === 'undefined')
+    return CURRENCY_USD;
+
+  return suggestCurrency(window.navigator.language, {
+    countryCode: window.interop?.getLocaleCountryCode(),
+    timeZone: new Intl.DateTimeFormat().resolvedOptions().timeZone,
+  });
 }
 
 function emptyPremiumSetup(): PremiumSetup {
@@ -60,8 +70,7 @@ export function useCreateAccountWizard(
   const modelCredentialsForm = ref<LoginCredentials>({ password: '', username: '' });
   const modelPasswordConfirm = shallowRef<string>('');
   const modelUserPrompted = shallowRef<boolean>(false);
-  const systemLocale = typeof navigator === 'undefined' ? '' : navigator.language;
-  const modelMainCurrency = shallowRef<SupportedCurrency>(suggestCurrency(systemLocale));
+  const modelMainCurrency = shallowRef<SupportedCurrency>(initialCurrency());
   const modelSubmitUsageAnalytics = shallowRef<boolean>(true);
 
   function resetPremium(): void {
