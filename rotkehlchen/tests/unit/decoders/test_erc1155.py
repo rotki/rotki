@@ -9,6 +9,7 @@ from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.utils import get_evm_token
 from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.constants import (
+    ERC20_OR_ERC721_APPROVE,
     ERC20_OR_ERC721_TRANSFER,
     ERC1155_DECIMALS,
     ERC1155_POSITION_CONTRACTS,
@@ -372,6 +373,57 @@ def test_decimals_and_position_contracts(
         (f'eip155:100/erc1155:{circles}/1', FVal('1.5')),
     ]
     assert database.msg_aggregator.consume_held()[0] == []
+
+
+@pytest.mark.usefixtures('contract_info')
+@pytest.mark.parametrize('topic', [
+    pytest.param(ERC20_OR_ERC721_TRANSFER, id='receive'),
+    pytest.param(ERC20_OR_ERC721_APPROVE, id='approval'),
+])
+def test_circles_wrapper_notifications(
+        database: DBHandler,
+        gnosis_accounts: list[ChecksumEvmAddress],
+        decoder: EVMTransactionDecoder,
+        topic: bytes,
+) -> None:
+    """Only wrappers involving the user should prompt for review, even after a router hop."""
+    (chain_id, circles), = ERC1155_DECIMALS
+    user, router = gnosis_accounts[0], make_evm_address()
+    unrelated, routed, sent = make_evm_address(), make_evm_address(), make_evm_address()
+    logs = [_make_log(circles, ZERO_ADDRESS, user, [(1, 10 ** 18)])]
+    for contract, signature, sender, recipient in (
+        (unrelated, ERC20_OR_ERC721_TRANSFER, router, ZERO_ADDRESS),
+        (routed, ERC20_OR_ERC721_TRANSFER, ZERO_ADDRESS, router),
+        (routed, topic, router, user),
+        (sent, ERC20_OR_ERC721_TRANSFER, user, router),
+    ):
+        logs.append(EvmTxReceiptLog(
+            log_index=len(logs),
+            address=contract,
+            topics=[signature, address_to_bytes32(sender), address_to_bytes32(recipient)],
+            data=(10 ** 18).to_bytes(32),
+        ))
+
+    transaction, receipt = _add_transaction(database, logs)
+    with patch.object(
+        decoder.evm_inquirer,
+        'get_erc20_contract_info_and_missing',
+        return_value=({'name': 'Circles', 'symbol': 'CRC', 'decimals': 18}, frozenset()),
+    ):
+        events = decoder.decode_transaction_without_persistence(transaction, receipt, reload=False)
+
+    assert (token := get_evm_token(unrelated, chain_id)) is not None
+    assert token.symbol == 'CRC'
+    assert [event.asset.identifier for event in events] == [
+        f'eip155:100/erc1155:{circles}/1',
+        f'eip155:100/erc20:{routed}',
+        f'eip155:100/erc20:{sent}',
+    ]
+    assert [
+        (msg['data']['token_identifier'], msg['data']['seen_tx_reference'])
+        for msg in database.msg_aggregator.consume_held()[0]
+        if msg['type'] == WSMessageType.NEW_TOKEN_DETECTED
+    ] == [(f'eip155:100/erc20:{address}', str(transaction.tx_hash)) for address in (routed, sent)]
 
 
 @pytest.mark.usefixtures('contract_info')

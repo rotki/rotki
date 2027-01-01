@@ -315,6 +315,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
         }
         # Result of _is_spam_nft_transfer per contract, for the transaction being decoded
         self._nft_spam_verdicts: dict[tuple[ChecksumEvmAddress, TokenKind], bool | None] = {}
+        self._tracked_erc20_contracts: set[ChecksumEvmAddress] | None = None
         TransactionDecoder.__init__(
             self=self,
             database=database,
@@ -853,6 +854,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
         self._maybe_import_balancer_snapshot(tx_receipt)
         self.base.reset_sequence_counter(tx_receipt)
         self._nft_spam_verdicts.clear()
+        self._tracked_erc20_contracts = None
         # check if any eth transfer happened in the transaction, including in internal transactions
         events = self._maybe_decode_simple_transactions(transaction, tx_receipt, tx_id=tx_id)
         action_items: list[ActionItem] = []
@@ -1440,6 +1442,33 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             events.append(eth_event)
         return events
 
+    def _should_notify_erc20_transfer(
+            self,
+            tx_log: EvmTxReceiptLog,
+            all_logs: list[EvmTxReceiptLog],
+    ) -> bool:
+        """Only token creation can notify. A router may transfer the token before the user
+        receives it, so check the rest of the receipt once for all new intermediate tokens.
+        """
+        if self._tracked_erc20_contracts is None:
+            if self.base.any_tracked((
+                bytes_to_address(tx_log.topics[1]), bytes_to_address(tx_log.topics[2]),
+            )):
+                return True
+
+            self._tracked_erc20_contracts = {
+                entry.address for entry in all_logs if (
+                    len(entry.topics) == 3 and
+                    entry.topics[0] in (ERC20_OR_ERC721_TRANSFER, ERC20_OR_ERC721_APPROVE) and
+                    len(entry.topics[1]) == len(entry.topics[2]) == 32 and
+                    self.base.any_tracked((
+                        bytes_to_address(entry.topics[1]), bytes_to_address(entry.topics[2]),
+                    ))
+                )
+            }
+
+        return tx_log.address in self._tracked_erc20_contracts
+
     def _maybe_decode_erc20_721_transfer(
             self,
             token: EvmToken | None,
@@ -1485,7 +1514,10 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
                     token_kind=token_kind,
                     collectible_id=collectible_id,
                     evm_inquirer=self.evm_inquirer,
-                    encounter=TokenEncounterInfo(tx_ref=transaction.tx_hash),
+                    encounter=TokenEncounterInfo(
+                        tx_ref=transaction.tx_hash,
+                        should_notify=self._should_notify_erc20_transfer(tx_log, all_logs),
+                    ),
                 )
             except (NotERC20Conformant, NotERC721Conformant):
                 return DEFAULT_EVM_DECODING_OUTPUT  # ignore non token transfers for now

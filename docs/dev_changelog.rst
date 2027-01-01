@@ -7,8 +7,10 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
-NFT prices and detection
-------------------------
+NFT prices and token detection
+------------------------------
+
+The EVM transfer decoder skips ``new_token_detected`` for new ERC20 tokens unless a transfer or approval of that token involves a tracked account in the same transaction.
 
 ``POST /api/1/assets/prices/latest`` adds ``default`` (12) to the oracle map. It marks an intentional zero for Gnosis POAP and Circles Hub tokens without a manual price. Clients should exclude these results from missing-price prompts. This source cannot be selected in settings.
 
