@@ -9,6 +9,7 @@ import { setActivePinia, storeToRefs } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { nextTick, ref } from 'vue';
 import AccountBalances from '@/modules/accounts/AccountBalances.vue';
+import { useAccountLoadState } from '@/modules/accounts/use-account-load-state';
 import { useBlockchainAccountsStore } from '@/modules/accounts/use-blockchain-accounts-store';
 import { useMainStore } from '@/modules/core/common/use-main-store';
 import { useSupportedChains } from '@/modules/core/common/use-supported-chains';
@@ -97,7 +98,17 @@ describe('account-balances', () => {
     expect(wrapper.find('[data-testid=accounts-empty-add]').exists()).toBe(true);
   });
 
-  it('should keep loading until a chain of the category has settled', async () => {
+  it('should offer to add an account when a new profile skips the initial account read', async () => {
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid=accounts-empty-add]').exists()).toBe(true);
+    expect(wrapper.find('[role=progressbar]').exists()).toBe(false);
+  });
+
+  it('should keep loading until a chain of the category has settled', async ({ onTestFinished }) => {
+    const { arm, reset } = useAccountLoadState();
+    onTestFinished(reset);
+    arm();
     await flushPromises();
     expect(wrapper.find('[data-testid=table-empty-notice]').exists()).toBe(false);
 
