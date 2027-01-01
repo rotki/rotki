@@ -2,6 +2,7 @@
 Changelog
 =========
 
+* :bug:`-` Gnosis POAPs and Circles Hub tokens no longer prompt you for review or missing prices. They remain in your history and count as zero unless you enter a price. After upgrading, rotki also skips notifications for older NFT transfers on accounts you already tracked.
 * :bug:`-` Adding a transaction by hash now runs in the background. If rotki saved an EVM transaction but couldn't decode it, you can retry it from the same dialog.
 * :bug:`14048` Kraken history now syncs beyond 50 ledger entries and retries interrupted queries. Refreshing history repairs incomplete swaps when the full trade is available. If you edited the swap, rotki keeps your changes and asks you to review it.
 * :feature:`-` In Realized PnL, apply accounting presets for Canada, France, Germany, the United Kingdom or the United States. Keep other settings and custom rules or reset them to defaults.

@@ -6253,6 +6253,7 @@ def test_upgrade_db_53_to_54_redecodes_erc1155(
         other_chain_event_id = write_cursor.lastrowid
 
     db_v53.logout()
+    before_upgrade = ts_now()
     db = _init_db_with_target_version(
         target_version=54,
         user_data_dir=user_data_dir,
@@ -6261,6 +6262,12 @@ def test_upgrade_db_53_to_54_redecodes_erc1155(
     )
     kept = [entry[4] for entry in transactions]
     with db.conn.read_ctx() as cursor:
+        (account, chain_id, cutoff), = cursor.execute(
+            "SELECT account, chain_id, value FROM evm_accounts_details "
+            "WHERE key='nft_notification_cutoff'",
+        )
+        assert (account, chain_id) == (user, 10)
+        assert before_upgrade <= int(cutoff) <= ts_now()
         assert index_exists(cursor=cursor, name='idx_evmtx_receipt_logs_address')
         decoded_ids = {row[0] for row in cursor.execute('SELECT tx_id FROM evm_tx_mappings WHERE value=0')}  # noqa: E501
         still_ignored = db.get_ignored_action_ids(cursor)

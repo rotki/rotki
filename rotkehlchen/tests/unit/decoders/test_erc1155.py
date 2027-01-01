@@ -9,6 +9,7 @@ from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.utils import get_evm_token
 from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
 from rotkehlchen.chain.evm.decoding.constants import (
+    ERC20_OR_ERC721_TRANSFER,
     ERC1155_DECIMALS,
     ERC1155_POSITION_CONTRACTS,
     ERC1155_TRANSFER_BATCH,
@@ -19,6 +20,7 @@ from rotkehlchen.chain.evm.decoding.erc4337.constants import (
     USER_OPERATION_EVENT,
 )
 from rotkehlchen.chain.evm.decoding.safe.constants import SAFE_EXECUTION_SUCCESS
+from rotkehlchen.chain.evm.manual_price_nfts import GNOSIS_POAP
 from rotkehlchen.chain.evm.structures import EvmTxReceipt, EvmTxReceiptLog
 from rotkehlchen.constants.resolver import evm_address_to_identifier
 from rotkehlchen.db.evmtx import DBEvmTx
@@ -369,6 +371,49 @@ def test_decimals_and_position_contracts(
     assert [(x.asset.identifier, x.amount) for x in events] == [
         (f'eip155:100/erc1155:{circles}/1', FVal('1.5')),
     ]
+    assert database.msg_aggregator.consume_held()[0] == []
+
+
+@pytest.mark.usefixtures('contract_info')
+@pytest.mark.parametrize(('cutoff', 'account_idx', 'expected_count'), [
+    (1700000001, 0, 0),  # pre-upgrade transfer
+    (1700000000, 0, 3),  # transfer at the cutoff
+    (1700000001, 1, 3),  # an account added later
+])
+def test_nft_backfill_notifications(
+        database: DBHandler,
+        gnosis_accounts: list[ChecksumEvmAddress],
+        decoder: EVMTransactionDecoder,
+        cutoff: int,
+        account_idx: int,
+        expected_count: int,
+) -> None:
+    with database.user_write() as cursor:
+        cursor.execute(
+            'INSERT INTO evm_accounts_details(account, chain_id, key, value) '
+            "VALUES (?, 100, 'nft_notification_cutoff', ?)", (gnosis_accounts[0], str(cutoff)),
+        )
+
+    account = gnosis_accounts[account_idx]
+    logs = [EvmTxReceiptLog(
+        log_index=index,
+        data=b'',
+        address=contract,
+        topics=[
+            ERC20_OR_ERC721_TRANSFER, address_to_bytes32(ZERO_ADDRESS),
+            address_to_bytes32(account), (123).to_bytes(32),
+        ],
+    ) for index, contract in enumerate((GNOSIS_POAP, make_evm_address()))]
+    logs.append(_make_log(
+        make_evm_address(), ZERO_ADDRESS, account, [(1, 2), (2, 4)], index=2, batch=True,
+    ))
+    events = decoder.decode_transaction_without_persistence(
+        *_add_transaction(database, logs), reload=False,
+    )
+    assert len(events) == 4
+    messages = database.msg_aggregator.consume_held()[0]
+    assert [x['type'] for x in messages] == [WSMessageType.NEW_TOKEN_DETECTED] * expected_count
+    assert all(GNOSIS_POAP not in x['data']['token_identifier'] for x in messages)
 
 
 @pytest.mark.parametrize(('recipients', 'sent_by_user', 'expected_hidden'), [

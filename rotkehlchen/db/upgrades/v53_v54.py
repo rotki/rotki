@@ -24,7 +24,8 @@ from rotkehlchen.locations.legacy_chars import (
 )
 from rotkehlchen.locations.types import LocationTreeError
 from rotkehlchen.logging import RotkehlchenLogsAdapter, enter_exit_debug_log
-from rotkehlchen.utils.misc import satoshis_to_btc, ts_now_in_ms
+from rotkehlchen.types import EVM_CHAINS_WITH_TRANSACTIONS
+from rotkehlchen.utils.misc import satoshis_to_btc, ts_now, ts_now_in_ms
 from rotkehlchen.utils.progress import perform_userdb_upgrade_steps, progress_step
 
 if TYPE_CHECKING:
@@ -853,6 +854,18 @@ CREATE TABLE IF NOT EXISTS wallet_balance_observations (
             'INNER JOIN history_events_mappings M ON M.parent_identifier=C.identifier '
             "WHERE lower(hex(C.tx_ref))=T.tx_id AND H.location=T.location AND M.name='state' "
             'AND M.value IN (1, 3)))',  # customized, matched
+        )
+
+    @progress_step(description='Record the start of new NFT notifications for tracked accounts.')
+    def _record_nft_notification_cutoff(write_cursor: DBCursor) -> None:
+        """Both NFT transfer queries start from genesis, even if the first sync is delayed."""
+        cutoff = str(ts_now())
+        write_cursor.executemany(
+            'INSERT INTO evm_accounts_details(account, chain_id, key, value) '
+            "SELECT account, ?, 'nft_notification_cutoff', ? FROM blockchain_accounts "
+            'WHERE blockchain=?',
+            [(chain.to_chain_id().serialize_for_db(), cutoff, chain.value)
+             for chain in EVM_CHAINS_WITH_TRANSACTIONS],
         )
 
     @progress_step(description='Mark transactions with ERC1155 transfers to be decoded again.')
