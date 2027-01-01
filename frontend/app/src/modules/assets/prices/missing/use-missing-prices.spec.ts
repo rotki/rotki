@@ -1,4 +1,3 @@
-import type { AssetPrices } from '@/modules/assets/prices/price-types';
 import { bigNumberify } from '@rotki/common';
 import { createCustomPinia } from '@test/utils/create-pinia';
 import { flushPromises } from '@vue/test-utils';
@@ -7,6 +6,7 @@ import { setActivePinia } from 'pinia';
 import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type EffectScope, effectScope } from 'vue';
 import { useMissingPrices } from '@/modules/assets/prices/missing/use-missing-prices';
+import { AssetPriceResponse, type AssetPrices } from '@/modules/assets/prices/price-types';
 import { useAssetsStore } from '@/modules/assets/use-assets-store';
 import { useBalancePricesStore } from '@/modules/balances/use-balance-prices-store';
 import { useBalanceRefreshState } from '@/modules/balances/use-balance-refresh-state';
@@ -60,6 +60,21 @@ describe('useMissingPrices', () => {
 
     expect(assetsHadOraclePrice).toHaveBeenCalledExactlyOnceWith(['ETH']);
     expect(get(missingPricesCount)).toBe(1);
+  });
+
+  it('should skip intentional zero prices even when another asset has lost its quote', async () => {
+    const poap = 'eip155:100/erc721:0x22C1f6050E56d2876009903609a2cC3fEf83B415/7';
+    useBalancePricesStore().prices = AssetPriceResponse.parse({
+      assets: { [poap]: ['0', 12], ETH: ['0', 5] },
+      oracles: { blockchain: 5, default: 12 },
+      targetAsset: 'USD',
+    });
+
+    const { missingPriceIdentifiers } = missingPrices();
+    await flushPromises();
+
+    expect(assetsHadOraclePrice).toHaveBeenCalledExactlyOnceWith(['ETH']);
+    expect(get(missingPriceIdentifiers)).toEqual(['ETH']);
   });
 
   it('should count only the assets an oracle priced before', async () => {

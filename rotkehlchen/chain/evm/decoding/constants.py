@@ -1,6 +1,7 @@
 from typing import TYPE_CHECKING, Final
 
 from rotkehlchen.chain.decoding.types import CounterpartyDetails
+from rotkehlchen.chain.evm.manual_price_nfts import CIRCLES_HUB
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.chain.optimism.constants import CPT_OPTIMISM
 from rotkehlchen.history.events.structures.types import HistoryEventType
@@ -44,7 +45,7 @@ ERC1155_POSITION_CONTRACTS: Final = {
 }
 # ERC1155 contracts have no standard way to tell their decimals. All others have whole amounts.
 ERC1155_DECIMALS: Final = {
-    (ChainID.GNOSIS, string_to_evm_address('0xc12C1E50ABB450d6205Ea2C3Fa861b3B834d13e8')): 18,  # Circles  # noqa: E501
+    (ChainID.GNOSIS, CIRCLES_HUB): 18,
 }
 # keccak of approve(address,uint256)
 ERC20_OR_ERC721_APPROVE: Final = b'\x8c[\xe1\xe5\xeb\xec}[\xd1OqB}\x1e\x84\xf3\xdd\x03\x14\xc0\xf7\xb2)\x1e[ \n\xc8\xc7\xc3\xb9%'  # noqa: E501

@@ -16,6 +16,7 @@ class CurrentPriceOracle(OracleSource):
     ALCHEMY = auto()
     MORALIS = auto()
     BIRDEYE = auto()
+    DEFAULT = auto()  # Intentional zero for assets only priced manually.
 
 
 DEFAULT_CURRENT_PRICE_ORACLES_ORDER = (

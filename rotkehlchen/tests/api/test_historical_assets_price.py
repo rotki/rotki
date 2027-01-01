@@ -6,6 +6,8 @@ from unittest.mock import patch
 import pytest
 import requests
 
+from rotkehlchen.assets.utils import get_or_create_evm_token
+from rotkehlchen.chain.evm.manual_price_nfts import GNOSIS_POAP
 from rotkehlchen.constants import DAY_IN_SECONDS, HOUR_IN_SECONDS, ONE, ZERO
 from rotkehlchen.constants.assets import A_BTC, A_CRV, A_ETH, A_ETH_EURE, A_EUR, A_USD, A_WETH_ARB
 from rotkehlchen.constants.prices import ZERO_PRICE
@@ -26,7 +28,7 @@ from rotkehlchen.tests.utils.api import (
     assert_simple_ok_response,
 )
 from rotkehlchen.tests.utils.constants import A_GBP
-from rotkehlchen.types import Price, Timestamp, TimestampMS
+from rotkehlchen.types import ChainID, Price, Timestamp, TimestampMS, TokenKind
 
 if TYPE_CHECKING:
     from rotkehlchen.api.server import APIServer
@@ -645,6 +647,36 @@ def test_historical_price_cache_only(
             contained_in_msg='Cache period must be a positive integer',
             status_code=HTTPStatus.BAD_REQUEST,
         )
+
+
+def test_cached_poap_prices(rotkehlchen_api_server: APIServer) -> None:
+    """An old oracle price must neither set a value nor hide a nearby manual price."""
+    poap = get_or_create_evm_token(
+        userdb=rotkehlchen_api_server.rest_api.rotkehlchen.data.db,
+        chain_id=ChainID.GNOSIS, evm_address=GNOSIS_POAP, token_kind=TokenKind.ERC721,
+        collectible_id='7', name='POAP', symbol='POAP', decimals=0,
+    )
+    assert GlobalDBHandler.add_single_historical_price(HistoricalPrice(
+        from_asset=poap, to_asset=A_USD, timestamp=(ts := Timestamp(1700000000)),
+        source=HistoricalPriceOracle.DEFILLAMA, price=Price(FVal(42)),
+    ))
+    for expected in ('0', '1'):
+        if expected == '1':
+            assert GlobalDBHandler.add_single_historical_price(HistoricalPrice(
+                from_asset=poap, to_asset=A_USD, timestamp=Timestamp(ts + 1),
+                source=HistoricalPriceOracle.MANUAL, price=Price(ONE),
+            ))
+        for same_day in (False, True):
+            response = requests.post(
+                api_url_for(rotkehlchen_api_server, 'historicalassetspriceresource'),
+                json={
+                    'assets_timestamp': [[poap.identifier, ts]], 'target_asset': 'USD',
+                    'only_cache_period': HOUR_IN_SECONDS, 'same_day': same_day,
+                },
+            )
+            assert assert_proper_sync_response_with_result(response)['assets'] == {
+                poap.identifier: {str(ts): expected},
+            }
 
 
 def test_daily_cache_unknown_assets(rotkehlchen_api_server: APIServer) -> None:
