@@ -44,6 +44,12 @@ describe('inlineConfirm', () => {
     expect(createWrapper({ title: 'Delete tag' }, 'strip').text()).not.toContain('Delete tag');
   });
 
+  it('should separate panel paragraphs without adding empty paragraphs for blank lines', () => {
+    const wrapper = createWrapper({ message: 'First line.\nSecond line.\n\nLast line.' }, 'panel');
+
+    expect(wrapper.findAll('p').map(paragraph => paragraph.text())).toEqual(['First line.', 'Second line.', 'Last line.']);
+  });
+
   it('should colour the accept button by the question tone, warning unless it destroys data', () => {
     const accept = (wrapper: VueWrapper): unknown =>
       wrapper.findAllComponents({ name: 'RuiButton' }).find(button => button.attributes('data-testid') === 'inline-confirm-accept')?.props('color');

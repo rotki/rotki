@@ -30,14 +30,14 @@ const { ignoreAsset } = useIgnoredAssetOperations();
 const symbol = computed<string>(() => getAssetField(asset, 'symbol') || asset);
 
 const excludeQuestion = computed<ConfirmQuestion>(() => ({
-  confirmLabel: t('missing_prices_dialog.exclude.label'),
-  message: t('missing_prices_dialog.exclude.confirm_message'),
+  confirmLabel: t('missing_prices_dialog.exclude.confirm_label'),
+  message: t('missing_prices_dialog.exclude.confirm_message', { symbol: get(symbol) }),
   title: t('missing_prices_dialog.exclude.confirm_title', { symbol: get(symbol) }),
 }));
 
 const ignoreQuestion = computed<ConfirmQuestion>(() => ({
   confirmLabel: t('missing_prices_dialog.ignore.label'),
-  message: t('missing_prices_dialog.ignore.confirm_message'),
+  message: t('missing_prices_dialog.ignore.confirm_message', { symbol: get(symbol) }),
   title: t('missing_prices_dialog.ignore.confirm_title', { symbol: get(symbol) }),
 }));
 

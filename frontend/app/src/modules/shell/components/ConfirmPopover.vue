@@ -50,7 +50,7 @@ async function answer(accepted: boolean): Promise<void> {
     lazy
     disable-auto-focus
     role="dialog"
-    :class-names="{ menu: 'w-72' }"
+    :class-names="{ menu: 'w-80 max-w-[calc(100vw-2rem)]' }"
     :options="{ placement: 'bottom-end' }"
   >
     <template #activator="{ attrs }">

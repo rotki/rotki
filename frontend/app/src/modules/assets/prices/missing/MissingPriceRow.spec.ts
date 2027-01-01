@@ -65,7 +65,9 @@ describe('modules/assets/prices/missing/MissingPriceRow', () => {
     await wrapper.find('[data-testid=missing-price-exclude]').trigger('click');
 
     expect(wrapper.find('[data-testid=inline-confirm]').text()).toContain('missing_prices_dialog.exclude.confirm_title::NOTE');
-    expect(wrapper.find('[data-testid=inline-confirm]').text()).toContain('missing_prices_dialog.exclude.confirm_message');
+    expect(wrapper.find('[data-testid=inline-confirm]').text()).toContain('missing_prices_dialog.exclude.confirm_message::NOTE');
+    expect(wrapper.find('[data-testid=inline-confirm-accept]').text()).toBe('missing_prices_dialog.exclude.confirm_label');
+    expect(wrapper.find('[data-testid=missing-price-exclude]').attributes('aria-label')).toBe('missing_prices_dialog.exclude.label');
     expect(excludeFromValuation).not.toHaveBeenCalled();
 
     await wrapper.find('[data-testid=inline-confirm-accept]').trigger('click');
@@ -93,7 +95,7 @@ describe('modules/assets/prices/missing/MissingPriceRow', () => {
 
     await wrapper.find('[data-testid=missing-price-ignore]').trigger('click');
 
-    expect(wrapper.find('[data-testid=inline-confirm]').text()).toContain('missing_prices_dialog.ignore.confirm_message');
+    expect(wrapper.find('[data-testid=inline-confirm]').text()).toContain('missing_prices_dialog.ignore.confirm_message::NOTE');
     expect(ignoreAsset).not.toHaveBeenCalled();
 
     await wrapper.find('[data-testid=inline-confirm-accept]').trigger('click');
