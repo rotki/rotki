@@ -7,6 +7,13 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+NFT prices and detection
+------------------------
+
+``POST /api/1/assets/prices/latest`` adds ``default`` (12) to the oracle map. It marks an intentional zero for Gnosis POAP and Circles Hub tokens without a manual price. Clients should exclude these results from missing-price prompts. This source cannot be selected in settings.
+
+The v53 to v54 upgrade records a per-account, per-chain ``nft_notification_cutoff`` in ``evm_accounts_details``. The EVM decoder skips ``new_token_detected`` messages for NFT transfers and approvals before this cutoff. Gnosis POAP and Circles Hub tokens are always silent.
+
 Manual EVM transaction imports
 ------------------------------
 

@@ -15,6 +15,7 @@ from rotkehlchen.assets.asset import (
 )
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.chain.evm.constants import DEFAULT_TOKEN_DECIMALS
+from rotkehlchen.chain.evm.manual_price_nfts import is_manual_price_nft
 from rotkehlchen.chain.solana.utils import is_solana_token_nft
 from rotkehlchen.constants import ZERO
 from rotkehlchen.constants.assets import (
@@ -631,7 +632,7 @@ def _get_or_create_token(
     existing token will still be silently returned
     Note2: Safe to call from multiple threads since the check-then-create runs under
     get_or_create_token_lock.
-    Note3: If encounter is None, it will broadcast the `NEW_TOKEN_DETECTED` message by default.
+    Note3: Manual-only NFT collections never trigger a new token notification.
 
     May raise:
     - TokenQueryFailed if a chain_inquirer is given but the nodes could not be reached to
@@ -778,7 +779,7 @@ def _get_or_create_token(
             # newly queried data
             edit_token_fn(token)  # type: ignore[arg-type]  # can only be one of evm/solana
         else:
-            if encounter is None or encounter.should_notify:
+            if (encounter is None or encounter.should_notify) and not is_manual_price_nft(identifier):  # noqa: E501
                 # inform the frontend that a new token was detected
                 data: dict[str, Any] = {
                     'token_identifier': identifier,

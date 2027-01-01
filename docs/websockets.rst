@@ -180,6 +180,8 @@ Token Detection
 
 While we are processing transactions new tokens may be detected and added to the database. Some of them can be spam tokens. Using this message we can let the frontend know which tokens are detected. Then they can in turn allow the user to see an aggregated list of all detected tokens and using that list, easily mark spam assets if any.
 
+Gnosis POAP (ERC721) and Circles Hub (ERC1155) tokens never send this message. For accounts tracked at the v54 database upgrade, decoding an NFT transfer or approval dated before the upgrade also skips this message. The tokens and their history are still recorded.
+
 The `seen_tx_reference` and `seen_description` keys are optional, but mutually exclusive. If one exists the other should not. But also both can be missing.
 
 ::

@@ -121,6 +121,7 @@ from rotkehlchen.chain.evm.token_query_failures import (
 )
 from rotkehlchen.concurrency import checkpoint
 from rotkehlchen.constants import ZERO
+from rotkehlchen.db.constants import EVM_ACCOUNTS_DETAILS_NFT_CUTOFF
 from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.filtering import (
     DBTransactionsExcludedHashesFilter,
@@ -1294,6 +1295,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             try:
                 token = self._get_or_create_erc721_token(
                     tx_log=tx_log,
+                    participants=(owner_address, spender_address),
                     collectible_id=collectible_id,
                     transaction=transaction,
                     all_logs=all_logs,
@@ -1460,16 +1462,15 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
         # Each ERC721 id creates a separate asset and notification in a batch transfer.
         # Keep resolving untracked ERC20 hops for swap decoders such as Uniswap V4, which
         # need the intermediate tokens' metadata to reconstruct amounts and fees.
-        if token_kind == TokenKind.ERC721 and not self.base.any_tracked((
-            bytes_to_address(tx_log.topics[1]),
-            bytes_to_address(tx_log.topics[2]),
-        )):
-            return DEFAULT_EVM_DECODING_OUTPUT
-
         if token_kind == TokenKind.ERC721:
+            participants = (bytes_to_address(tx_log.topics[1]), bytes_to_address(tx_log.topics[2]))
+            if not self.base.any_tracked(participants):
+                return DEFAULT_EVM_DECODING_OUTPUT
+
             try:
                 found_token = self._get_or_create_erc721_token(
                     tx_log=tx_log,
+                    participants=participants,
                     collectible_id=collectible_id,
                     transaction=transaction,
                     all_logs=all_logs,
@@ -1669,9 +1670,27 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             )
         return self._nft_spam_verdicts[key]
 
+    def _nft_encounter(
+            self,
+            transaction: EvmTransaction,
+            from_address: ChecksumEvmAddress,
+            to_address: ChecksumEvmAddress,
+    ) -> TokenEncounterInfo:
+        """Only accounts already tracked at the v54 upgrade have a historical backfill."""
+        with self.database.conn.read_ctx() as cursor:
+            backfill = cursor.execute(
+                'SELECT 1 FROM evm_accounts_details WHERE account IN (?, ?) AND chain_id=? '
+                'AND key=? AND CAST(value AS INTEGER)>? LIMIT 1',
+                (from_address, to_address, transaction.chain_id.serialize_for_db(),
+                 EVM_ACCOUNTS_DETAILS_NFT_CUTOFF, transaction.timestamp),
+            ).fetchone() is not None
+
+        return TokenEncounterInfo(tx_ref=transaction.tx_hash, should_notify=not backfill)
+
     def _get_or_create_erc721_token(
             self,
             tx_log: EvmTxReceiptLog,
+            participants: tuple[ChecksumEvmAddress, ChecksumEvmAddress],
             collectible_id: str | None,
             transaction: EvmTransaction,
             all_logs: list[EvmTxReceiptLog],
@@ -1709,7 +1728,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             decimals=0 if is_spam else None,
             protocol=SPAM_PROTOCOL if is_spam is True else None,
             evm_inquirer=None if is_spam else self.evm_inquirer,
-            encounter=TokenEncounterInfo(tx_ref=transaction.tx_hash),
+            encounter=self._nft_encounter(transaction, *participants),
         )
 
     def _maybe_decode_erc1155_transfer(
@@ -1751,6 +1770,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             return DEFAULT_EVM_DECODING_OUTPUT
 
         events: list[EvmEvent] = []
+        encounter = None
         for token_id, amount_raw in zip(token_ids, amounts, strict=True):
             if amount_raw == 0:
                 continue  # Zero transfers are useless, so ignoring them
@@ -1761,6 +1781,8 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
                 token_kind=TokenKind.ERC1155,
                 collectible_id=str(token_id),
             )) is None:
+                if encounter is None:
+                    encounter = self._nft_encounter(transaction, from_address, to_address)
                 is_spam = self._nft_spam_verdict(
                     address=tx_log.address,
                     token_kind=TokenKind.ERC1155,
@@ -1776,7 +1798,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
                     decimals=ERC1155_DECIMALS.get((self.evm_inquirer.chain_id, tx_log.address)),
                     protocol=SPAM_PROTOCOL if is_spam else None,
                     evm_inquirer=None if is_spam else self.evm_inquirer,
-                    encounter=TokenEncounterInfo(tx_ref=transaction.tx_hash),
+                    encounter=encounter,
                     skip_spam_check=is_spam is False,
                 )
 

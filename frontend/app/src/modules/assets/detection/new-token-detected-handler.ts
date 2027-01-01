@@ -19,11 +19,13 @@ export function createNewTokenDetectedHandler(
 
   return createStateWithNotificationHandler<NewDetectedToken, number>(
     async (data: NewDetectedToken) => {
+      if (!await addNewDetectedToken(data))
+        return 0;
+
       const existingNotification = get(notifications).find(
         ({ group }) => group === NotificationGroup.NEW_DETECTED_TOKENS,
       );
-      const countAdded = await addNewDetectedToken(data);
-      return (existingNotification?.groupCount ?? 0) + +countAdded;
+      return (existingNotification?.groupCount ?? 0) + 1;
     },
     async (data: NewDetectedToken, count: number) => {
       if (count === 0)

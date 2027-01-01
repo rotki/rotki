@@ -73,6 +73,7 @@ COST_BASIS_LINK_TYPES: Final = (
 )
 
 EVM_ACCOUNTS_DETAILS_LAST_QUERIED_TS: Final = 'last_queried_timestamp'
+EVM_ACCOUNTS_DETAILS_NFT_CUTOFF: Final = 'nft_notification_cutoff'
 EVM_ACCOUNTS_DETAILS_TOKENS: Final = 'tokens'
 
 # sqlite treats NULLs as different values in UNIQUE checks.
