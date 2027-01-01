@@ -57,24 +57,26 @@ const title = computed<string>(() => {
     return t('login.db_upgrade.title.failed');
   if (get(isMigration))
     return get(done) ? t('login.db_upgrade.title.migrated') : t('login.db_upgrade.title.migrating');
-  return get(done) ? t('login.db_upgrade.title.done', { version: run.toVersion }) : t('login.db_upgrade.title.running');
+  return get(done)
+    ? t('login.db_upgrade.title.done', { version: run.toVersion })
+    : t('login.db_upgrade.title.running', { from: run.fromVersion, to: run.toVersion });
 });
 
 const range = computed<string>(() => (get(isMigration)
   ? t('login.db_upgrade.range.migration', { from: run.fromVersion, to: run.toVersion })
   : t('login.db_upgrade.range.version', { from: run.fromVersion, to: run.toVersion })));
 
-/** "Version 2 of 3 · step 17 of 17", or the preparing line while nothing countable is known. */
 const summary = computed<string>(() => {
   const { currentStep, percentage, stepsKnown, totalSteps, versionCount, versionIndex } = get(progress);
   if (percentage === undefined)
     return t('login.db_upgrade.progress.preparing');
   const position = get(isMigration)
     ? t('login.db_upgrade.progress.migration', { count: versionCount, index: versionIndex })
-    : t('login.db_upgrade.progress.version', { count: versionCount, index: versionIndex });
+    : t('login.db_upgrade.progress.version', { version: run.fromVersion + versionIndex });
   if (!stepsKnown || get(done))
     return position;
-  return `${position} · ${t('login.db_upgrade.progress.step', { current: currentStep, total: totalSteps })}`;
+  const step = t('login.db_upgrade.progress.step', { current: currentStep, total: totalSteps });
+  return !get(isMigration) && versionCount === 1 ? step : `${position} · ${step}`;
 });
 
 const barColor = computed<'primary' | 'success' | 'error'>(() => {
@@ -139,13 +141,22 @@ function copyError(): void {
   >
     <header>
       <h1
-        class="text-h4 mb-2"
+        class="text-h4 mb-2 text-balance"
         data-testid="db-upgrade-title"
       >
         {{ title }}
       </h1>
+      <template v-if="running && !isMigration">
+        <p
+          v-if="profile"
+          class="text-body-1 text-rui-text-secondary break-words"
+          data-testid="db-upgrade-subtitle"
+        >
+          {{ t('login.db_upgrade.profile', { profile }) }}
+        </p>
+      </template>
       <p
-        v-if="!profile"
+        v-else-if="!profile"
         class="text-body-1 text-rui-text-secondary"
         data-testid="db-upgrade-subtitle"
       >

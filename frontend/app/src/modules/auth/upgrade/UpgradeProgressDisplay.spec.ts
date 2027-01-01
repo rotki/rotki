@@ -93,15 +93,22 @@ describe('modules/auth/upgrade/UpgradeProgressDisplay', () => {
     vi.useRealTimers();
   });
 
-  it('should show the version and step of a running upgrade with the profile it belongs to', () => {
+  it('should show the database range and only the step count for a single upgrade', () => {
+    useSessionAuthStore().updateDbUpgradeStatus({ ...upgrade({ toVersion: 54 }), startVersion: 54 });
+    const wrapper = mountDisplay();
+
+    expect(text(wrapper, 'db-upgrade-title')).toBe('login.db_upgrade.title.running::53, 54');
+    expect(text(wrapper, 'db-upgrade-subtitle')).toBe('login.db_upgrade.profile::alice');
+    expect(text(wrapper, 'db-upgrade-summary')).toBe('login.db_upgrade.progress.step::5, 12');
+  });
+
+  it('should show the active database version and step within a longer upgrade', () => {
     useSessionAuthStore().updateDbUpgradeStatus(upgrade());
     const wrapper = mountDisplay();
 
-    expect(text(wrapper, 'db-upgrade-title')).toBe('login.db_upgrade.title.running');
-    expect(text(wrapper, 'db-upgrade-subtitle')).toContain('alice');
-    expect(text(wrapper, 'db-upgrade-subtitle')).toContain('login.db_upgrade.range.version::51, 54');
+    expect(text(wrapper, 'db-upgrade-title')).toBe('login.db_upgrade.title.running::51, 54');
     expect(text(wrapper, 'db-upgrade-summary'))
-      .toBe('login.db_upgrade.progress.version::3, 2 · login.db_upgrade.progress.step::5, 12');
+      .toBe('login.db_upgrade.progress.version::53 · login.db_upgrade.progress.step::5, 12');
     expect(text(wrapper, 'db-upgrade-description')).toBe('Migrating history events');
     expect(wrapper.find('[data-testid=db-upgrade-reassurance]').exists()).toBe(true);
     expect(wrapper.find('[data-testid=db-upgrade-failure]').exists()).toBe(false);

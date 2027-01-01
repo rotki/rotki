@@ -6167,11 +6167,12 @@
         "next_steps": "You can try again. If it fails the same way, report it with the error and the logs so it can be fixed.",
         "restored": "rotki put back the copy it saved before v{version}, so the database is at v{previous} and nothing from the failed step was kept."
       },
+      "profile": "Profile {profile}",
       "progress": {
         "migration": "Migration {index} of {count}",
         "preparing": "Preparing…",
-        "step": "step {current} of {total}",
-        "version": "Version {index} of {count}"
+        "step": "Step {current} of {total}",
+        "version": "Database v{version}"
       },
       "range": {
         "migration": "data migrations {from} to {to}",
@@ -6197,7 +6198,7 @@
         "failed": "The upgrade did not finish",
         "migrated": "Your data is up to date",
         "migrating": "Updating your data",
-        "running": "Upgrading your database"
+        "running": "Upgrading database from v{from} to v{to}"
       }
     },
     "description": {
