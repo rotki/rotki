@@ -881,7 +881,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
 
             if (idx + 1) % MIN_LOGS_PROCESSED_TO_SLEEP == 0:
                 checkpoint()  # cancellation checkpoint of the decoding loop
-                time.sleep(0)  # release the GIL so concurrent DB readers interleave
+                time.sleep(0)
 
             context = DecoderContext(
                 tx_log=tx_log,

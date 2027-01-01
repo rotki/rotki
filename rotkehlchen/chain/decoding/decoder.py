@@ -515,7 +515,7 @@ class TransactionDecoder[
         contexts = self._transaction_contexts(tx_hashes)
         for tx_index, tx_hash in enumerate(tx_hashes):
             checkpoint()  # cancellation checkpoint of the bulk decoding loop
-            time.sleep(0)  # release the GIL between transactions so concurrent DB readers interleave  # noqa: E501
+            time.sleep(0)  # let DB readers run on a busy CPU
             log.debug(f'Decoding logic started for {tx_hash!s} ({self.chain_name})')
             if send_ws_notifications and tx_index % 10 == 0:
                 log.debug(f'Processed {tx_index} out of {total_transactions} transactions from {self.chain_name}')  # noqa: E501

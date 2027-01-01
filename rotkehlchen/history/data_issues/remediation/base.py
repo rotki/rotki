@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from time import monotonic, sleep
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Final
 
 from rotkehlchen.concurrency import (
@@ -273,7 +273,6 @@ class RemediationPipeline:
                     )
                     attempt_recorded = True
 
-                sleep(0)
             retryable = attempt_recorded is False
         except (TaskCancelledError, RemediationWorkerStuckError):
             # Neither case records an attempt, so the issue must stay retryable.

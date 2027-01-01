@@ -6454,7 +6454,7 @@ def _process_cost_basis(
 
             events_since_interval += 1
             if idx % MIN_EVENTS_PROCESSED_TO_SLEEP == 0:
-                time.sleep(0)  # release the GIL so concurrent DB readers interleave
+                time.sleep(0)
 
             if idx % send_ws_every == 0:
                 msg_aggregator.add_message(
@@ -6532,7 +6532,6 @@ def _process_cost_basis(
                     )
                     resolved_from_ts = processed_ts
                 checkpoint()  # cancellation checkpoint of the cost basis processing loop
-                time.sleep(0)
 
         if (canada := cost_basis_pass.canada) is not None and canada.unpriced_joins:
             if replay is not None:
