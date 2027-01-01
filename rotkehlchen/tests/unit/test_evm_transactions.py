@@ -2691,7 +2691,10 @@ def test_sync_raises_after_querying_every_address_when_one_fails(
 
     assert failing_address in str(error.value)
     assert all(address not in str(error.value) for address in addresses)
-    multiaddress_data.assert_called_once_with(all_addresses)
+    multiaddress_data.assert_called_once_with(
+        all_addresses,
+        query_end=QueryEnd(timestamp=end_ts, block=100, failed=frozenset()),
+    )
     assert [
         msg.data for msg in notifier.messages
         if msg.message_type == WSMessageType.TRANSACTION_STATUS

@@ -36,7 +36,7 @@ from rotkehlchen.chain.evm.decoding.constants import (
 from rotkehlchen.chain.evm.decoding.superfluid.discovery import discover_flows
 from rotkehlchen.chain.evm.decoding_trace import get_decoding_trace
 from rotkehlchen.chain.evm.l2_with_l1_fees.types import L2WithL1FeesTransaction
-from rotkehlchen.chain.evm.node_inquirer import RPC_ONLY
+from rotkehlchen.chain.evm.node_inquirer import RPC_ONLY, SYNC_BATCH_LIMITS, TransactionBatchLimits
 from rotkehlchen.chain.evm.types import EvmAccount, EvmIndexer, ReceiptScan
 from rotkehlchen.chain.optimism.constants import OP_BEDROCK_BLOCK
 from rotkehlchen.chain.structures import TimestampOrBlockRange
@@ -761,17 +761,18 @@ class EvmTransactions(ABC):  # noqa: B024
                 )
             ]
         else:
-            failed_addresses = [
-                address for address in addresses
-                if self.single_address_query_transactions(
-                    address=address,
-                    start_ts=from_timestamp,
-                    end_ts=query_end.timestamp,
-                    query_end=query_end,
-                ) is False
-            ]
+            with SYNC_BATCH_LIMITS.set(TransactionBatchLimits()):
+                failed_addresses = [
+                    address for address in addresses
+                    if self.single_address_query_transactions(
+                        address=address,
+                        start_ts=from_timestamp,
+                        end_ts=query_end.timestamp,
+                        query_end=query_end,
+                    ) is False
+                ]
 
-        self.get_chain_specific_multiaddress_data(addresses)
+            self.get_chain_specific_multiaddress_data(addresses, query_end=query_end)
         if len(failed_addresses) != 0:  # the indexer errors were logged, not passed on
             raise IncompleteTransactionsQuery(
                 f'Could not query all {self.evm_inquirer.chain_name} transactions of '
@@ -2636,6 +2637,7 @@ class EvmTransactions(ABC):  # noqa: B024
     def get_chain_specific_multiaddress_data(
             self,
             addresses: Sequence[ChecksumEvmAddress],  # pylint: disable=unused-argument
+            query_end: QueryEnd | None = None,  # pylint: disable=unused-argument
     ) -> None:
         """Can be implemented by each chain subclass to add chain-specific data queries
         for all tracked addresses at once"""
