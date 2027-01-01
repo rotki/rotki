@@ -35,7 +35,12 @@ const {
   highlight?: HistoryEventsTableHighlight;
   hasActiveFilters?: boolean;
   processing?: boolean;
-  tableHeightOffset?: number;
+  /**
+   * Fill the page or subtract a pixel offset for embedded tables and placeholders.
+   * In fill mode, size containment keeps the virtual rows from stretching the page.
+   * The shell already provides the bottom 1rem of the dock inset.
+   */
+  tableHeightOffset?: number | 'fill';
   hideActions?: boolean;
   duplicateHandlingStatus?: DuplicateHandlingStatus;
   /** Replaces the first-run "no events yet" state; see `HistoryEventsView`. */
@@ -84,7 +89,9 @@ const fetchError = useTableFetchError();
 const emptyState = useTableEmptyState();
 const fetchFailed = computed<boolean>(() => !!(fetchError && get(fetchError)));
 
-const tableHeight = computed<string>(() => `calc(100vh - ${tableHeightOffset ?? DEFAULT_TABLE_HEIGHT_OFFSET}px)`);
+const tableHeight = computed<string>(() => tableHeightOffset === 'fill'
+  ? '100%'
+  : `calc(100vh - ${tableHeightOffset ?? DEFAULT_TABLE_HEIGHT_OFFSET}px)`);
 
 const tableContainerStyle = computed<{ height: string }>(() => ({
   height: get(tableHeight),
@@ -102,7 +109,10 @@ provideHistoryEventsRowContext(rowContext);
 </script>
 
 <template>
-  <div class="flex flex-col overflow-hidden bg-slate-50 dark:bg-rui-background">
+  <div
+    class="flex flex-col overflow-hidden bg-slate-50 dark:bg-rui-background"
+    :class="{ 'flex-1': tableHeightOffset === 'fill' }"
+  >
     <HistoryEventsVirtualHeader
       v-model:sort="sort"
       v-model:pagination="pagination"
@@ -230,6 +240,10 @@ provideHistoryEventsRowContext(rowContext);
       v-bind="containerProps"
       :style="tableContainerStyle"
       class="overflow-auto will-change-transform dark:bg-rui-background"
+      :class="{
+        'flex-1 min-h-36 [contain:size]': tableHeightOffset === 'fill',
+        '[--dock-clearance:calc(var(--rotki-dock-inset,1rem)-1rem)] pb-(--dock-clearance) scroll-pb-(--dock-clearance)': tableHeightOffset === 'fill',
+      }"
     >
       <div v-bind="wrapperProps">
         <HistoryEventsVirtualRow
