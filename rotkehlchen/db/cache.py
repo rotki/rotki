@@ -118,6 +118,8 @@ class DBCacheStatic(Enum):
     LOT_DATES_MIGRATION_TS: Final = 'transfer_lot_dates_migration_ts'
     # When existing history was checked for wrapped conversions priced as purchases.
     WRAPPED_CONVERSIONS_MIGRATION_TS: Final = 'wrapped_conversions_migration_ts'
+    # When existing transfer rows were checked for non-conserving fee allocations.
+    SPLIT_TRANSFER_FEES_MIGRATION_TS: Final = 'split_transfer_fees_migration_ts'
     # Serialized `single_exchange_labels` map used during the last cost basis pass.
     # A change forces a full rebuild so previously merged or split NULL-labeled exchange rows
     # stay equivalent to a cold rebuild.
