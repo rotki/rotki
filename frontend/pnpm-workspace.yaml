@@ -35,7 +35,7 @@ overrides:
   cross-spawn@>=7.0.0 <7.1.1: 7.1.2
   # GHSA-3g3m-2fjr-6pw4 and GHSA-qxr8-q827-836c, pulled in by eslint-plugin-vue-i18n,
   # js-beautify and rimraf
-  glob@>=9.0.0 <14.0.6: 14.0.9
+  glob@>=9.0.0 <14.0.6: 15.0.14
   # GHSA-238p-pmpm-9mq7, pulled in by @eslint/markdown
   katex@<0.18.2: 0.18.11
   # GHSA-g3hv-75wg-m249 and GHSA-3924-r96c-gp9w, pulled in by electron-builder
