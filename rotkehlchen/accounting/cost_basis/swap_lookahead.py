@@ -4,8 +4,10 @@ from collections import defaultdict
 from typing import TYPE_CHECKING, Final, NamedTuple, Protocol
 
 from rotkehlchen.chain.decoding.constants import CPT_GAS
+from rotkehlchen.chain.ethereum.modules.digixdao.constants import A_DGD, CPT_DIGIXDAO
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
 from rotkehlchen.constants import ZERO
+from rotkehlchen.constants.assets import A_ETH
 from rotkehlchen.history.events.structures.types import (
     EventDirection,
     HistoryEventSubType,
@@ -128,6 +130,21 @@ def _out_leg_treatment(
     return None
 
 
+def is_digixdao_burn(event: HistoryBaseEntry) -> bool:
+    return (
+        event.event_subtype == HistoryEventSubType.BURN and
+        getattr(event, 'counterparty', None) == CPT_DIGIXDAO
+    )
+
+
+def is_digixdao_refund(event: HistoryBaseEntry) -> bool:
+    return (
+        event.event_subtype == HistoryEventSubType.REFUND and
+        event.event_type == HistoryEventType.RECEIVE and
+        getattr(event, 'counterparty', None) == CPT_DIGIXDAO
+    )
+
+
 def is_pair_receive_leg(
         out_event: HistoryBaseEntry,
         candidate: HistoryBaseEntry,
@@ -146,6 +163,12 @@ def is_pair_receive_leg(
         candidate.group_identifier != out_event.group_identifier or
         candidate.amount <= ZERO or
         candidate.event_subtype in NON_PAIR_RECEIVE_SUBTYPES
+    ):
+        return False
+
+    if is_digixdao_burn(out_event) and not (
+        out_event.asset == A_DGD and candidate.asset == A_ETH and
+        is_digixdao_refund(candidate) and candidate.location_label == out_event.location_label
     ):
         return False
 

@@ -93,6 +93,7 @@ from rotkehlchen.accounting.cost_basis.matched_transfers import (
     get_global_collections_revision,
     get_or_load_asset_movement_matches,
 )
+from rotkehlchen.accounting.cost_basis.multi_trade import MultiTrade, multi_trades
 from rotkehlchen.accounting.cost_basis.ordering import order_evm_blocks
 from rotkehlchen.accounting.cost_basis.pnl import get_unprocessed_from_ts
 from rotkehlchen.accounting.cost_basis.pools import (
@@ -107,6 +108,8 @@ from rotkehlchen.accounting.cost_basis.swap_lookahead import (
     EventBucketsCache,
     IgnoredAwarePairLookup,
     event_buckets,
+    is_digixdao_burn,
+    is_digixdao_refund,
     is_fiat_asset,
     pair_treatment,
     resolve_pair_lookahead,
@@ -349,6 +352,7 @@ class _SwapSpend(NamedTuple):
     pool_proceeds: FVal | None = None
     pool_fees: FVal = ZERO
     gross_proceeds: FVal | None = None
+    sale_rates: Mapping[Asset, FVal] | None = None
     disposal_fee: FVal = ZERO
 
 
@@ -373,7 +377,7 @@ class _PoolTransfer:
     fees: FVal = ZERO
     fee_ids: tuple[int, ...] = ()
     output_fees: dict[int, FVal] = field(default_factory=dict)
-    allocations: dict[int, tuple[FVal, ...]] = field(default_factory=dict)
+    allocations: dict[tuple[int, int], tuple[FVal, ...]] = field(default_factory=dict)
     debits: dict[int, list[ConsumedLot]] = field(default_factory=dict)
     early_receipts: list[HistoryBaseEntry] = field(default_factory=list)
     position: PositionChange | None = None
@@ -389,9 +393,8 @@ class _PoolTransfer:
             allocate_proportional_total(lot.amount * lot.basis_per_unit, self.weights)
             for lot in moved
         ]
-        self.allocations = dict(zip(
-            map(_leg_id, self.outputs), zip(*allocations, strict=True), strict=True,
-        ))
+        for receipt, shares in zip(self.outputs, zip(*allocations, strict=True), strict=True):
+            self.allocations[identifier, _leg_id(receipt)] = shares
 
 
 def _leg_id(event: HistoryBaseEntry) -> int:
@@ -581,6 +584,9 @@ class _PreparedEvents:
     reserved_leg_ids: set[int] = field(default_factory=set)
     confirmed_standalone_ids: set[int] = field(default_factory=set)
     skipped_endpoints: set[int] = field(default_factory=set)
+    multi_trades: dict[int, MultiTrade] = field(default_factory=dict)
+    skipped_trade_ids: set[int] = field(default_factory=set)
+    deferred_swap_spends: set[int] = field(default_factory=set)
     pool_operations: dict[int, LiquidityPoolOperation] = field(default_factory=dict)
     pending_exits: set[int] = field(default_factory=set)
     suppressed_profit_exits: set[int] = field(default_factory=set)
@@ -988,9 +994,9 @@ class _CostBasisPass:
             counterparty=operation.protocol,
         ) or rule
 
-    def _pool_fees(self, operation: LiquidityPoolOperation, anchor: int) -> FVal:
+    def _price_group_fees(self, fees: Sequence[HistoryBaseEntry], anchor: int) -> FVal:
         total = ZERO
-        for fee in operation.fee_events:
+        for fee in fees:
             if self.france is not None and not self._is_fiat(fee.asset):
                 self._swap_proceeds[_leg_id(fee)] = _SwapSpend(None, False, False, anchor)
                 continue
@@ -1061,6 +1067,10 @@ class _CostBasisPass:
         assert self.canada is not None
         if replay is not None:
             self.prepared.prices = replay.prices
+        for trade in self.prepared.multi_trades.values():
+            if self.from_ts is not None and trade.spends[0].timestamp < self.from_ts:
+                self.canada.exclude_unrecorded_receipts(set(map(_leg_id, trade.receipts)))
+
         for operation in self.prepared.pool_operations.values():
             if (
                 not operation.in_events or operation.ignored_legs or
@@ -1158,7 +1168,7 @@ class _CostBasisPass:
             return  # receive() restores the exact materialized rates
 
         anchor = _leg_id(inputs[0])
-        fees = self._pool_fees(operation, anchor) if is_stale else ZERO
+        fees = self._price_group_fees(operation.fee_events, anchor) if is_stale else ZERO
         uk_exchange = self.uk is not None and taxable and not carry
         lp = inputs[0] if exit_pool else outputs[0]
         lp_value = None
@@ -1395,7 +1405,7 @@ class _CostBasisPass:
         )
         if joining and carry:
             fees = (
-                self._pool_fees(operation, identifier)
+                self._price_group_fees(operation.fee_events, identifier)
                 if is_stale else self.prepared.stored_pool_fees.get(identifier, ZERO)
             )
             transfer = _PoolTransfer(legs, [], [], fees, fee_ids, position=position)
@@ -1437,7 +1447,7 @@ class _CostBasisPass:
                 )
             return
 
-        fees = self._pool_fees(operation, identifier) if is_stale else ZERO
+        fees = self._price_group_fees(operation.fee_events, identifier) if is_stale else ZERO
         if not is_stale and carry:
             if (saved := self.prepared.stored_pool_weights.get(identifier)) is not None:
                 saved_weights, fees = saved
@@ -1654,11 +1664,16 @@ class _CostBasisPass:
                     break
                 transfer.weights.append(((leg.asset.identifier, rank), basis))
 
+        input_weights = transfer.weights
+        if len(transfer.inputs) > 1 and len(transfer.outputs) > 1:
+            # A French many-to-many exchange carries each origin into every receipt.
+            input_weights = [
+                ((leg.asset.identifier, i), ONE) for i, leg in enumerate(transfer.inputs)
+            ]
         amounts = (
             [receipt.amount] if len(transfer.inputs) == 1
-            else allocate_proportional_total(receipt.amount, transfer.weights, as_units=True)
+            else allocate_proportional_total(receipt.amount, input_weights, as_units=True)
         )
-        allocations = transfer.allocations.pop(_leg_id(receipt), ())
         destination = self._pool_bucket(receipt)
         if destination in self.blocked_buckets:
             return
@@ -1678,10 +1693,11 @@ class _CostBasisPass:
         if len(transfer.inputs) == 1:
             fees = [transfer.output_fees.get(_leg_id(receipt), transfer.fees)]
         else:
-            fees = allocate_proportional_total(transfer.fees, transfer.weights)
+            fees = allocate_proportional_total(transfer.fees, input_weights)
         lot_ids: dict[str, None] = {}
         total = ZERO
         for leg, amount, fee in zip(transfer.inputs, amounts, fees, strict=True):
+            allocations = transfer.allocations.pop((_leg_id(leg), _leg_id(receipt)), ())
             moved = transfer.debits[_leg_id(leg)]
             sizes = [((lot.lot.lot_id, i), lot.amount) for i, lot in enumerate(moved)]
             input_amount = (
@@ -1733,6 +1749,263 @@ class _CostBasisPass:
                 ),
             )
 
+    def _price_swap_fees(
+            self,
+            fees: Sequence[HistoryBaseEntry],
+            *,
+            payment: HistoryBaseEntry,
+            receipt_timestamp: TimestampMS,
+            fiat_buy: bool,
+            fiat_sale: bool,
+            spend_rates: Mapping[Asset, FVal],
+            receipt_rates: Mapping[Asset, FVal],
+    ) -> tuple[FVal, tuple[int, ...], tuple[int, ...]]:
+        """Return capitalized fees, their price dependencies and the unresolved subset.
+
+        Use gross execution rates before fees can change either side of the swap.
+        """
+        anchor = _leg_id(payment)
+        timestamp = ts_ms_to_sec(payment.timestamp)
+        total = ZERO
+        dependencies: list[int] = []
+        missing: list[int] = []
+        expense = not self.settings.include_fees_in_cost_basis
+        for fee in fees:
+            identifier = _leg_id(fee)
+            asset = fee.asset
+            rate: FVal | None
+            if asset == A_KFEE:
+                # Kraken credits can contribute to swap cost without a separate disposal.
+                rate = None if expense or (
+                    self.france is not None and fiat_buy
+                ) else self.get_price(asset, timestamp)
+            elif expense:
+                rate = ONE if asset == self.profit_currency else receipt_rates.get(
+                    asset, spend_rates.get(asset),
+                )
+                if rate is None:
+                    rate = self.get_price(asset, timestamp)
+            elif self.france is not None and fiat_buy and not self._is_fiat(asset):
+                # Withholding crypto on a purchase reduces units received, not EUR paid.
+                self._swap_proceeds[identifier] = _SwapSpend(None, False, False, anchor)
+                continue
+            elif self.france is not None and fiat_sale and asset in spend_rates:
+                rate = spend_rates[asset]
+            elif (rate := self.get_price(asset, timestamp)) is None:
+                rate = spend_rates.get(asset, receipt_rates.get(asset))
+
+            if rate is None:
+                if not expense and (asset != A_KFEE or fee.amount < ZERO):
+                    missing.append(identifier)
+                    dependencies.append(identifier)
+                if asset != A_KFEE and (
+                    self.from_ts is None or fee.timestamp >= self.from_ts or
+                    (not expense and receipt_timestamp >= self.from_ts)
+                ):
+                    self.record_missing_price(fee, self._pool_bucket(fee), 'fee')
+            elif not expense:
+                total += fee.amount * rate
+                if rate != ZERO or fee.amount < ZERO:
+                    dependencies.append(identifier)
+
+            if asset == A_KFEE:
+                self._swap_proceeds[identifier] = _SwapSpend(None, False, False)
+            else:
+                self._swap_proceeds[identifier] = _SwapSpend(
+                    rate, expense or (self.uk is not None and not self._is_fiat(asset)),
+                    expense, anchor,
+                )
+
+        return total, tuple(dependencies), tuple(missing)
+
+    def _trade_weights(
+            self,
+            spends: tuple[HistoryBaseEntry, ...],
+            receipts: tuple[HistoryBaseEntry, ...],
+            *,
+            french_sale: bool,
+            portfolio_purchase: bool,
+    ) -> tuple[_Weights, _Weights, tuple[int, ...]]:
+        """Only one unpriced leg can inherit the opposite total.
+
+        French purchases use the fiat invested, even without token quotes. French sales
+        require the value received, including any tokens exchanged alongside cash.
+        """
+        missing: list[int] = []
+        if french_sale and len(spends) == 1:
+            # One asset takes all the proceeds. Its oracle price is irrelevant.
+            inputs = [((spends[0].asset.identifier, 0), ONE)]
+        else:
+            inputs = self._pool_market_values(spends, missing=missing)
+        outputs = self._pool_market_values(receipts, missing=[] if portfolio_purchase else missing)
+        if bool(inputs) != bool(outputs) and (
+            self.france is None or (portfolio_purchase and inputs)
+        ):
+            unpriced, priced = (receipts, inputs) if inputs else (spends, outputs)
+            if len(unpriced) == 1:
+                value = sum((v for _, v in priced), start=ZERO)
+                target = outputs if inputs else inputs
+                target.append(((unpriced[0].asset.identifier, 0), value))
+                missing.clear()
+        if missing:
+            missing_ids = set(missing)
+            for leg in spends + receipts:
+                if _leg_id(leg) in missing_ids:
+                    self.record_missing_price(leg, self._pool_bucket(leg), 'swap')
+        return inputs, outputs, tuple(missing)
+
+    def _start_multi_trade(self, trade: MultiTrade, is_stale: bool) -> None:
+        """Reserve all legs together, leaving explicit receipt and fee rules independent."""
+        spends, receipts = trade.spends, trade.paired_receipts
+        fees = tuple(fee for fee in trade.paired_fees if fee.amount != ZERO)
+        self._claimed_pair_ids.update(map(_leg_id, spends + receipts + fees))
+        if self.france is not None and all(
+            not self._is_fiat(leg.asset) for leg in spends + trade.receipts
+        ):
+            # A token exchange moves the existing French portfolio, without a new investment.
+            if is_stale:
+                self._price_group_fees(fees, _leg_id(spends[0]))
+            if len(receipts) == 0:
+                for leg in spends:
+                    self._swap_proceeds[_leg_id(leg)] = _SwapSpend(None, False, False)
+                return
+            legs = receipts if len(receipts) > 1 else spends
+            transfer = _PoolTransfer(
+                list(spends), list(receipts),
+                [((leg.asset.identifier, i), ONE) for i, leg in enumerate(legs)],
+            )
+            for leg in spends + receipts:
+                self._pool_transfers[_leg_id(leg)] = transfer
+            return
+
+        if not is_stale:
+            self._skip_pool_purchases(
+                [ev for ev in receipts if _leg_id(ev) not in self.prepared.stored_basis],
+                spends, spends + receipts, False,
+            )
+            return
+
+        if len(spends) == len(trade.receipts) == 1:
+            rule = self.rules.get(spends[0])
+            assert rule is not None
+            self._price_swap(
+                out_event=spends[0], in_event=trade.receipts[0], fee_events=fees,
+                timestamp=ts_ms_to_sec(spends[0].timestamp), is_taxable=rule.taxable,
+                treat_eth2_as_eth=self.settings.treat_eth2_as_eth, pair_receipt=bool(receipts),
+            )
+            return
+
+        self._price_multi_trade(trade, fees)
+
+    def _price_multi_trade(
+            self,
+            trade: MultiTrade,
+            fee_events: Sequence[HistoryBaseEntry],
+    ) -> None:
+        """Allocate gross consideration and fee-adjusted proceeds independently."""
+        spends, receipts = trade.spends, trade.receipts
+        anchor = _leg_id(spends[0])
+        fiat_buy = all(self._is_fiat(leg.asset) for leg in spends)
+        # Pure French token exchanges were transferred in _start_multi_trade. Any
+        # remaining exchange with crypto payments also has cash paid or received.
+        french_sale = self.france is not None and not fiat_buy
+        fiat_sale = french_sale or all(self._is_fiat(leg.asset) for leg in receipts)
+        cash = tuple(leg for leg in spends if self._is_fiat(leg.asset)) if french_sale else ()
+        if cash:
+            spends = tuple(leg for leg in spends if not self._is_fiat(leg.asset))
+            for leg in cash:
+                self._swap_proceeds[_leg_id(leg)] = _SwapSpend(None, False, False)
+        taxable = self.settings.include_crypto2crypto or fiat_sale
+        uk_exchange = self.uk is not None and taxable and not fiat_sale and not fiat_buy
+        portfolio_purchase = (
+            self.france is not None and fiat_buy and
+            len(trade.paired_receipts) == len(receipts) and
+            all(not self._is_fiat(leg.asset) for leg in receipts)
+        )
+        inputs, outputs, missing = self._trade_weights(
+            spends, receipts, french_sale=french_sale, portfolio_purchase=portfolio_purchase,
+        )
+        paid = sum((value for _, value in inputs), start=ZERO)
+        received = sum((value for _, value in outputs), start=ZERO)
+        proceeds = received if fiat_sale or uk_exchange else paid
+        if cash:
+            # BOI-RPPM-PVBMC-30-20 §60. Only the balance is consideration for the crypto.
+            cash_values = self._pool_market_values(cash)
+            if cash_values:
+                proceeds -= sum((v for _, v in cash_values), start=ZERO)
+            else:
+                proceeds = ZERO
+                missing += tuple(map(_leg_id, cash))
+        gross = allocate_proportional_total(proceeds, inputs) if inputs and proceeds > ZERO else []
+        spend_rates = {
+            leg.asset: share / leg.amount for leg, share in zip(spends, gross, strict=True)
+        } if gross else {}
+        fees, fee_ids, missing_fees = self._price_swap_fees(
+            fee_events, payment=trade.spends[0], receipt_timestamp=receipts[0].timestamp,
+            fiat_buy=fiat_buy, fiat_sale=fiat_sale, spend_rates=spend_rates,
+            receipt_rates={
+                leg.asset: value / leg.amount
+                for leg, (_, value) in zip(receipts, outputs, strict=True)
+            } if outputs and fee_events else {},
+        )
+        disposal_fee = fees if fiat_sale else fees / 2 if uk_exchange else ZERO
+        net = gross
+        if self.france is not None and fiat_sale and missing_fees:
+            net = []
+        elif gross and disposal_fee != ZERO:
+            net = allocate_proportional_total(proceeds - disposal_fee, inputs)
+
+        for idx, leg in enumerate(spends):
+            rule = self.rules.get(leg)
+            assert rule is not None
+            amount = net[idx] if net else None
+            self._swap_proceeds[_leg_id(leg)] = _SwapSpend(
+                rate=None if amount is None else amount / leg.amount,
+                counts_cost_basis=taxable and rule.taxable,
+                count_entire_amount_spend=False, pool_proceeds=amount,
+                gross_proceeds=gross[idx] if gross else None,
+                sale_rates=spend_rates if self.france is not None and fiat_sale else None,
+                dependency_event_ids=(
+                    (missing if amount is None else ()) +
+                    (fee_ids if fiat_sale or uk_exchange else ())
+                ),
+            )
+
+        if portfolio_purchase and inputs and len(outputs) == 0 and len(missing_fees) == 0:
+            # The French portfolio has one capital balance. Anchor the contribution
+            # once, without inventing a unit price for any of the tokens.
+            dependencies = tuple(map(_leg_id, spends)) + fee_ids
+            for idx, leg in enumerate(receipts):
+                self._swap_basis[_leg_id(leg)] = _SwapBasis(
+                    ZERO, BasisSource.EVENT_AMOUNT, anchor, dependencies,
+                    paid + fees if idx == 0 else ZERO,
+                )
+            return
+
+        if len(outputs) == 0 or (
+            self.france is not None and fiat_buy and (len(inputs) == 0 or missing_fees)
+        ):
+            # The quantities and acquisition dates are known even when the split is unknown.
+            for leg in trade.paired_receipts:
+                self._swap_basis[_leg_id(leg)] = _SwapBasis(
+                    ZERO, BasisSource.ZERO_COST, anchor, missing + missing_fees,
+                )
+            return
+
+        # Quoted receipts can establish cost even when the individual disposals
+        # cannot be priced. Those missing payment prices do not affect a later sale.
+        total = received if fiat_sale or len(inputs) == 0 else paid
+        dependencies = (tuple(map(_leg_id, spends)) if inputs else ()) + fee_ids
+        for leg, basis in zip(receipts, allocate_proportional_total(
+            total + fees - disposal_fee, outputs,
+        ), strict=True):
+            if leg.identifier not in trade.overrides:
+                self._swap_basis[_leg_id(leg)] = _SwapBasis(
+                    _pool_unit_basis(basis, leg.amount),
+                    BasisSource.EVENT_AMOUNT if fiat_buy and inputs else BasisSource.PRICE_ORACLE,
+                    anchor, dependencies, basis,
+                )
+
     def _price_swap(
             self,
             out_event: HistoryBaseEntry,
@@ -1741,6 +2014,8 @@ class _CostBasisPass:
             timestamp: Timestamp,
             is_taxable: bool,
             treat_eth2_as_eth: bool,
+            *,
+            pair_receipt: bool = True,
     ) -> None:
         """Value the acquisition, disposal and fee legs of a swap.
 
@@ -1805,65 +2080,24 @@ class _CostBasisPass:
                 direction='swap',
             )
 
-        total_fees = ZERO
-        missing_fee_ids: list[int] = []
-        fee_dependencies: list[int] = []
-        gross_fee_rates: dict[int, Price | None] = {}
-        if self.settings.include_fees_in_cost_basis:
-            for fee_event in fee_events:
-                assert fee_event.identifier is not None
-                if fee_event.amount == ZERO:
-                    continue
-                if (
-                    self.france is not None and out_is_fiat and
-                    not self._is_fiat(fee_event.asset)
-                ):
-                    # Withholding crypto on a purchase reduces units received, not EUR paid.
-                    gross_fee_rates[fee_event.identifier] = None
-                    continue
-                # Value every unit of a French sale at its execution rate, including fees.
-                fee_price = (
-                    None if (
-                        self.france is not None and in_is_fiat and priced and
-                        fee_event.asset == out_event.asset
-                    ) else self.get_price(asset=fee_event.asset, timestamp=timestamp)
-                )
-                if fee_price is None and priced and fee_event.asset != A_KFEE:
-                    # Use the gross rate. The final swap rates already include the fees.
-                    if fee_event.asset == out_event.asset:
-                        fee_price = Price(base_total / out_event.amount)
-                    elif fee_event.asset == in_event.asset:
-                        fee_price = Price(base_total / in_event.amount)
-
-                gross_fee_rates[fee_event.identifier] = fee_price
-                if fee_price is not None:
-                    fee_value = fee_event.amount * fee_price
-                    total_fees += fee_value
-                    if fee_value != ZERO or fee_event.amount < ZERO:
-                        fee_dependencies.append(fee_event.identifier)
-                else:
-                    if fee_event.asset != A_KFEE or fee_event.amount < ZERO:
-                        fee_dependencies.append(fee_event.identifier)
-                        missing_fee_ids.append(fee_event.identifier)
-                    if fee_event.asset != A_KFEE and (
-                        self.from_ts is None or
-                        fee_event.timestamp >= self.from_ts or
-                        in_event.timestamp >= self.from_ts
-                    ):
-                        self.record_missing_price(
-                            event=fee_event,
-                            bucket=_event_issue_bucket(
-                                fee_event,
-                                treat_eth2_as_eth=treat_eth2_as_eth,
-                                swapped_asset_ids=self.prepared.swapped_asset_ids,
-                                fiat_asset_ids=self.prepared.fiat_asset_ids,
-                                bucket_cache=self.prepared.bucket_cache,
-                            ),
-                            direction='fee',
-                        )
-
         taxable = is_taxable and (in_is_fiat or self.settings.include_crypto2crypto)
         uk_exchange = self.uk is not None and taxable and not in_is_fiat and not out_is_fiat
+        proceeds = base_total
+        if uk_exchange and out_priced_receipt and priced and (
+            in_price := self.get_price(asset=in_event.asset, timestamp=timestamp)
+        ) is not None:
+            proceeds = in_event.amount * in_price
+        fee_value = base_total if self.settings.include_fees_in_cost_basis else proceeds
+        total_fees, fee_dependencies, missing_fee_ids = self._price_swap_fees(
+            fee_events, payment=out_event, receipt_timestamp=in_event.timestamp,
+            fiat_buy=out_is_fiat, fiat_sale=in_is_fiat,
+            spend_rates={
+                out_event.asset: fee_value / out_event.amount,
+            } if priced and fee_events else {},
+            receipt_rates={
+                in_event.asset: base_total / in_event.amount,
+            } if priced and fee_events else {},
+        )
         disposal_fee = total_fees / 2 if uk_exchange else ZERO
         if in_is_fiat:
             out_rate = (base_total - total_fees) / out_event.amount
@@ -1871,57 +2105,11 @@ class _CostBasisPass:
         else:
             # HMRC CRYPTO22257 values the consideration received for the disposal and
             # the consideration given for the acquisition. CRYPTO22150 splits shared fees.
-            proceeds = base_total
-            if uk_exchange and out_priced_receipt and priced and (
-                in_price := self.get_price(asset=in_event.asset, timestamp=timestamp)
-            ) is not None:
-                proceeds = in_event.amount * in_price
             in_total = base_total + total_fees - disposal_fee
             if source == BasisSource.ZERO_COST and total_fees > ZERO:
                 source = BasisSource.PRICE_ORACLE
             in_rate = in_total / in_event.amount
             out_rate = proceeds / out_event.amount
-
-        fee_proceeds: list[tuple[int, _SwapSpend]] = []
-        for fee_event in fee_events:
-            assert fee_event.identifier is not None
-            if fee_event.asset == A_KFEE:
-                fee_proceeds.append((fee_event.identifier, _SwapSpend(None, False, False)))
-                continue
-            if fee_event.identifier in gross_fee_rates:
-                fee_rate: FVal | None = gross_fee_rates[fee_event.identifier]
-            elif fee_event.asset == self.profit_currency:
-                fee_rate = ONE
-            elif fee_event.asset == in_event.asset and priced:
-                fee_rate = in_rate
-            elif fee_event.asset == out_event.asset and priced:
-                fee_rate = out_rate
-            else:
-                fee_rate = self.get_price(asset=fee_event.asset, timestamp=timestamp)
-            fee_expense = not self.settings.include_fees_in_cost_basis
-            # Paying a fee in tokens is a disposal even when its value is capitalized.
-            fee_taxable = fee_expense or (
-                self.uk is not None and not self._is_fiat(fee_event.asset)
-            )
-            if (
-                fee_expense and
-                fee_rate is None and
-                (self.from_ts is None or fee_event.timestamp >= self.from_ts)
-            ):
-                self.record_missing_price(
-                    event=fee_event,
-                    bucket=_event_issue_bucket(
-                        fee_event,
-                        treat_eth2_as_eth=treat_eth2_as_eth,
-                        swapped_asset_ids=self.prepared.swapped_asset_ids,
-                        fiat_asset_ids=self.prepared.fiat_asset_ids,
-                        bucket_cache=self.prepared.bucket_cache,
-                    ),
-                    direction='fee',
-                )
-            fee_proceeds.append((fee_event.identifier, _SwapSpend(
-                fee_rate, fee_taxable, fee_expense, out_event.identifier,
-            )))
 
         in_dependencies = (
             *((out_event.identifier,) if out_priced_receipt else ()),
@@ -1936,30 +2124,29 @@ class _CostBasisPass:
                 *missing_fee_ids,
             )
 
-        self._swap_basis[in_event.identifier] = _SwapBasis(
-            rate=in_rate,
-            source=source,
-            out_event_id=out_event.identifier,
-            dependency_event_ids=in_dependencies,
-            pool_basis=base_total + total_fees if french_buy else None,
-            # The receipt includes any capitalized fees. Only the gross one-to-one
-            # exchange rate measures the value of the newly earned units.
-            reward_rate=(
-                out_rate if taxable and priced and
-                out_event.identifier in self.claims.tokens.exchanges else None
-            ),
-        )
+        if pair_receipt:
+            self._swap_basis[in_event.identifier] = _SwapBasis(
+                rate=in_rate,
+                source=source,
+                out_event_id=out_event.identifier,
+                dependency_event_ids=in_dependencies,
+                pool_basis=base_total + total_fees if french_buy else None,
+                # The receipt includes any capitalized fees. Only the gross one-to-one
+                # exchange rate measures the value of the newly earned units.
+                reward_rate=(
+                    out_rate if taxable and priced and
+                    out_event.identifier in self.claims.tokens.exchanges else None
+                ),
+            )
         self._swap_proceeds[out_event.identifier] = _SwapSpend(
             rate=out_rate if priced and (not french_sale or len(missing_fee_ids) == 0) else None,
             counts_cost_basis=taxable,
             count_entire_amount_spend=False,
-            dependency_event_ids=tuple(fee_dependencies) if in_is_fiat or uk_exchange else (),
+            dependency_event_ids=fee_dependencies if in_is_fiat or uk_exchange else (),
             pool_proceeds=base_total - total_fees if french_sale else None,
             gross_proceeds=base_total if french_sale and priced else None,
             disposal_fee=disposal_fee,
         )
-        for fee_id, entry in fee_proceeds:
-            self._swap_proceeds[fee_id] = entry
 
     def sync_prefork_bitcoin(self, source: Bucket, child: Bucket) -> list[ConsumedLot]:
         """Reconcile the child pool and return the lots actually removed on BCH."""
@@ -2157,7 +2344,7 @@ class _CostBasisPass:
             pool_fees: FVal = ZERO,
             pool_basis: FVal | None = None,
             position_disposal_amount: FVal | None = None,
-            gross_proceeds: FVal | None = None,
+            swap_proceeds: _SwapSpend | None = None,
             uncovered_taxable: bool | None = None,
             eth2_principal: Eth2TransferSlice | None = None,
             eth2_cleanup: Eth2TransferSlice | None = None,
@@ -2257,7 +2444,11 @@ class _CostBasisPass:
             )):
                 disposal = self.france.dispose(
                     event=event, bucket=bucket, amount=position_disposal_amount or event.amount,
-                    gross=proceeds if gross_proceeds is None else gross_proceeds,
+                    gross=(
+                        swap_proceeds.gross_proceeds if swap_proceeds is not None and
+                        swap_proceeds.gross_proceeds is not None else proceeds
+                    ),
+                    sale_rates=None if swap_proceeds is None else swap_proceeds.sale_rates,
                     net=proceeds, expense=bool(counts_entire_amount_spend), taxable=is_taxable,
                     lots=lots_consumed, dependencies=basis_dependency_event_ids,
                 )
@@ -2826,6 +3017,11 @@ class _CostBasisPass:
                 swap_proceeds.count_entire_amount_spend,
             )
         if rule is not None:
+            if (
+                rule.accounting_treatment == TxAccountingTreatment.SWAP and
+                (is_digixdao_burn(event) or event.identifier in self.prepared.deferred_swap_spends)
+            ):
+                return None, False, False
             counts_cost_basis = rule.taxable and rule.count_cost_basis_pnl
             count_entire_amount_spend = rule.taxable and rule.count_entire_amount_spend
             rate = (
@@ -3115,7 +3311,9 @@ class _CostBasisPass:
             event, bucket, event.amount, basis, timestamp,
             basis_source=(
                 BasisSource.UNPRICED
-                if basis_source == BasisSource.ZERO_COST and is_stream(event) else None
+                if basis_source == BasisSource.ZERO_COST and (
+                    is_stream(event) or event.event_type == HistoryEventType.MULTI_TRADE
+                ) else None
             ),
         )
         self.claims.receive(event, bucket)
@@ -3342,7 +3540,7 @@ class _CostBasisPass:
             counts_cost_basis=counts_cost_basis if is_taxable else None,
             counts_entire_amount_spend=count_entire_amount_spend if is_taxable else None,
             pool_fees=ZERO if swap_proceeds is None else swap_proceeds.pool_fees,
-            gross_proceeds=None if swap_proceeds is None else swap_proceeds.gross_proceeds,
+            swap_proceeds=swap_proceeds,
             uncovered_taxable=(
                 False
                 if is_taxable and counts_cost_basis and result.is_uncovered_taxfree_dust
@@ -3864,6 +4062,10 @@ class _CostBasisPass:
             return
         if isinstance(self.lots, UKInventory) and self.lots.matching.gaps.additions:
             self.lots.matching.gaps.activate(event.identifier)
+        if event.identifier in self.prepared.skipped_trade_ids:
+            return
+        if (trade := self.prepared.multi_trades.get(event.identifier)) is not None:
+            self._start_multi_trade(trade, is_stale)
         if (operation := self.prepared.pool_operations.get(event.identifier)) is not None:
             self._start_pool_operation(operation, is_stale)
         if (transfer := self._pool_transfers.pop(event.identifier, None)) is not None:
@@ -4745,6 +4947,8 @@ def _detect_incomplete_swaps(
     wrapped_indices: list[int] = []
     for idx, ev in enumerate(events):
         groups.setdefault(ev.group_identifier, []).append(ev)
+        if is_digixdao_refund(ev) and rules.has_specific_rule(ev):
+            prepared.reserved_leg_ids.add(_leg_id(ev))
         if (
             ev.event_subtype in (
                 HistoryEventSubType.RETURN_WRAPPED, HistoryEventSubType.RECEIVE_WRAPPED,
@@ -4814,8 +5018,12 @@ def _detect_incomplete_swaps(
                 event_identifier=payload['event_identifier'], payload=payload,
             )
 
-    def mark_unresolved(legs: Sequence[HistoryBaseEntry]) -> None:
-        """Leave conflicting wrapped legs unpriced until the user resolves the issue."""
+    def mark_unresolved(
+            legs: Sequence[HistoryBaseEntry],
+            *,
+            keep_inventory: bool = False,
+    ) -> None:
+        """Report incomplete groups and only suppress legs that cannot move independently."""
         if not legs:
             return
 
@@ -4839,12 +5047,47 @@ def _detect_incomplete_swaps(
         ids = {_leg_id(leg) for leg in legs}
         if _matches_standalone_swap_resolution(candidate, standalone_resolutions):
             confirmed_standalone_ids.update(ids)
-        else:
+        elif not keep_inventory:
             prepared.reserved_leg_ids.update(ids)
             if canada is None:
                 prepared.unresolved_wrapped.update(ids)
             else:
                 canada.suppressed.update(ids)
+
+    def resolve_multi_rule(event: HistoryBaseEntry) -> tuple[bool, TxAccountingTreatment | None]:
+        if (rule := rules.get(event)) is None:
+            return False, None
+        return True, rule.accounting_treatment
+
+    for group_events in groups.values():
+        if len(group_events) < 2:
+            continue
+        for trade in multi_trades(group_events, resolve_multi_rule):
+            legs = trade.legs
+            ids = set(map(_leg_id, legs))
+            if ids & prepared.reserved_leg_ids or ids & confirmed_standalone_ids:
+                continue
+            prepared.reserved_leg_ids.update(ids)
+            if _handle_ignored_swap_slice(
+                legs, ignored_asset_ids, standalone_resolutions,
+                treat_eth2_as_eth, cost_basis_pass,
+            ):
+                skipped = ids - confirmed_standalone_ids
+                prepared.skipped_endpoints.update(skipped)
+                prepared.skipped_trade_ids.update(skipped)
+                if canada is not None:
+                    canada.excluded.update(skipped)
+                continue
+            if trade.has_conflicting_spends:
+                # A non-swap rule detaches a payment. Keep each explicit rule, but
+                # never turn the remaining deferred payments into standalone sales.
+                if not cost_basis_pass.settings.include_crypto2crypto and all(
+                    not is_fiat_asset(leg.asset, prepared.fiat_asset_ids) for leg in trade.receipts
+                ):
+                    prepared.deferred_swap_spends.update(map(_leg_id, trade.spends))
+                mark_unresolved(legs, keep_inventory=True)
+                continue
+            prepared.multi_trades[_leg_id(trade.spends[0])] = trade
 
     if wrapped_indices:
         cost_basis_pass.index_wrapped_pairs(

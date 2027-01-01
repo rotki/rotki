@@ -243,6 +243,7 @@ class FrancePortfolio:
             amount: FVal,
             gross: FVal | None,
             holdings: Mapping[str, FVal],
+            sale_rates: Mapping[Asset, FVal] | None,
     ) -> FVal | None:
         """Add back the sold units and value the remaining units at the same execution price."""
         value = gross
@@ -251,7 +252,11 @@ class FrancePortfolio:
                 if value is not None and gross is not None:
                     value += quantity * gross / amount
                 continue
-            price = self.host.get_price(Asset(asset), ts_ms_to_sec(event.timestamp))
+            # Value other legs sold together at the same gross execution rates throughout.
+            held_asset = Asset(asset)
+            price = sale_rates.get(held_asset) if sale_rates is not None else None
+            if price is None:
+                price = self.host.get_price(held_asset, ts_ms_to_sec(event.timestamp))
             if price is None:
                 self.host.record_missing_price(
                     event=event,
@@ -271,6 +276,7 @@ class FrancePortfolio:
             amount: FVal,
             gross: FVal | None,
             net: FVal | None,
+            sale_rates: Mapping[Asset, FVal] | None,
             expense: bool,
             taxable: bool,
             lots: list[dict[str, str | int | bool]],
@@ -297,7 +303,7 @@ class FrancePortfolio:
             ), start=ZERO)
 
         holdings = self._holdings()
-        value = self._value_before_sale(event, bucket, amount, gross, holdings)
+        value = self._value_before_sale(event, bucket, amount, gross, holdings, sale_rates)
         basis = None
         if self.unpriced_event_id is not None:
             if self.unpriced_event_id != event.identifier:
