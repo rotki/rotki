@@ -1,3 +1,4 @@
+import type { useSettingsWriter } from '@/modules/settings/settings-writer';
 import type { useInterop } from '@/modules/shell/app/use-electron-interop';
 import { assert } from '@rotki/common';
 import { externalLinks } from '@shared/external-links';
@@ -15,6 +16,9 @@ import McpServerSetting from '@/modules/settings/backend/McpServerSetting.vue';
 import { setMcpServerState } from '@/modules/settings/backend/use-mcp-server-state';
 import { useSettingsRepo } from '@/modules/settings/settings-repo';
 import { McpPrivacyMode } from '@/modules/settings/types/mcp';
+
+const write = vi.hoisted(() => vi.fn<ReturnType<typeof useSettingsWriter>['write']>());
+vi.mock('@/modules/settings/settings-writer', () => ({ useSettingsWriter: (): { write: typeof write } => ({ write }) }));
 
 const mocks = vi.hoisted(() => ({
   getMcpServerStatus: vi.fn(),
@@ -103,14 +107,6 @@ function createWrapper(): VueWrapper<InstanceType<typeof McpServerSetting>> {
           template: '<span class="rui-chip"><slot /></span>',
         },
         RuiIcon: true,
-        RuiRadio: {
-          props: ['value'],
-          template: '<label class="rui-radio"><slot /></label>',
-        },
-        RuiRadioGroup: {
-          props: ['disabled', 'errorMessages', 'modelValue', 'successMessages'],
-          template: '<div class="rui-radio-group"><slot /></div>',
-        },
         RuiSwitch: {
           emits: ['update:modelValue'],
           props: ['disabled', 'modelValue'],
@@ -120,12 +116,17 @@ function createWrapper(): VueWrapper<InstanceType<typeof McpServerSetting>> {
           props: ['description', 'minimumTier', 'premiumUrl', 'title'],
           template: '<div class="get-premium-placeholder" :data-minimum-tier="minimumTier" :data-premium-url="premiumUrl">{{ title }}{{ description }}</div>',
         },
-        SettingsItem: {
-          template: '<section><slot name="title" /><slot name="subtitle" /><slot /></section>',
-        },
       },
     },
   });
+}
+
+async function toggleDetails(
+  wrapper: VueWrapper<InstanceType<typeof McpServerSetting>>,
+  section: 'mcp-setup' | 'mcp-preview',
+): Promise<void> {
+  const toggle = wrapper.get(`[data-testid="${section}"]`);
+  await (section === 'mcp-setup' ? toggle : toggle.get('[role="button"]')).trigger('click');
 }
 
 /**
@@ -203,10 +204,29 @@ describe('mcpServerSetting', () => {
     await flushPromises();
 
     expect(wrapper.find('code').text()).toBe(stoppedStatus.endpoint);
-    expect(wrapper.text()).toContain(`codex mcp add rotki --url ${stoppedStatus.endpoint}`);
-    expect(wrapper.text()).toContain(`claude mcp add --transport http rotki ${stoppedStatus.endpoint}`);
     expect(wrapper.find('.copy-tooltip').attributes('data-value')).toBe(stoppedStatus.endpoint);
     expect(wrapper.text()).toContain('backend_settings.settings.mcp_server.status.stopped');
+  });
+
+  it('should keep setup commands and examples collapsed until opened independently', async () => {
+    const wrapper = createWrapper();
+    await flushPromises();
+
+    expect(wrapper.text()).not.toContain('codex mcp add');
+    expect(wrapper.text()).not.toContain('claude mcp add');
+    expect(wrapper.find('table').exists()).toBe(false);
+
+    await toggleDetails(wrapper, 'mcp-setup');
+    expect(wrapper.text()).toContain(`codex mcp add rotki --url ${stoppedStatus.endpoint}`);
+    expect(wrapper.text()).toContain(`claude mcp add --transport http rotki ${stoppedStatus.endpoint}`);
+    expect(wrapper.find('table').exists()).toBe(false);
+
+    await toggleDetails(wrapper, 'mcp-preview');
+    expect(wrapper.text()).toContain('codex mcp add');
+    expect(wrapper.find('table').exists()).toBe(true);
+    await toggleDetails(wrapper, 'mcp-setup');
+    expect(wrapper.text()).not.toContain('codex mcp add');
+    expect(wrapper.find('table').exists()).toBe(true);
   });
 
   it('should offer every privacy mode with an explanation', async () => {
@@ -221,6 +241,7 @@ describe('mcpServerSetting', () => {
     expect(selector.text()).toContain('backend_settings.settings.mcp_server.privacy_mode.balanced.description');
     expect(selector.text()).toContain('backend_settings.settings.mcp_server.privacy_mode.raw.description');
     expect(wrapper.text()).toContain('backend_settings.settings.mcp_server.privacy_mode.preview.title');
+    await toggleDetails(wrapper, 'mcp-preview');
     expect(previewRow(wrapper, 'location_label')).toStrictEqual([
       'backend_settings.settings.mcp_server.privacy_mode.preview.not_set',
       'kraken',
@@ -229,10 +250,65 @@ describe('mcpServerSetting', () => {
       'anon_5c4efe77c7146ef8',
       'anon_b43a5d4cd838add9',
     ]);
-    expect(selector.findAll('.rui-radio')).toHaveLength(3);
-    expect(selector.findAll('.rui-radio').every(radio => (
-      radio.element.parentElement === selector.element
-    ))).toBe(true);
+    expect(selector.findAll('input[type="radio"]')).toHaveLength(3);
+  });
+
+  it('should preview a mode without sharing more data until it is applied', async () => {
+    const wrapper = createWrapper();
+    await flushPromises();
+
+    const shared = (): string[] => wrapper.findAll('[data-testid="mcp-shared-value"]').map(field => field.text());
+    expect(shared()).toContain('Swap 1.25 ETH for 4381.25 USDC');
+    expect(shared()).not.toContain('quarterly rebalance');
+    await wrapper.get('input[value="strict"]').setValue();
+    expect(shared()).not.toContain('Swap 1.25 ETH for 4381.25 USDC');
+    expect(shared()).toContain('anon_5c4efe77c7146ef8');
+    await wrapper.get('input[value="raw"]').setValue();
+    expect(shared()).toContain('quarterly rebalance');
+    expect(shared()).toContain('0x9C5083…5dAC5');
+    expect(wrapper.text()).toContain('backend_settings.settings.mcp_server.privacy_mode.raw_warning.title');
+    expect(wrapper.get('[data-testid="mcp-active-mode"]').element.closest('label')?.textContent).toContain('balanced.title');
+    expect(write).not.toHaveBeenCalled();
+
+    await wrapper.get('[data-testid="mcp-cancel"]').trigger('click');
+    expect(shared()).not.toContain('quarterly rebalance');
+    expect(wrapper.find('[data-testid="mcp-apply"]').exists()).toBe(false);
+    expect(write).not.toHaveBeenCalled();
+
+    write.mockImplementationOnce(async () => {
+      const repo = useSettingsRepo();
+      repo.updateGeneral({ ...repo.general, mcpPrivacyMode: McpPrivacyMode.RAW });
+      return { success: true };
+    });
+    await wrapper.get('input[value="raw"]').setValue();
+    await wrapper.get('[data-testid="mcp-apply"]').trigger('click');
+    await flushPromises();
+    expect(write).toHaveBeenCalledExactlyOnceWith('mcpPrivacyMode', McpPrivacyMode.RAW);
+    expect(wrapper.get('[data-testid="mcp-active-mode"]').element.closest('label')?.textContent).toContain('raw.title');
+    expect(wrapper.find('[data-testid="mcp-apply"]').exists()).toBe(false);
+    expect(wrapper.text()).toContain('backend_settings.settings.mcp_server.privacy_mode.success');
+  });
+
+  it('should keep the active Raw warning and allow a retry if applying Strict fails', async () => {
+    const repo = useSettingsRepo();
+    repo.updateGeneral({ ...repo.general, mcpPrivacyMode: McpPrivacyMode.RAW });
+    write.mockResolvedValueOnce({ message: 'Save refused', success: false });
+    const wrapper = createWrapper();
+    await flushPromises();
+
+    await wrapper.get('input[value="strict"]').setValue();
+    await wrapper.get('[data-testid="mcp-apply"]').trigger('click');
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('Save refused');
+    expect(wrapper.text()).toContain('backend_settings.settings.mcp_server.privacy_mode.raw_warning.title');
+    expect(wrapper.get('[data-testid="mcp-apply"]').attributes('disabled')).toBeUndefined();
+    expect(wrapper.get('[data-testid="mcp-active-mode"]').element.closest('label')?.textContent).toContain('raw.title');
+    write.mockReturnValueOnce(neverSettles());
+    await wrapper.get('[data-testid="mcp-apply"]').trigger('click');
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(wrapper.get('[data-testid="mcp-apply"]').attributes('disabled')).toBeDefined();
+    expect(wrapper.get('[data-testid="mcp-privacy-mode"]').attributes('disabled')).toBeDefined();
   });
 
   /**
@@ -248,6 +324,7 @@ describe('mcpServerSetting', () => {
     const wrapper = createWrapper();
     await flushPromises();
 
+    await toggleDetails(wrapper, 'mcp-preview');
     expect(previewRow(wrapper, 'location_label')).toStrictEqual([
       'backend_settings.settings.mcp_server.privacy_mode.preview.not_sent',
       'backend_settings.settings.mcp_server.privacy_mode.preview.not_sent',
@@ -267,6 +344,7 @@ describe('mcpServerSetting', () => {
     const wrapper = createWrapper();
     await flushPromises();
 
+    await toggleDetails(wrapper, 'mcp-preview');
     const fields = previewFields(wrapper);
     expect(fields).toContain('tx_hash_hash');
     expect(fields).not.toContain('tx_hash');
@@ -282,6 +360,8 @@ describe('mcpServerSetting', () => {
     expect(wrapper.text()).toContain(
       'backend_settings.settings.mcp_server.privacy_mode.raw_warning.title',
     );
+    expect(wrapper.find('table').exists()).toBe(false);
+    await toggleDetails(wrapper, 'mcp-preview');
     expect(wrapper.text()).toContain('0x9C5083…5dAC5');
     expect(wrapper.text()).toContain('quarterly rebalance');
   });
@@ -479,6 +559,10 @@ describe('mcpServerSetting', () => {
 
     await wrapper.find('[data-testid="mcp-toggle-token"]').trigger('click');
     expect(wrapper.find('[data-testid="mcp-token"]').text()).toBe('generated-mcp-token');
+    await toggleDetails(wrapper, 'mcp-setup');
+    expect(wrapper.find('[data-testid="mcp-token"]').exists()).toBe(false);
+    await toggleDetails(wrapper, 'mcp-setup');
+    expect(wrapper.get('[data-testid="mcp-token"]').text()).toBe('••••••••••••••••');
   });
 
   it('should show token generation errors separately in Docker', async () => {
@@ -544,6 +628,7 @@ describe('mcpServerSetting', () => {
 
     expect(wrapper.find('[data-testid="mcp-lifecycle"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="mcp-auto-start"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="mcp-privacy-mode"]').exists()).toBe(false);
   });
 
   it('should hide token generation in Docker when MCP is locked', async () => {

@@ -12,11 +12,11 @@ import { getErrorMessage } from '@/modules/core/common/logging/error-handling';
 import { useControl } from '@/modules/core/control/use-control';
 import { PremiumFeature, useFeatureAccess } from '@/modules/premium/use-feature-access';
 import { useMcpApi } from '@/modules/settings/api/use-mcp-api';
-import SettingsItem from '@/modules/settings/controls/SettingsItem.vue';
+import { anchorId } from '@/modules/settings/settings-actions';
 import { useInterop } from '@/modules/shell/app/use-electron-interop';
-import CopyTooltip from '@/modules/shell/components/CopyTooltip.vue';
 import GetPremiumPlaceholder from '@/modules/shell/components/GetPremiumPlaceholder.vue';
 import McpAssistantSetup from './McpAssistantSetup.vue';
+import McpCopyButton from './McpCopyButton.vue';
 import McpPrivacyModeSetting from './McpPrivacyModeSetting.vue';
 import { useMcpServerState } from './use-mcp-server-state';
 
@@ -28,6 +28,7 @@ const { available, probe, serviceInfo, setServiceAutostart, setServiceRunning } 
 const { generateMcpToken } = useMcpApi();
 const { allowed: mcpAllowed, minimumTier: mcpMinimumTier, premium } = useFeatureAccess(PremiumFeature.MCP);
 
+const setupOpen = ref<boolean>(isDocker);
 const state = ref<StarlingServiceStatus>();
 const autoStart = ref<boolean>(false);
 const serverError = ref<string>();
@@ -215,6 +216,11 @@ async function createToken(): Promise<void> {
   }
 }
 
+function toggleSetup(): void {
+  set(setupOpen, !get(setupOpen));
+  set(tokenVisible, false);
+}
+
 function toggleTokenVisibility(): void {
   set(tokenVisible, !get(tokenVisible));
 }
@@ -230,14 +236,11 @@ onBeforeMount(() => {
 </script>
 
 <template>
-  <SettingsItem action-key="mcpServer">
-    <template #title>
-      {{ t('backend_settings.settings.mcp_server.label') }}
-    </template>
-    <template #subtitle>
-      {{ t('backend_settings.settings.mcp_server.hint') }}
-    </template>
-
+  <section
+    :id="anchorId('mcpServer')"
+    class="mx-auto w-full max-w-6xl pt-4"
+    :aria-label="t('backend_settings.settings.mcp_server.label')"
+  >
     <RuiAlert
       v-if="!available && !loading"
       type="info"
@@ -262,6 +265,83 @@ onBeforeMount(() => {
       v-else
       class="flex flex-col gap-4"
     >
+      <div class="flex flex-wrap items-center justify-between gap-4 border-b border-default pb-5">
+        <div class="flex min-w-0 items-center gap-4">
+          <div class="grid size-12 shrink-0 place-items-center rounded-xl bg-rui-primary/10 text-rui-primary dark:text-rui-primary-lighter">
+            <RuiIcon
+              name="lu-server"
+              size="24"
+            />
+          </div>
+          <div class="min-w-0">
+            <div class="flex flex-wrap items-center gap-3">
+              <h2 class="text-h6 font-semibold">
+                {{ t('backend_settings.settings.mcp_server.label') }}
+              </h2>
+              <RuiChip
+                data-testid="mcp-status"
+                size="sm"
+                variant="tonal"
+                role="status"
+                :color="isRunning ? 'success' : 'secondary'"
+              >
+                {{ statusLabel(state) }}
+              </RuiChip>
+            </div>
+            <div
+              v-if="endpoint"
+              class="flex items-center gap-1 text-rui-text-secondary"
+            >
+              <code class="break-all font-mono text-sm">{{ endpoint }}</code>
+              <McpCopyButton
+                :value="endpoint"
+                :label="t('backend_settings.settings.mcp_server.copy_url')"
+              />
+            </div>
+          </div>
+        </div>
+        <div class="flex flex-wrap items-center gap-3">
+          <RuiSwitch
+            data-testid="mcp-auto-start"
+            :model-value="autoStart"
+            :disabled="isAutoStartDisabled"
+            details="hidden"
+            color="primary"
+            :label="t('backend_settings.settings.mcp_server.auto_start')"
+            @update:model-value="updateAutoStart($event)"
+          />
+          <RuiButton
+            data-testid="mcp-lifecycle"
+            :color="isRunning ? 'error' : 'primary'"
+            :variant="isRunning ? 'outlined' : 'default'"
+            :disabled="isLifecycleDisabled"
+            :loading="loading"
+            @click="toggleServer()"
+          >
+            {{ isRunning
+              ? t('backend_settings.settings.mcp_server.actions.stop')
+              : t('backend_settings.settings.mcp_server.actions.start') }}
+          </RuiButton>
+          <RuiButton
+            v-if="endpoint && mcpAllowed"
+            data-testid="mcp-setup"
+            color="primary"
+            :variant="isRunning ? 'default' : 'outlined'"
+            :aria-expanded="setupOpen"
+            :disabled="isDocker && loading"
+            @click="toggleSetup()"
+          >
+            {{ t('ai_assistant.connect') }}
+            <template #append>
+              <RuiIcon
+                :name="setupOpen ? 'lu-chevron-up' : 'lu-chevron-down'"
+                size="16"
+              />
+            </template>
+          </RuiButton>
+        </div>
+      </div>
+
       <RuiAlert
         v-if="serverError"
         type="error"
@@ -269,145 +349,79 @@ onBeforeMount(() => {
         {{ t('backend_settings.settings.mcp_server.error', { message: serverError }) }}
       </RuiAlert>
 
-      <div class="flex max-w-4xl flex-col gap-3 rounded-lg border border-default bg-rui-grey-50 p-4 dark:bg-rui-grey-900 sm:flex-row sm:items-center">
-        <RuiChip
-          data-testid="mcp-status"
-          size="sm"
-          :color="isRunning ? 'success' : 'secondary'"
-        >
-          {{ statusLabel(state) }}
-        </RuiChip>
-        <code
-          v-if="endpoint"
-          class="min-w-0 flex-1 break-all font-mono text-sm text-rui-text-secondary"
-        >
-          {{ endpoint }}
-        </code>
-        <CopyTooltip
-          v-if="endpoint"
-          :value="endpoint"
-        >
-          <RuiButton
-            icon
-            variant="text"
-            color="primary"
-            size="sm"
-          >
-            <RuiIcon
-              name="lu-copy"
-              size="16"
-            />
-          </RuiButton>
-          <template #label>
-            {{ t('common.actions.copy_to_clipboard') }}
-          </template>
-        </CopyTooltip>
-        <RuiButton
-          data-testid="mcp-lifecycle"
-          :color="isRunning ? 'error' : 'primary'"
-          :disabled="isLifecycleDisabled"
-          :loading="loading"
-          @click="toggleServer()"
-        >
-          {{ isRunning
-            ? t('backend_settings.settings.mcp_server.actions.stop')
-            : t('backend_settings.settings.mcp_server.actions.start') }}
-        </RuiButton>
-      </div>
-
-      <McpAssistantSetup
-        v-if="endpoint && mcpAllowed"
-        :docker="isDocker"
-        :endpoint="endpoint"
-      />
-
-      <McpPrivacyModeSetting />
-
-      <div class="flex max-w-4xl flex-wrap items-center gap-4 border-t border-default pt-4">
-        <RuiSwitch
-          data-testid="mcp-auto-start"
-          :model-value="autoStart"
-          :disabled="isAutoStartDisabled"
-          details="hidden"
-          color="primary"
-          :label="t('backend_settings.settings.mcp_server.auto_start')"
-          @update:model-value="updateAutoStart($event)"
+      <div
+        v-if="setupOpen && endpoint && mcpAllowed"
+        class="flex flex-col gap-4 rounded-xl border border-default bg-rui-surface p-5"
+      >
+        <McpAssistantSetup
+          :docker="isDocker"
+          :endpoint="endpoint"
         />
-      </div>
+        <template v-if="isDocker">
+          <RuiAlert
+            v-if="tokenError"
+            type="error"
+          >
+            {{ t('backend_settings.settings.mcp_server.token_error', { message: tokenError }) }}
+          </RuiAlert>
 
-      <template v-if="isDocker">
-        <RuiAlert
-          v-if="tokenError"
-          type="error"
-        >
-          {{ t('backend_settings.settings.mcp_server.token_error', { message: tokenError }) }}
-        </RuiAlert>
+          <RuiButton
+            data-testid="mcp-generate-token"
+            class="self-start"
+            type="button"
+            color="primary"
+            :loading="loading"
+            @click="createToken()"
+          >
+            {{ t('backend_settings.settings.mcp_server.generate_token') }}
+          </RuiButton>
 
-        <RuiButton
-          data-testid="mcp-generate-token"
-          type="button"
-          color="primary"
-          :loading="loading"
-          @click="createToken()"
-        >
-          {{ t('backend_settings.settings.mcp_server.generate_token') }}
-        </RuiButton>
-
-        <div
-          v-if="token"
-          class="flex flex-col gap-1"
-        >
-          <span class="text-sm text-rui-text-secondary">
-            {{ t('backend_settings.settings.mcp_server.token') }}
-          </span>
-          <div class="flex items-center gap-2 rounded-sm border border-default bg-rui-grey-50 dark:bg-rui-grey-900 p-3">
-            <code
-              data-testid="mcp-token"
-              class="flex-1 min-w-0 text-sm break-all font-mono"
-            >
-              {{ tokenDisplay }}
-            </code>
-            <RuiButton
-              data-testid="mcp-toggle-token"
-              icon
-              variant="text"
-              color="primary"
-              size="sm"
-              :aria-label="tokenVisibilityLabel"
-              @click="toggleTokenVisibility()"
-            >
-              <RuiIcon
-                :name="tokenVisible ? 'lu-eye-off' : 'lu-eye'"
-                size="16"
-              />
-            </RuiButton>
-            <CopyTooltip :value="token.accessToken">
+          <div
+            v-if="token"
+            class="flex flex-col gap-1"
+          >
+            <span class="text-sm text-rui-text-secondary">
+              {{ t('backend_settings.settings.mcp_server.token') }}
+            </span>
+            <div class="flex items-center gap-2 rounded-sm border border-default bg-rui-grey-50 dark:bg-rui-grey-900 p-3">
+              <code
+                data-testid="mcp-token"
+                class="flex-1 min-w-0 text-sm break-all font-mono"
+              >
+                {{ tokenDisplay }}
+              </code>
               <RuiButton
+                data-testid="mcp-toggle-token"
                 icon
                 variant="text"
                 color="primary"
                 size="sm"
+                :aria-label="tokenVisibilityLabel"
+                @click="toggleTokenVisibility()"
               >
                 <RuiIcon
-                  name="lu-copy"
+                  :name="tokenVisible ? 'lu-eye-off' : 'lu-eye'"
                   size="16"
                 />
               </RuiButton>
-              <template #label>
-                {{ t('common.actions.copy_to_clipboard') }}
-              </template>
-            </CopyTooltip>
+              <McpCopyButton
+                :value="token.accessToken"
+                :label="t('backend_settings.settings.mcp_server.copy_token')"
+              />
+            </div>
+            <span class="text-xs text-rui-text-secondary">
+              {{ t('backend_settings.settings.mcp_server.token_expires', {
+                timestamp: new Date(token.expiresAt * 1000).toLocaleString(),
+              }) }}
+            </span>
+            <RuiAlert type="warning">
+              {{ t('backend_settings.settings.mcp_server.token_expiry_hint') }}
+            </RuiAlert>
           </div>
-          <span class="text-xs text-rui-text-secondary">
-            {{ t('backend_settings.settings.mcp_server.token_expires', {
-              timestamp: new Date(token.expiresAt * 1000).toLocaleString(),
-            }) }}
-          </span>
-          <RuiAlert type="warning">
-            {{ t('backend_settings.settings.mcp_server.token_expiry_hint') }}
-          </RuiAlert>
-        </div>
-      </template>
+        </template>
+      </div>
     </div>
-  </SettingsItem>
+  </section>
+
+  <McpPrivacyModeSetting v-if="available && mcpAllowed" />
 </template>

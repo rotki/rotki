@@ -1208,17 +1208,17 @@
   "ai_assistant": {
     "acquisition_hint": "Ask your AI assistant to trace earlier transfers.",
     "acquisition_title": "Where did this asset come from?",
-    "approval": "Running means the server is available. When your assistant connects, rotki sends it guidance for investigating accounting issues. Re-decoding transactions and linking bridges require your approval in a compatible client.",
+    "approval": "When the server is running, your assistant can connect and receive guidance on investigating accounting issues. Re-decoding transactions and linking bridges require your approval in a compatible client.",
     "balance": "Trace the first balance discrepancy and check earlier transfers, missing history and decoding changes.",
     "boundary": "Use only rotki MCP tools. Never access or edit the database directly or use scripts or REST as a fallback. Make no changes. If MCP is unavailable, stop and tell me how to check the connection.",
-    "connect": "Connect your AI assistant",
+    "connect": "Connect assistant",
     "copied": "Prompt copied",
     "copy": "Copy prompt",
     "copy_command": "Copy {client} command",
     "copy_failed": "Could not copy. Select the prompt above and copy it manually.",
     "cost_basis": "Trace earlier acquisitions and transfers and check whether a balance stopped processing before this disposal.",
-    "desktop": "Choose a privacy mode and start the server. Add the URL above as a Streamable HTTP MCP server in your assistant, or run the command for your client in a terminal.",
-    "docker": "Choose a privacy mode and start the server. Add the URL above as a Streamable HTTP MCP server. Save the generated token in the client’s bearer token setting. Never paste it into a chat.",
+    "desktop": "With the server running, add the URL above using Streamable HTTP or run the command for your assistant in a terminal.",
+    "docker": "Start the server and add the URL above using Streamable HTTP. Save the token in your client’s bearer token setting. Never paste it into a chat.",
     "explain": "What caused this issue?",
     "explain_hint": "Ask your AI assistant to review the evidence and suggest next steps.",
     "issue_prompt": "Call explain_data_issue for issue {id}.",
@@ -1961,25 +1961,40 @@
           "start": "Start server",
           "stop": "Stop server"
         },
-        "auto_start": "Start MCP automatically with rotki",
+        "auto_start": "Start with rotki",
         "control_unavailable": "MCP lifecycle controls are unavailable because this deployment was started without session authentication.",
+        "copy_token": "Copy bearer token",
+        "copy_url": "Copy server URL",
         "desktop_only": "MCP lifecycle controls are available in the rotki desktop app.",
         "error": "Failed to update the MCP server: {message}",
         "generate_token": "Generate bearer token",
         "hide_token": "Hide bearer token",
-        "hint": "Manage the local MCP server used by AI assistants.",
-        "label": "MCP Server",
+        "hint": "Connect AI assistants to rotki.",
+        "label": "MCP server",
         "premium_description": "Subscribe to rotki premium to let AI assistants query your rotki data over MCP.",
         "premium_plan_title": "MCP is not included in your current plan",
         "premium_title": "MCP requires a rotki premium subscription",
         "privacy_mode": {
+          "active": "In use",
+          "apply": "Apply {mode} mode",
           "balanced": {
-            "description": "Masks addresses, transaction hashes, group identifiers, and unknown fields, but keeps generated descriptions and the venue name of exchange accounts. Account names you chose yourself are still masked.",
+            "description": "Keeps exchange names and descriptions. Masks identifiers and personal notes.",
             "title": "Balanced"
           },
           "default": "Default",
           "error": "Failed to update the MCP privacy mode: {message}",
-          "hint": "Choose how much of your data is masked before it reaches an AI assistant. The new mode applies without restarting MCP, but a connected assistant has to reload its analytics data before it can query again.",
+          "example": {
+            "address": "Wallet",
+            "amount": "{amount} · {chain}",
+            "assistant": "What your assistant sees",
+            "description": "Description",
+            "hidden": "Hidden",
+            "note": "Personal note",
+            "original": "In rotki",
+            "title": "Example swap",
+            "transaction": "Transaction hash"
+          },
+          "hint": "Preview each mode before applying it.",
           "label": "Privacy mode",
           "preview": {
             "deposit": "Kraken deposit",
@@ -1989,26 +2004,28 @@
               "raw": "Nothing is masked. Addresses, hashes, account names, and notes reach the assistant verbatim.",
               "strict": "Identifiers become session-stable anonymous hashes so grouping still works. Free text is replaced by a flag indicating whether it existed."
             },
-            "group_affected": "Decided by this mode",
+            "group_affected": "Fields affected by this mode",
             "group_always": "Sent in every mode",
             "not_sent": "column not sent",
             "not_set": "not set",
             "swap": "On-chain swap",
-            "title": "Example of what the assistant receives"
+            "title": "See all fields in {mode} mode"
           },
+          "previewing": "Preview",
           "raw": {
-            "description": "Masks nothing. Sends your data exactly as rotki stores it.",
+            "description": "Shares every field as stored in rotki.",
             "title": "Raw"
           },
           "raw_warning": {
-            "description": "Only use this with an assistant and provider you trust with your full financial history.",
-            "title": "Raw sends addresses, transaction hashes, account names, and notes verbatim."
+            "description": "Use Raw only if you trust the assistant and its provider with your full financial history.",
+            "title": "Raw exposes addresses, transaction hashes, account names and notes."
           },
+          "reload": "After applying, connected assistants must reload their analytics data.",
           "strict": {
-            "description": "Masks addresses, hashes, account names, and all free text. Keeps amounts, assets, dates, counterparties, and locations.",
+            "description": "Masks identifiers and all free text.",
             "title": "Strict"
           },
-          "success": "MCP privacy mode updated"
+          "success": "Privacy mode saved"
         },
         "reveal_token": "Reveal bearer token",
         "status": {

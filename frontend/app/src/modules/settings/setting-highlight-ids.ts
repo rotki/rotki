@@ -38,6 +38,7 @@ export const SettingsHighlightIds = {
   LANGUAGE: 'setting-language',
   LOG_LEVEL: 'setting-log-level',
   LP_PROFIT_METHOD: 'setting-lp-profit-method',
+  MCP_PRIVACY_MODE: 'setting-mcp-privacy-mode',
   MCP_SERVER: 'setting-mcp-server',
   MIN_OUT_OF_SYNC_PERIOD: 'setting-min-out-of-sync-period',
   MODULES: 'setting-modules',
