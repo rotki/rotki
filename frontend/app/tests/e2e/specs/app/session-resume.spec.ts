@@ -3,6 +3,9 @@ import { cleanupContext, createLoggedInContext, type SharedTestContext, test } f
 import { confirmInline } from '../../helpers/utils';
 import { TagManagerPage } from '../../pages/tag-manager';
 
+/** Exposed to the confirmation button by Playwright. */
+declare function markLogoutConfirmed(): void;
+
 /**
  * A request the app sent, without the query: `GET /settings` for the core api,
  * `POST /colibri/user/logout` for colibri.
@@ -64,22 +67,29 @@ test.describe.serial('session across a reload and a logout', () => {
   test('sends nothing for the session between the logout and the backend logout', async () => {
     const { sharedPage, username } = ctx;
     const backendLogout = `PATCH /users/${username}`;
+    let confirmed = false;
     const sent: string[] = [];
     const record = (request: Request): void => {
       const described = describeRequest(request);
-      if (described)
+      if (confirmed && described)
         sent.push(described);
     };
 
     await sharedPage.locator('[data-testid=user-menu-button]').click();
     await sharedPage.locator('[data-testid=logout-button]').click();
+    // The resumed session can still send requests while Playwright waits for the button to settle.
+    await sharedPage.exposeFunction('markLogoutConfirmed', () => {
+      confirmed = true;
+    });
+    await sharedPage.getByTestId('inline-confirm-accept').evaluate((button) => {
+      button.addEventListener('click', () => markLogoutConfirmed(), { capture: true, once: true });
+    });
     const loggedOut = sharedPage.waitForResponse(response => describeRequest(response.request()) === backendLogout);
     sharedPage.on('request', record);
     await confirmInline(sharedPage);
-    await expect.poll(() => sent.includes(backendLogout)).toBe(true);
+    await waitForBackendLogout(loggedOut);
     sharedPage.off('request', record);
 
     expect(sent.slice(0, sent.indexOf(backendLogout) + 1)).toEqual(['POST /colibri/user/logout', backendLogout]);
-    await waitForBackendLogout(loggedOut);
   });
 });
