@@ -1,10 +1,28 @@
-use axum::{extract::Json, extract::State, http::StatusCode, response::IntoResponse};
+use axum::{extract::Json, extract::State, http::StatusCode, response::IntoResponse, Extension};
 use serde::Deserialize;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use crate::api::utils::ApiResponse;
 use crate::api::AppState;
+use crate::database::DBHandler;
+use crate::session::RequestSession;
+use tokio::sync::RwLockReadGuard;
+
+impl AppState {
+    /// Check ownership on the exact connection the caller will use. A login
+    /// cannot swap it out until the caller drops this guard.
+    pub(super) async fn read_user_db(
+        &self,
+        session: &RequestSession,
+    ) -> Result<RwLockReadGuard<'_, DBHandler>, StatusCode> {
+        let db = self.userdb.read().await;
+        if db.client.is_some() && !session.owns(db.username.as_deref()) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        Ok(db)
+    }
+}
 
 #[derive(Deserialize)]
 pub struct UnlockDatabase {
@@ -26,10 +44,14 @@ fn user_db_path(data_dir: &Path, username: &str) -> Option<PathBuf> {
 
 pub async fn unlock_user(
     State(state): State<Arc<AppState>>,
+    Extension(session): Extension<RequestSession>,
     Json(payload): Json<UnlockDatabase>,
 ) -> impl IntoResponse {
+    if !session.owns(Some(&payload.username)) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     let mut db = state.userdb.write().await;
-    if db.client.is_some() {
+    if db.client.is_some() && session.owns(db.username.as_deref()) {
         return (
             StatusCode::BAD_REQUEST,
             Json(ApiResponse::<String> {
@@ -55,15 +77,25 @@ pub async fn unlock_user(
         }
     };
 
-    match db.unlock(db_path, payload.password).await {
-        Ok(_) => (
-            StatusCode::OK,
-            Json(ApiResponse::<bool> {
-                result: Some(true),
-                message: "".to_string(),
-            }),
-        )
-            .into_response(),
+    // A previous profile can still be open when core issues a new cookie.
+    // Replace it only after the new connection and the session both check out.
+    let mut candidate = DBHandler::new();
+    match candidate.unlock(db_path, payload.password).await {
+        Ok(_) => {
+            if let Err(error) = session.check().await {
+                return error.into_response();
+            }
+            candidate.username = Some(payload.username);
+            *db = candidate;
+            (
+                StatusCode::OK,
+                Json(ApiResponse::<bool> {
+                    result: Some(true),
+                    message: "".to_string(),
+                }),
+            )
+                .into_response()
+        }
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(ApiResponse::<bool> {
@@ -75,8 +107,14 @@ pub async fn unlock_user(
     }
 }
 
-pub async fn get_ignored_assets(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let db = state.userdb.read().await;
+pub async fn get_ignored_assets(
+    State(state): State<Arc<AppState>>,
+    Extension(session): Extension<RequestSession>,
+) -> impl IntoResponse {
+    let db = match state.read_user_db(&session).await {
+        Ok(db) => db,
+        Err(status) => return status.into_response(),
+    };
     match db.get_ignored_assets(false).await {
         Ok(set) => {
             let ignored_assets: Vec<String> = set.into_iter().collect();
@@ -101,7 +139,10 @@ pub async fn get_ignored_assets(State(state): State<Arc<AppState>>) -> impl Into
 }
 
 // Logout the authenticated user by closing the user's DB connection
-pub async fn logout_user(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+pub async fn logout_user(
+    State(state): State<Arc<AppState>>,
+    Extension(session): Extension<RequestSession>,
+) -> impl IntoResponse {
     let mut db = state.userdb.write().await;
     if db.client.is_none() {
         return (
@@ -112,6 +153,13 @@ pub async fn logout_user(State(state): State<Arc<AppState>>) -> impl IntoRespons
             }),
         )
             .into_response();
+    }
+
+    if !session.owns(db.username.as_deref()) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if let Err(error) = session.check().await {
+        return error.into_response();
     }
 
     // Await the close so the response guarantees SQLite has released the file: the
@@ -132,7 +180,7 @@ pub async fn logout_user(State(state): State<Arc<AppState>>) -> impl IntoRespons
                 .into_response();
         }
     }
-    db.client = None;
+    *db = DBHandler::new();
     (
         StatusCode::OK,
         Json(ApiResponse::<bool> {
@@ -152,7 +200,10 @@ mod tests {
     use crate::create_test_userdb;
     use crate::database::DBHandler;
     use crate::globaldb::GlobalDB;
+    use crate::session::tests::{active_session, temp_session_db};
+    use rusqlite::Connection;
     use std::collections::HashSet;
+    use std::future::Future;
     use tokio::sync::{Mutex, RwLock};
 
     fn test_state(globaldb: GlobalDB, data_dir: &Path, userdb: DBHandler) -> Arc<AppState> {
@@ -171,6 +222,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_connection_is_replaced_only_by_a_verified_unlock() {
+        let (globaldb, _globaldb_dir) = create_globaldb!().await.unwrap();
+        let (mut userdb, _userdb_dir) = create_test_userdb!();
+        userdb.username = Some("previous".to_string());
+        let data_dir = tempfile::tempdir().unwrap();
+        let state = test_state(globaldb, data_dir.path(), userdb);
+        let (db, _dir) = temp_session_db(&["sid"]);
+        let session = active_session(db.clone());
+        let response = get_ignored_assets(State(state.clone()), Extension(session.clone()))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let response = logout_user(State(state.clone()), Extension(session.clone()))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let path = user_db_path(data_dir.path(), "user0").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let password: String = {
+            let conn = Connection::open(path).unwrap();
+            let password: String = conn
+                .query_row("SELECT hex(randomblob(32))", [], |row| row.get(0))
+                .unwrap();
+            conn.pragma_update(None, "key", &password).unwrap();
+            conn.execute_batch("CREATE TABLE settings(name TEXT); CREATE TABLE multisettings(name TEXT, value TEXT);").unwrap();
+            password
+        };
+        let unlock = async |username: &str, password: &str| {
+            unlock_user(
+                State(state.clone()),
+                Extension(session.clone()),
+                Json(UnlockDatabase {
+                    username: username.to_string(),
+                    password: password.to_string(),
+                }),
+            )
+            .await
+            .into_response()
+            .status()
+        };
+        assert_eq!(
+            unlock("previous", &password).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(unlock("user0", "").await, StatusCode::BAD_REQUEST);
+        let writer = Connection::open(db).unwrap();
+        writer
+            .execute("UPDATE active_sessions SET sid = 'replacement'", [])
+            .unwrap();
+        assert_eq!(unlock("user0", &password).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            state.userdb.read().await.username.as_deref(),
+            Some("previous")
+        );
+        writer
+            .execute("UPDATE active_sessions SET sid = 'sid'", [])
+            .unwrap();
+        assert_eq!(unlock("user0", &password).await, StatusCode::OK);
+        let response = get_ignored_assets(State(state.clone()), Extension(session))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(state.userdb.read().await.username.as_deref(), Some("user0"));
+    }
+
+    #[tokio::test]
+    async fn revoked_logout_waiting_for_the_write_lock_keeps_the_client_open() {
+        let (globaldb, _globaldb_dir) = create_globaldb!().await.unwrap();
+        let (mut userdb, _userdb_dir) = create_test_userdb!();
+        userdb.username = Some("user0".to_string());
+        let data_dir = tempfile::tempdir().unwrap();
+        let state = test_state(globaldb, data_dir.path(), userdb);
+        let (db, _dir) = temp_session_db(&["sid"]);
+        let session = active_session(db.clone());
+        assert!(session.check().await.is_ok());
+        let guard = state.userdb.read().await;
+        let mut logout = std::pin::pin!(logout_user(State(state.clone()), Extension(session)));
+        assert!(logout
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            .is_pending());
+        Connection::open(db)
+            .unwrap()
+            .execute("DELETE FROM active_sessions", [])
+            .unwrap();
+        drop(guard);
+        assert_eq!(
+            logout.await.into_response().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(state
+            .userdb
+            .read()
+            .await
+            .client
+            .as_ref()
+            .unwrap()
+            .conn(|_| Ok(()))
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
     async fn test_logout_closes_connection_before_responding() {
         let (globaldb, _globaldb_dir) = create_globaldb!().await.unwrap();
         let (userdb, _userdb_dir) = create_test_userdb!();
@@ -179,7 +334,9 @@ mod tests {
         let data_dir = tempfile::tempdir().unwrap();
         let state = test_state(globaldb, data_dir.path(), userdb);
 
-        let response = logout_user(State(state.clone())).await.into_response();
+        let response = logout_user(State(state.clone()), Extension(RequestSession::DISABLED))
+            .await
+            .into_response();
         assert_eq!(response.status(), StatusCode::OK);
         assert!(state.userdb.read().await.client.is_none());
         assert!(client.conn(|_| Ok(())).await.is_err());
@@ -214,6 +371,7 @@ mod tests {
         ] {
             let response = unlock_user(
                 State(state.clone()),
+                Extension(RequestSession::DISABLED),
                 Json(serde_json::from_str(body).unwrap()),
             )
             .await

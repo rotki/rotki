@@ -70,10 +70,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|value| !value.is_empty())
         .map(|key| {
             let db_path = state.data_dir.join("global").join("session.db");
-            Arc::new(session::SessionGate {
-                key: Arc::from(key),
-                store: session::SessionStore::new(db_path),
-            })
+            Arc::new(session::SessionGate::new(Arc::from(key), db_path))
         });
     if session_gate.is_some() {
         info!("Session cookie gate enabled for colibri app routes");

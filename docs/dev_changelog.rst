@@ -7,6 +7,14 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+Colibri session checks
+----------------------
+
+With ``ROTKI_SESSION_KEY`` set, Colibri checks database ownership and rejects requests
+that outlive their session. HTTP 401 responses include ``X-Rotki-Session-Expired: 1``
+when the cookie expires during the request and its session ID remains active.
+Clients can check for a refreshed cookie with ``GET /api/1/session/validate``.
+
 NFT metadata retries
 --------------------
 

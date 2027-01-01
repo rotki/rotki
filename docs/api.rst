@@ -81,6 +81,14 @@ Colibri endpoints
    Endpoints in this section are served by Colibri (Rust service), not the Python backend.
    They do not use the ``/api/(version)/`` prefix.
 
+With Docker cookie authentication enabled, Colibri checks the active session before
+processing a request and before returning its response. Access to an open user database
+also requires the cookie to belong to its owner. A failed check returns HTTP 401.
+If the cookie expires during the request while its session ID remains active, the
+response includes ``X-Rotki-Session-Expired: 1``. Clients can ask
+``GET /api/1/session/validate`` whether core has refreshed the browser cookie before
+signing the user out. Avoid automatically repeating a request that may have changed state.
+
 Getting or modifying Colibri configuration
 ------------------------------------------
 
