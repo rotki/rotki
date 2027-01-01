@@ -26,6 +26,7 @@ from rotkehlchen.chain.evm.decoding.weth.constants import (
     CHAIN_ID_TO_WETH_MAPPING,
     CHAINS_WITHOUT_NATIVE_ETH,
 )
+from rotkehlchen.chain.evm.node_inquirer import SYNC_BATCH_LIMITS, TransactionBatchLimits
 from rotkehlchen.chain.evm.transactions import RECEIPTS_QUERY_BATCH_SIZE, _has_indexed_transfer
 from rotkehlchen.chain.evm.types import (
     EvmIndexer,
@@ -1186,3 +1187,88 @@ def test_deserialize_evm_transaction_uses_cached_block_timestamp(
         )
 
     assert tx.timestamp == expected_timestamp
+
+
+def test_sync_remembers_rejected_rpc_batches(ethereum_inquirer: EthereumInquirer) -> None:
+    """A rejected transaction batch still permits smaller batches and standalone receipts."""
+    node = NodeName('test', 'http://node.invalid', True, SupportedBlockchain.ETHEREUM)
+    nodes = [WeightedNode(node, True, ONE)]
+    provider = HTTPProvider(node.endpoint)
+    ethereum_inquirer.rpc_mapping[node] = RPCNode(Web3(provider), is_pruned=False, is_archive=True)
+    hashes = [make_evm_tx_hash() for _ in range(3)]
+
+    def reject_batch(calls: list[tuple[str, list[str]]]) -> None:
+        response = requests.Response()
+        response.status_code = 400
+        response.raw = BytesIO(b'{"message":"Batch size limit exceeded"}')
+        raise requests.HTTPError(response=response)
+
+    with patch.object(provider, 'make_batch_request', side_effect=reject_batch) as batch:
+        with SYNC_BATCH_LIMITS.set(TransactionBatchLimits()):
+            for _ in range(2):
+                assert ethereum_inquirer.get_transactions_by_hash(hashes, nodes) is None
+            assert batch.call_count == 1
+            assert ethereum_inquirer.get_transactions_by_hash(hashes[:2], nodes) is None
+            assert batch.call_count == 2
+            for _ in range(2):
+                assert ethereum_inquirer.get_transaction_receipts(hashes, nodes) is None
+            assert batch.call_count == 3
+
+        assert ethereum_inquirer.get_transactions_by_hash(hashes, nodes) is None
+        assert batch.call_count == 4
+
+
+def test_sync_receipt_rejection_skips_combined_batch(ethereum_inquirer: EthereumInquirer) -> None:
+    """A failed receipt leg should not cause the parent transactions to be fetched again."""
+    node = NodeName('test', 'http://node.invalid', True, SupportedBlockchain.ETHEREUM)
+    nodes = [WeightedNode(node, True, ONE)]
+    provider = HTTPProvider(node.endpoint)
+    ethereum_inquirer.rpc_mapping[node] = RPCNode(Web3(provider), is_pruned=False, is_archive=True)
+    hashes = [make_evm_tx_hash() for _ in range(2)]
+    methods = []
+
+    def batch_request(calls: list[tuple[str, list[str]]]) -> list[dict[str, Any]]:
+        methods.append(calls[0][0])
+        if calls[0][0] == 'eth_getTransactionByHash':
+            return [
+                {'jsonrpc': '2.0', 'id': idx, 'result': {'hash': params[0], 'blockNumber': '0x1'}}
+                for idx, (_, params) in enumerate(calls)
+            ]
+        response = requests.Response()
+        response.status_code = 400
+        response.raw = BytesIO(b'{"message":"Batch requests not supported"}')
+        raise requests.HTTPError(response=response)
+
+    with (
+        SYNC_BATCH_LIMITS.set(TransactionBatchLimits()),
+        patch.object(provider, 'make_batch_request', side_effect=batch_request),
+    ):
+        for _ in range(2):
+            assert ethereum_inquirer.get_transactions_by_hash(hashes, nodes) is None
+        assert ethereum_inquirer.get_transaction_receipts(hashes, nodes) is None
+
+    assert methods == ['eth_getTransactionByHash', 'eth_getTransactionReceipt']
+
+
+def test_transaction_batch_rate_limit_in_http_error(ethereum_inquirer: EthereumInquirer) -> None:
+    """An RPC throttle inside HTTP 400 must cool down the node for all requests."""
+    node = NodeName('test', 'http://node.invalid', True, SupportedBlockchain.ETHEREUM)
+    provider = HTTPProvider(node.endpoint)
+    ethereum_inquirer.rpc_mapping[node] = RPCNode(Web3(provider), is_pruned=False, is_archive=True)
+    response = requests.Response()
+    response.status_code = 400
+    response.raw = BytesIO(b'[{"error":{"code":429,"message":"Quota exceeded"}}]')
+    limits = TransactionBatchLimits()
+    with (
+        SYNC_BATCH_LIMITS.set(limits),
+        patch.object(
+            provider, 'make_batch_request', side_effect=requests.HTTPError(response=response),
+        ),
+    ):
+        assert ethereum_inquirer.get_transactions_by_hash(
+            tx_hashes=[make_evm_tx_hash(), make_evm_tx_hash()],
+            call_order=[WeightedNode(node, True, ONE)],
+        ) is None
+
+    assert ethereum_inquirer.is_node_in_cooldown(node)
+    assert limits.transactions == {}

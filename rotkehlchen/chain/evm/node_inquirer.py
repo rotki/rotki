@@ -6,6 +6,7 @@ from collections import defaultdict
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from itertools import zip_longest
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, TypeVar, cast, overload
@@ -171,7 +172,7 @@ BATCH_SIZE_RE: Final = re.compile(
 )
 
 
-def _receipt_batch_message(response: object) -> str:
+def _rpc_batch_message(response: object) -> str:
     """Keep echoed request data out of _query's rate-limit detection."""
     match response:
         case {'error': {'code': 429}} | {'code': 429}:
@@ -187,15 +188,15 @@ def _receipt_batch_message(response: object) -> str:
             return 'Invalid RPC error response'
 
 
-def _receipt_batch_http_messages(response: requests.Response) -> list[str]:
+def _rpc_batch_http_messages(response: requests.Response) -> list[str]:
     try:
         body = response.json()
     except requests.exceptions.JSONDecodeError:
-        return [_receipt_batch_message(response.text)]
+        return [_rpc_batch_message(response.text)]
 
     if isinstance(body, list):
-        return [_receipt_batch_message(item) for item in body]
-    return [_receipt_batch_message(body)]
+        return [_rpc_batch_message(item) for item in body]
+    return [_rpc_batch_message(body)]
 
 
 def valid_receipt_logs(logs: Any, tx_hash: str) -> bool:
@@ -252,6 +253,19 @@ DEGRADED_INDEXERS: Final[ContextVar[frozenset[EvmIndexer]]] = ContextVar(
 # A single transaction lookup can make nested receipt, block and L1 fee queries. Keep
 # the caller's choice of RPC only across those lookups without changing concurrent syncs.
 RPC_ONLY: Final[ContextVar[bool]] = ContextVar('evm_rpc_only', default=False)
+
+
+@dataclass
+class TransactionBatchLimits:
+    """Batch rejections are specific to a provider, method and transaction sync."""
+    transactions: dict[Web3, int] = field(default_factory=dict)
+    receipts: dict[Web3, int] = field(default_factory=dict)
+
+
+SYNC_BATCH_LIMITS: Final[ContextVar[TransactionBatchLimits | None]] = ContextVar(
+    'evm_sync_batch_limits',
+    default=None,
+)
 
 
 class QueryEnd(NamedTuple):
@@ -1637,13 +1651,13 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                 if e.response is None or e.response.status_code not in (400, 403):
                     raise
                 status = e.response.status_code
-                messages = _receipt_batch_http_messages(e.response)
+                messages = _rpc_batch_http_messages(e.response)
                 detail = f'HTTP {status}'
                 cause = FailureCause.UNSUPPORTED
             else:
                 status = None
                 cause = FailureCause.REMOTE_REJECTED
-                detail = _receipt_batch_message(e.rpc_response)
+                detail = _rpc_batch_message(e.rpc_response)
                 messages = [detail]
 
             if any(_is_rate_limit_error(message) for message in messages):
@@ -1722,15 +1736,17 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
         if len(tx_hashes) == 0:
             return []
 
-        batch_size = len(tx_hashes) - tx_hashes.count(GENESIS_HASH) if scan is not None else 0
+        limits = SYNC_BATCH_LIMITS.get()
+        max_sizes = scan.max_batch_sizes if scan is not None else (
+            limits.receipts if limits is not None else None
+        )
+        batch_size = len(tx_hashes) - tx_hashes.count(GENESIS_HASH)
         web3_call_order = [
             node for node in (call_order if call_order is not None else self.default_call_order())
             if (rpc_node := self.rpc_mapping.get(node.node_info)) is not None and
             rpc_node.is_pruned is False and
-            (scan is None or (
-                batch_size <= scan.max_batch_sizes.get(rpc_node.rpc_client, batch_size) and
-                self._endpoint_key(node.node_info) not in scan.failed_endpoints
-            ))
+            (max_sizes is None or batch_size <= max_sizes.get(rpc_node.rpc_client, batch_size)) and
+            (scan is None or self._endpoint_key(node.node_info) not in scan.failed_endpoints)
         ]
         if len(web3_call_order) == 0:
             return None
@@ -1741,7 +1757,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                 call_order=web3_call_order,
                 tx_hashes=tx_hashes,
                 local_failures=scan.failed_endpoints if scan is not None else None,
-                max_batch_sizes=scan.max_batch_sizes if scan is not None else None,
+                max_batch_sizes=max_sizes,
             )
         except RemoteError:
             return None
@@ -1856,6 +1872,17 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                 for tx_hash in tx_hashes:
                     batch.add(web3.eth.get_transaction(tx_hash))  # type: ignore
                 tx_results = cast('list[dict[str, Any]]', batch.execute())
+        except requests.HTTPError as e:
+            if e.response is not None and e.response.status_code == 400:
+                if any(_is_rate_limit_error(m) for m in _rpc_batch_http_messages(e.response)):
+                    raise RemoteError(
+                        f'Rate limit exceeded querying {self.chain_name} transactions',
+                        cause=FailureCause.RATE_LIMITED,
+                    ) from e
+
+                if (limits := SYNC_BATCH_LIMITS.get()) is not None:
+                    limits.transactions[web3] = len(tx_hashes) - 1
+            raise
         except (Web3Exception, KeyError) as e:
             if isinstance(e, TransactionNotFound):
                 raise  # the node is missing a transaction. Handled by _query() as documented
@@ -1892,9 +1919,14 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             if not (self.chain_id == ChainID.OPTIMISM and block_number < OP_BEDROCK_BLOCK):
                 receipt_hashes.append(tx_hash)
 
+        limits = SYNC_BATCH_LIMITS.get()
         receipts: dict[EVMTxHash, dict[str, Any]] = {} if len(receipt_hashes) == 0 else dict(zip(
             receipt_hashes,
-            self._get_transaction_receipts(web3=web3, tx_hashes=receipt_hashes),
+            self._get_transaction_receipts(
+                web3=web3,
+                tx_hashes=receipt_hashes,
+                max_batch_sizes=limits.receipts if limits is not None else None,
+            ),
             strict=True,
         ))
 
@@ -1959,10 +1991,16 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
         if len(tx_hashes) == 0:
             return []
 
+        limits = SYNC_BATCH_LIMITS.get()
+        size = len(tx_hashes)
         web3_call_order = [
             node for node in (call_order if call_order is not None else self.default_call_order())
             if (rpc_node := self.rpc_mapping.get(node.node_info)) is not None and
-            rpc_node.is_pruned is False
+            rpc_node.is_pruned is False and
+            (limits is None or (
+                size <= limits.transactions.get(rpc_node.rpc_client, size) and
+                size <= limits.receipts.get(rpc_node.rpc_client, size)
+            ))
         ]
         if len(web3_call_order) == 0:
             return None
