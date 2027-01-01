@@ -11,6 +11,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent, h, nextTick, type VNode } from 'vue';
 import SpamAssessmentHint from '@/modules/assets/spam/SpamAssessmentHint.vue';
+import DataIssueDetailContent from '@/modules/history/data-issues/components/DataIssueDetailContent.vue';
 import DataIssueDetailDrawer from '@/modules/history/data-issues/components/DataIssueDetailDrawer.vue';
 import { IssueKind, IssueSeverity, IssueState } from '@/modules/history/data-issues/constants';
 import { createRuiPlugin } from '@/plugins/rui';
@@ -41,7 +42,7 @@ vi.mock('@/modules/assets/spam/use-spam-token-trust', () => ({
 }));
 
 const DrawerStub = defineComponent({
-  props: { modelValue: { default: false, type: Boolean } },
+  props: { modelValue: { default: false, type: Boolean }, stateless: Boolean },
   setup(_, { slots }): () => VNode {
     return () => h('div', slots.default?.());
   },
@@ -516,6 +517,22 @@ describe('dataIssueDetailDrawer', () => {
 
     expect(retry.exists()).toBe(true);
     expect(retry.attributes('disabled')).toBeDefined();
+  });
+
+  it('should keep the drawer open for clicks and Escape in the spam popover', async () => {
+    const wrapper = createWrapper(createIssue());
+    const detail = wrapper.getComponent(DataIssueDetailContent);
+    const drawer = wrapper.getComponent(DrawerStub);
+
+    detail.vm.$emit('update:spamOpen', true);
+    await nextTick();
+    expect(drawer.props('stateless')).toBe(true);
+    await detail.trigger('keydown', { key: 'Escape' });
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined();
+
+    detail.vm.$emit('update:spamOpen', false);
+    await nextTick();
+    expect(drawer.props('stateless')).toBe(false);
   });
 
   it('should show the spam estimate in the subject bar in quiet mode for ready or unsupported assessments', () => {
