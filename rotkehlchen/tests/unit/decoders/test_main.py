@@ -1244,7 +1244,7 @@ def test_eth_spend(
 
 
 @pytest.mark.parametrize('ethereum_accounts', [['0xa4A6A282A7fC7F939e01D62D884355d79f5046C1']])
-def test_eth_deposit(
+def test_eth_send_to_exchange(
         database,
         ethereum_accounts,
         ethereum_transaction_decoder,
@@ -1304,12 +1304,12 @@ def test_eth_deposit(
             sequence_index=1,
             timestamp=0,
             location=LOCATION_ETHEREUM,
-            event_type=HistoryEventType.DEPOSIT,
-            event_subtype=HistoryEventSubType.DEPOSIT_ASSET,
+            event_type=HistoryEventType.SPEND,
+            event_subtype=HistoryEventSubType.NONE,
             asset=A_ETH,
             amount=FVal(100),
             location_label=from_address,
-            notes='Deposit 100 ETH to kraken',
+            notes='Send 100 ETH to kraken',
             counterparty=CPT_KRAKEN,
             identifier=None,
             extra_data=None,

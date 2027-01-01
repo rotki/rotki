@@ -117,7 +117,9 @@ class BaseDecoderTools[T, A, R, E](ABC):
             self,
             from_address: A | None,
             to_address: A | None,
-    ) -> tuple[HistoryEventType, HistoryEventSubType, str | None, A | None, str, str] | None:
+    ) -> tuple[
+        HistoryEventType, HistoryEventSubType, str | None, A | None, str | None, str,
+    ] | None:
         """Decode the direction of a transfer"""
         return decode_transfer_direction(  # type: ignore[type-var]
             from_address=from_address,
