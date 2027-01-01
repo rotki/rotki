@@ -5,11 +5,10 @@ from typing import TYPE_CHECKING, Any, Final
 
 from rotkehlchen.api.websockets.typedefs import BackgroundTaskKind, WSMessageType
 from rotkehlchen.concurrency import (
-    DEFAULT_CANCEL_GRACE_SECONDS,
     CancellationToken,
     Task,
     TaskCancelledError,
-    wait,
+    wait_for_cancelled_tasks,
 )
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 
@@ -91,11 +90,10 @@ class TaskSupervisor:
         if len(pending) != 0:
             for task in pending:
                 task.request_cancellation('Cancelled due to logout or shutdown')
-            wait(pending, timeout=DEFAULT_CANCEL_GRACE_SECONDS)
-            if len(survivors := [task.task_name for task in pending if task.dead is False]) != 0:
+            if survivors := wait_for_cancelled_tasks(pending):
                 log.warning(
                     'Abandoning cancelled tasks that did not exit within the grace period',
-                    tasks=survivors,
+                    tasks=[task.task_name for task in survivors],
                 )
         with self.lock:
             self.tasks.clear()

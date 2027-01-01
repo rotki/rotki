@@ -4,7 +4,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from rotkehlchen.api.websockets.typedefs import BackgroundTaskKind, WSMessageType
-from rotkehlchen.concurrency import Task, current_token
+from rotkehlchen.concurrency import Task, TaskCancelledError, current_token
 from rotkehlchen.tasks.supervisor import TASK_ID_MODULUS, TaskSupervisor
 from rotkehlchen.types import SupportedBlockchain, Timestamp
 from rotkehlchen.user_messages import MessagesAggregator
@@ -232,3 +232,20 @@ def test_running_tasks_info_leaves_out_upkeep() -> None:
         'subject': {'count': 2},
     }]
     assert supervisor.has_task('upkeep') is True  # scheduling still sees upkeep tasks
+
+
+def test_clear_during_start_notification() -> None:
+    """Logout can cancel a registered task before its thread starts."""
+    supervisor, messages = _supervisor()
+    messages.add_message.side_effect = lambda **_kwargs: supervisor.clear()
+    task = supervisor.spawn_and_track(
+        after_seconds=None,
+        task_name='upload',
+        exception_is_error=True,
+        method=(upload := MagicMock()),
+        kind=BackgroundTaskKind.DB_UPLOAD,
+    )
+    task.join()
+    upload.assert_not_called()
+    assert isinstance(task.exception, TaskCancelledError)
+    assert supervisor.tasks == []

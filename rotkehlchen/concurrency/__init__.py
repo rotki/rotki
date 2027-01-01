@@ -25,6 +25,7 @@ from rotkehlchen.concurrency.tasks import (
     spawn,
     spawn_later,
     wait,
+    wait_for_cancelled_tasks,
 )
 
 __all__ = [
@@ -42,4 +43,5 @@ __all__ = [
     'spawn',
     'spawn_later',
     'wait',
+    'wait_for_cancelled_tasks',
 ]

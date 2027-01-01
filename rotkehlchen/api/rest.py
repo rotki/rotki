@@ -104,14 +104,13 @@ from rotkehlchen.chain.evm.types import (
 )
 from rotkehlchen.chain.solana.utils import lamports_to_sol
 from rotkehlchen.concurrency import (
-    DEFAULT_CANCEL_GRACE_SECONDS,
     CancellationToken,
     Task,
     TaskCancelledError,
     exception_of,
     join_forwarding_cancellation,
     result_of,
-    wait,
+    wait_for_cancelled_tasks,
 )
 from rotkehlchen.connections.types import ConnectionIdentifier
 from rotkehlchen.constants import DAY_IN_SECONDS, ZERO
@@ -811,11 +810,10 @@ class RestAPI:
             if len(pending) != 0:
                 for task in pending:
                     task.request_cancellation(reason)
-                wait(pending, timeout=DEFAULT_CANCEL_GRACE_SECONDS)
-                if len(survivors := [x.task_id for x in pending if x.dead is False]) != 0:
+                if survivors := wait_for_cancelled_tasks(pending):
                     log.warning(
                         'Abandoning cancelled api tasks that did not exit within the grace period',
-                        task_ids=survivors,
+                        task_ids=[task.task_id for task in survivors],
                     )
             with self.task_lock:
                 self.rotkehlchen.api_tasks.clear()

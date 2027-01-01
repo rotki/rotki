@@ -69,7 +69,14 @@ from rotkehlchen.chain.substrate.utils import (
     POLKADOT_NODES_TO_CONNECT_AT_START,
 )
 from rotkehlchen.chain.zksync_lite.manager import ZksyncLiteManager
-from rotkehlchen.concurrency import DEFAULT_CANCEL_GRACE_SECONDS, Task, result_of, spawn, wait
+from rotkehlchen.concurrency import (
+    DEFAULT_CANCEL_GRACE_SECONDS,
+    Task,
+    result_of,
+    spawn,
+    wait,
+    wait_for_cancelled_tasks,
+)
 from rotkehlchen.config import default_data_directory
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_USD
@@ -324,8 +331,7 @@ class Rotkehlchen:
         if len(cancelled_tasks) == 0:
             return
 
-        wait(cancelled_tasks, timeout=DEFAULT_CANCEL_GRACE_SECONDS)
-        if len(survivors := [x for x in cancelled_tasks if not x.dead]) != 0:
+        if survivors := wait_for_cancelled_tasks(cancelled_tasks):
             log.warning(
                 '%s cancelled transaction query tasks did not exit within %s seconds '
                 'and will die at their next checkpoint',

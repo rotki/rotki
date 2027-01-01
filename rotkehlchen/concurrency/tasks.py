@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 from rotkehlchen.api.websockets.typedefs import BackgroundTaskKind
 from rotkehlchen.concurrency.cancellation import (
+    DEFAULT_CANCEL_GRACE_SECONDS,
     CancellationToken,
     TaskCancelledError,
     cancellable_sleep,
@@ -200,6 +201,18 @@ def wait(tasks: Sequence[Task], timeout: float | None = None) -> None:
         if (remaining := deadline - time.monotonic()) <= 0:
             return
         task.join(remaining)
+
+
+def wait_for_cancelled_tasks(tasks: Sequence[Task]) -> list[Task]:
+    """Wait for cancelled workers and return those still running after the grace period.
+
+    Cancellation must be requested before checking liveness. A registered thread that
+    hasn't started yet cannot be joined, but run_cancellable will check its token
+    before entering the target even if it starts immediately after this check.
+    """
+    running = [task for task in tasks if task._thread.is_alive()]
+    wait(running, timeout=DEFAULT_CANCEL_GRACE_SECONDS)
+    return [task for task in running if not task.dead]
 
 
 def join_forwarding_cancellation(task: Task, poll_seconds: float = 0.5) -> None:
