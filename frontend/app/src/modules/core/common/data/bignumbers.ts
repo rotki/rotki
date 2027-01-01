@@ -52,5 +52,5 @@ export function zeroBalance(): Balance {
 }
 
 export function sortDesc(a: BigNumber, b: BigNumber): number {
-  return b.minus(a).toNumber();
+  return b.comparedTo(a) ?? 0;
 }

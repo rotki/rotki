@@ -161,6 +161,11 @@ describe('getSortItems', () => {
     expect(result.map(r => r.asset)).toEqual(['b', 'a']);
   });
 
+  it('should sort tiny amounts without rounding their difference to zero', () => {
+    const tiny = { ...item('a', 0), amount: bigNumberify('1e-400') };
+    expect(sort([tiny, item('b', 0)], ['amount'], [false]).map(row => row.asset)).toEqual(['b', 'a']);
+  });
+
   it('should sort numeric columns ascending and descending', () => {
     const asc = sort([item('a', 5), item('b', 1)], ['value'], [false]);
     expect(asc.map(r => r.value.toNumber())).toEqual([1, 5]);
