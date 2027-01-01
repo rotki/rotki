@@ -1,7 +1,7 @@
 """Backend launcher for benchmark runs: no shipped code is modified.
 
-Mirrors ``python -m rotkehlchen`` (gevent monkey-patching first) but applies
-one surgical patch before starting: every HTTP request leaving this process
+Mirrors ``python -m rotkehlchen`` with benchmark-only patches for external
+services, protocol caches and the REST clock. Every HTTP request leaving this process
 for a non-localhost destination is transparently redirected to the local mock
 server (ROTKI_BENCH_MOCK_URL), with the original host preserved in a header
 so the mock can answer per service. This guarantees zero network egress
@@ -12,8 +12,12 @@ The same pattern as the premium monkeypatch idea (design §5.3): the patch
 lives in the harness, never in shipped backend code.
 """
 
+import datetime
 import os
+from contextlib import ExitStack
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 from urllib.parse import urlsplit, urlunsplit
 
 import requests.adapters
@@ -37,23 +41,39 @@ def _redirecting_send(self: Any, request: Any, **kwargs: Any) -> Any:
     return _original_send(self, request, **kwargs)
 
 
-requests.adapters.HTTPAdapter.send = _redirecting_send
-
-# Protocol on-chain caches (curve pools, gearbox lists, ...) refresh from chain whenever a
-# decode (or balances) runs and a cache looks stale -- which it always does on a fresh
-# profile. The mock serves no real protocol data, so those refreshes are meaningless and, for
-# calls returning complex tuples, the generic zero-word answer even breaks abi decoding. Force
-# every protocol cache "fresh" so decode/balances run entirely on the seeded data. Patched
-# before importing the app so the 14 modules that `from ... import` it bind the no-op version.
-import rotkehlchen.chain.ethereum.utils as _eth_utils
-
-
 def _never_update_protocol_cache(*_args: Any, **_kwargs: Any) -> bool:
     return False
 
 
-_eth_utils.should_update_protocol_cache = _never_update_protocol_cache
+with ExitStack() as patches:
+    patches.enter_context(patch.object(requests.adapters.HTTPAdapter, 'send', _redirecting_send))
 
-from rotkehlchen.__main__ import main
+    # Keep seeded caches fresh. The mock cannot serve protocol refreshes, and decoders
+    # bind this function at import time, so patch it before loading the app.
+    import rotkehlchen.chain.ethereum.utils as _eth_utils
 
-main()
+    patches.enter_context(patch.object(
+        _eth_utils, 'should_update_protocol_cache', _never_update_protocol_cache,
+    ))
+
+    if (bench_now := os.environ.get('ROTKI_BENCH_NOW')) is not None:
+        import rotkehlchen.api.rest as rest_api
+
+        _bench_ts = int(bench_now)
+
+        class _FrozenDatetime(datetime.datetime):
+            @classmethod
+            def now(cls, tz: datetime.tzinfo | None = None) -> _FrozenDatetime:
+                instant = cls.fromtimestamp(_bench_ts, tz=datetime.UTC)
+                return instant if tz is None else instant.astimezone(tz)
+
+        # Only the REST date window should follow the seeded snapshot clock.
+        patches.enter_context(patch.object(rest_api, 'datetime', SimpleNamespace(
+            datetime=_FrozenDatetime,
+            UTC=datetime.UTC,
+            timedelta=datetime.timedelta,
+        )))
+
+    from rotkehlchen.__main__ import main
+
+    main()

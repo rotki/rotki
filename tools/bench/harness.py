@@ -15,6 +15,7 @@ block it landed relative to post-unlock background-task activity).
 boot_to_ping and user_unlock are cold-path by definition and contribute one
 sample per block.
 """
+
 import json
 import shutil
 import subprocess  # noqa: S404
@@ -59,6 +60,18 @@ def load_expected(cached_profile: Path, profile: str) -> dict[str, Any]:
     )
 
 
+def warmup_operations(
+        backend: BackendRunner,
+        profile: str,
+        expected: dict[str, Any],
+) -> None:
+    """Single warmup pass for all profile operations (same path as run_block)."""
+    for operation in [op for op in OPERATIONS if profile in op.profiles]:
+        result = operation.run(backend, expected)
+        if operation.verify is not None:
+            operation.verify(result, expected)
+
+
 def run_block(
         repo_root: Path,
         profile: str,
@@ -81,17 +94,20 @@ def run_block(
     ) as backend:
         timings['boot_to_ping'] = backend.start()
         start = time.perf_counter()
-        backend.request('POST', f'/users/{profile}', {
-            'password': USER_PASSWORD,
-            'sync_approval': 'no',
-            'resume_from_backup': False,
-        })
+        backend.request(
+            'POST',
+            f'/users/{profile}',
+            {
+                'password': USER_PASSWORD,
+                'sync_approval': 'no',
+                'resume_from_backup': False,
+            },
+        )
         timings['user_unlock'] = (time.perf_counter() - start) * 1000
         backend.use_mock_rpc_nodes()  # untimed setup: chain queries go to the mock
 
         operations = [op for op in OPERATIONS if profile in op.profiles]
-        for operation in operations:  # warmup pass
-            operation.run(backend, expected)
+        warmup_operations(backend, profile, expected)
         for operation in operations:  # timed passes; min is the sample (see module docstring)
             passes = []
             for _ in range(OP_INNER_PASSES):

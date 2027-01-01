@@ -41,7 +41,7 @@ from tools.scenarios.profiles.common import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
 
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
     from rotkehlchen.locations.types import LocationIdentifier
@@ -234,6 +234,7 @@ def build(builder: ProfileBuilder) -> dict[str, Any] | None:
         )
 
     def generate() -> Iterator[HistoryBaseEntry]:
+        group: Sequence[HistoryBaseEntry]
         rows = 0
         while rows < EVM_ROWS_TARGET:
             location = factory.weighted_choice(CHAINS, CHAIN_WEIGHTS)

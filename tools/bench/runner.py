@@ -1,4 +1,5 @@
 """Boots and talks to a real rotki backend process for benchmarking"""
+
 import os
 import socket
 import subprocess  # noqa: S404
@@ -9,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Final, Self
 import requests
 
 from tools.bench.mockserver import ChainState, MockExternalServices
+from tools.scenarios.deterministic import SCENARIO_NOW
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -36,10 +38,18 @@ class BackendRunner:
     disable it, so neither do benchmarks.
     """
 
-    def __init__(self, repo_root: Path, data_dir: Path, log_dir: Path) -> None:
+    def __init__(
+            self,
+            repo_root: Path,
+            data_dir: Path,
+            log_dir: Path,
+            *,
+            bench_now: str | None = str(SCENARIO_NOW),
+    ) -> None:
         self.repo_root = repo_root
         self.data_dir = data_dir
         self.log_dir = log_dir
+        self.bench_now = bench_now
         self.port = free_port()
         self.process: subprocess.Popen | None = None
         self.session = requests.Session()
@@ -62,14 +72,25 @@ class BackendRunner:
             # it) which redirects all external HTTP to the mock server
             self.process = subprocess.Popen(  # noqa: S603  # trusted args
                 [  # noqa: S607
-                    'uv', 'run', 'python', str(LAUNCHER),
-                    '--rest-api-port', str(self.port),
-                    '--api-cors', 'http://localhost:*',
-                    '--data-dir', str(self.data_dir),
-                    '--logfile', str(self.log_dir / 'rotki.log'),
+                    'uv',
+                    'run',
+                    'python',
+                    str(LAUNCHER),
+                    '--rest-api-port',
+                    str(self.port),
+                    '--api-cors',
+                    'http://localhost:*',
+                    '--data-dir',
+                    str(self.data_dir),
+                    '--logfile',
+                    str(self.log_dir / 'rotki.log'),
                 ],
                 cwd=self.repo_root,
-                env=os.environ | {'ROTKI_BENCH_MOCK_URL': self.mock.url},
+                env=(
+                    os.environ
+                    | {'ROTKI_BENCH_MOCK_URL': self.mock.url}
+                    | ({'ROTKI_BENCH_NOW': self.bench_now} if self.bench_now is not None else {})
+                ),
                 stdout=stdout,
                 stderr=subprocess.STDOUT,
             )
@@ -78,8 +99,8 @@ class BackendRunner:
         while time.perf_counter() < deadline:
             if self.process.poll() is not None:
                 raise BenchError(
-                    f'backend exited with code {self.process.returncode} during startup. '
-                    f'See {self.log_dir / "stdout.log"}',
+                    f"backend exited with code {self.process.returncode} during startup. "
+                    f"See {self.log_dir / 'stdout.log'}",
                 )
             try:
                 if self.session.get(self.url('/ping'), timeout=2).status_code == 200:
@@ -111,15 +132,19 @@ class BackendRunner:
                     f'/blockchains/{chain}/nodes',
                     {'identifier': node['identifier']},
                 )
-        self.request('PUT', f'/blockchains/{chain}/nodes', {
-            'name': 'bench-mock',
-            'endpoint': f'{self.mock.url}/rpc/{chain_id}',
-            'owned': True,
-            'weight': '1.00',
-            'active': True,
-        })
+        self.request(
+            'PUT',
+            f'/blockchains/{chain}/nodes',
+            {
+                'name': 'bench-mock',
+                'endpoint': f'{self.mock.url}/rpc/{chain_id}',
+                'owned': True,
+                'weight': '1.00',
+                'active': True,
+            },
+        )
 
-    def request(self, method: str, path: str, json: dict | None = None) -> dict[str, Any]:
+    def request(self, method: str, path: str, json: dict | None = None) -> Any:
         """Perform an API call and return the response 'result'. Raises
         BenchError on transport errors or API-level errors so a failing
         operation can never be silently timed as fast."""
@@ -134,7 +159,7 @@ class BackendRunner:
             raise BenchError(f'{method} {path} failed: {e}') from e
         payload = response.json()
         if payload.get('result') is None:
-            raise BenchError(f'{method} {path} returned error: {payload.get("message")}')
+            raise BenchError(f"{method} {path} returned error: {payload.get('message')}")
         return payload['result']
 
     def __enter__(self) -> Self:

@@ -4,7 +4,7 @@ Profiles supply the distribution constants; this module turns them into real
 event-structure objects so all serialization stays in the production classes.
 """
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from eth_utils import to_checksum_address
 
@@ -137,6 +137,23 @@ def make_snapshots(
     return balance_rows, location_rows, weeks
 
 
+def netvalue_stats_for_window(location_rows: Sequence[tuple]) -> dict[str, list]:
+    """Netvalue graph points a non-premium user sees at the last snapshot date.
+
+    Mirrors the production 14-day window of GET /statistics/netvalue with the
+    benchmark clock pinned to SCENARIO_NOW (midnight UTC), so the expected
+    values never depend on the real date the benchmark runs on.
+    """
+    from tools.scenarios.deterministic import SCENARIO_NOW
+
+    from_ts = SCENARIO_NOW - 14 * 24 * 3600
+    rows = sorted(
+        row for row in location_rows
+        if row[1] == LOCATION_TOTAL and row[0] >= from_ts
+    )
+    return {'times': [row[0] for row in rows], 'data': [row[2] for row in rows]}
+
+
 def erc20(chain_id: int, address: str) -> str:
     """ERC-20 asset identifier with the address checksummed at build time, so
     profile constants cannot silently carry a wrongly-cased address."""
@@ -205,6 +222,7 @@ def make_evm_tx_group(
         if kind == 'swap' and sequence_index + 1 >= size:
             kind = 'receive'  # no room left for a pair
 
+        counterparty: str | None
         if kind == 'swap':
             counterparty = factory.weighted_choice(pools.dex_counterparties, pools.dex_weights)
             receive_asset, receive_symbol = factory.weighted_choice(
@@ -398,7 +416,9 @@ def make_asset_movement(
         with_fee: bool,
 ) -> list[AssetMovement]:
     """An exchange deposit or withdrawal, optionally with a fee event"""
-    subtype = HistoryEventSubType.RECEIVE if is_deposit else HistoryEventSubType.SPEND
+    subtype: Literal[HistoryEventSubType.RECEIVE, HistoryEventSubType.SPEND] = (
+        HistoryEventSubType.RECEIVE if is_deposit else HistoryEventSubType.SPEND
+    )
     movements = [AssetMovement(
         timestamp=timestamp,
         location=location,

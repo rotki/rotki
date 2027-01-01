@@ -132,7 +132,9 @@ class ProfileBuilder:
                 'VALUES (?, ?, ?)',
                 location_rows,
             )
+        from tools.scenarios.profiles.common import netvalue_stats_for_window
         self.stats['snapshots'] = snapshot_count
+        self.stats['netvalue_stats'] = netvalue_stats_for_window(location_rows)
 
     def ignore_assets(self, identifiers: Sequence[str]) -> None:
         with self.db.user_write() as write_cursor:
