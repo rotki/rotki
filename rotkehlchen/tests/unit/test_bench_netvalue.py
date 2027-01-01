@@ -75,8 +75,8 @@ def _unlock_user(backend: BackendRunner, profile: str) -> None:
     backend.use_mock_rpc_nodes()
 
 
-@pytest.fixture(scope='module', params=['small', 'whale'])
-def cached_profile_entry(request: pytest.FixtureRequest) -> tuple[str, Path]:
+@pytest.fixture(scope='module', name='cached_profile_entry', params=['small', 'whale'])
+def fixture_cached_profile_entry(request: pytest.FixtureRequest) -> tuple[str, Path]:
     profile = request.param
     return profile, ensure_profile_cached(REPO_ROOT, profile)
 

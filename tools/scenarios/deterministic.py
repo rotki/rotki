@@ -11,7 +11,7 @@ from eth_utils import to_checksum_address
 
 from rotkehlchen.fval import FVal
 from rotkehlchen.serialization.deserialize import deserialize_evm_tx_hash
-from rotkehlchen.types import ChecksumEvmAddress, EVMTxHash, Timestamp, TimestampMS
+from rotkehlchen.types import BTCAddress, ChecksumEvmAddress, EVMTxHash, Timestamp, TimestampMS
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -34,10 +34,10 @@ class DeterministicFactory:
     def evm_address(self) -> ChecksumEvmAddress:
         return to_checksum_address('0x' + self.rng.getrandbits(160).to_bytes(20, 'big').hex())
 
-    def btc_address(self) -> str:
+    def btc_address(self) -> BTCAddress:
         """A plausible-looking (not checksum-valid) bech32 address. The DB does
         not re-validate stored accounts, so shape is what matters here."""
-        return 'bc1q' + ''.join(self.rng.choices(BECH32_CHARSET, k=38))
+        return BTCAddress('bc1q' + ''.join(self.rng.choices(BECH32_CHARSET, k=38)))
 
     def evm_tx_hash(self) -> EVMTxHash:
         return deserialize_evm_tx_hash(self.rng.getrandbits(256).to_bytes(32, 'big'))
