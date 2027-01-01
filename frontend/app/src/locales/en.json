@@ -649,7 +649,7 @@
           "get_key": "Get API key",
           "guide": "Read the guide",
           "suppress_confirm": {
-            "message": "A missing {service} key will no longer be reported. You can re-enable it in Settings > General > External Service Settings.",
+            "message": "The action center will stop reporting missing or rejected {service} API keys. You can turn these warnings back on in Settings > General > External Service Settings.",
             "title": "Stop reporting this key?"
           },
           "title": "{service} API key",
@@ -4765,10 +4765,10 @@
         "clear_all": "Clear all",
         "error": "Error updating suppressed services",
         "label": "Suppressed services",
-        "subtitle": "Select services whose missing API key the action center should not report.",
+        "subtitle": "Choose which services to hide warnings for when an API key is missing or rejected.",
         "success": "Suppressed services updated successfully",
         "suppress_all": "Suppress all",
-        "title": "Suppress missing API key reports"
+        "title": "Suppress API key warnings"
       },
       "title": "External services",
       "validation": {

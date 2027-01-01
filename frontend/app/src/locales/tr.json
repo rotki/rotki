@@ -433,12 +433,13 @@
           "description_blockscout_rejected": "Kayıtlı {service} anahtarı {location} için reddedildi: anahtar geçersiz, süresi dolmuş, kotası bitmiş veya bu konumu kapsamayan bir plana ait olabilir. Anahtarı güncelleyin veya başka bir indeksleyiciyi öne alın.",
           "description_etherscan": "{service} size ait bir anahtar olmadan çalışıyor; bu da sorguları yavaşlatabilir. Bir anahtar ekleyin veya başka bir indeksleyiciyi öne alın.",
           "description_helius": "{service} anahtarı olmadan Solana işlem sorguları yavaş çalışır.",
+          "description_opensea_rejected": "{service} kayıtlı anahtarınızı reddetti. Fiyatları {service} üzerinden yenilemek için anahtarınızı güncelleyin.",
           "description_thegraph": "{location} verileri, bunun için yetkilendirilmiş bir {service} anahtarı olmadan sorgulanamaz.",
           "do_not_show_again": "Bir daha gösterme",
           "get_key": "API anahtarı al",
           "guide": "Kılavuzu oku",
           "suppress_confirm": {
-            "message": "Eksik {service} anahtarı artık bildirilmeyecek. Bunu Ayarlar > Genel > Harici servis ayarları bölümünden yeniden etkinleştirebilirsiniz.",
+            "message": "Eylem merkezi artık eksik veya reddedilen {service} API anahtarlarını bildirmeyecek. Bu uyarıları Ayarlar > Genel > Harici servis ayarları bölümünden yeniden etkinleştirebilirsiniz.",
             "title": "Bu anahtar artık bildirilmesin mi?"
           },
           "title": "{service} API anahtarı",
@@ -3156,7 +3157,7 @@
     "opensea": {
       "description": "OpenSea üzerinden NFT bilgilerini ve bakiyelerini sorgulamak için kullanılır.",
       "hint": "OpenSea API anahtarınızı girin",
-      "title": "Opensea"
+      "title": "OpenSea"
     },
     "search": "Harici servislerde ara",
     "set": {
@@ -3448,10 +3449,10 @@
         "clear_all": "Tümünü temizle",
         "error": "Susturulan servisler güncellenirken hata oluştu",
         "label": "Susturulan servisler",
-        "subtitle": "Eksik API anahtarlarının eylem merkezinde bildirilmesini istemediğiniz servisleri seçin.",
+        "subtitle": "Eksik veya reddedilen API anahtarları için eylem merkezinde uyarı almak istemediğiniz servisleri seçin.",
         "success": "Susturulan servisler başarıyla güncellendi",
         "suppress_all": "Tümünü sustur",
-        "title": "Eksik API anahtarı bildirimlerini sustur"
+        "title": "API anahtarı uyarılarını sustur"
       },
       "title": "Harici servis ayarları",
       "validation": {
