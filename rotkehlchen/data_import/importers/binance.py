@@ -3,7 +3,7 @@ import csv
 import hashlib
 import logging
 import operator
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from rotkehlchen.assets.converters import asset_from_binance
@@ -297,6 +297,9 @@ class BinanceTradeEntry(BinanceMultipleEntry):
         # Querying usd value if needed
         if same_assets is False:
             for row in data:
+                if row['Coin'] in price_at_timestamp:
+                    continue
+
                 try:
                     price_at_timestamp[row['Coin']] = PriceHistorian.query_historical_price(
                         from_asset=row['Coin'],
@@ -322,17 +325,15 @@ class BinanceTradeEntry(BinanceMultipleEntry):
         for rows_group in rows_grouped_by_fee.values():
             rows_group.sort(key=lambda x: x['Change'] if same_assets else x['Change'] * price_at_timestamp[x['Coin']], reverse=True)  # noqa: E501
 
-        # Grouping by combining the highest sold with the highest bought and the highest fee
-        # Using fee only we were provided with fee (checking by "True in rows_by_operation")
-        grouped_trade_rows = []
-        while len(rows_grouped_by_fee[False]) > 0:
-            cur_batch = [rows_grouped_by_fee[False].pop(), rows_grouped_by_fee[False].pop(0)]
-            if True in rows_grouped_by_fee and len(rows_grouped_by_fee[True]) > 0:
-                cur_batch.append(rows_grouped_by_fee[True].pop())
-            grouped_trade_rows.append(cur_batch)
-
+        # Pair the largest sale with the largest purchase and fee.
+        trades = deque(rows_grouped_by_fee[False])
+        fees = rows_grouped_by_fee[True]
         swap_events = []
-        for trade_rows in grouped_trade_rows:
+        while trades:
+            trade_rows = [trades.pop(), trades.popleft()]
+            if fees:
+                trade_rows.append(fees.pop())
+
             to_asset: AssetWithOracles | None = None
             to_amount: FVal | None = None
             from_asset: AssetWithOracles | None = None

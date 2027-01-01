@@ -1,4 +1,4 @@
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -8,6 +8,7 @@ from rotkehlchen.data_import.importers.binance import (
     INDEX,
     BinanceDistributionEntry,
     BinanceImporter,
+    BinanceTradeEntry,
 )
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
@@ -110,3 +111,21 @@ def test_binance_import_does_not_treat_generic_asset_transfer_as_reward() -> Non
         change=ONE,
         remark='',
     ) is False
+
+
+def test_mixed_trades_reuse_prices_and_pair_by_value() -> None:
+    btc, eth, usd = Asset('BTC'), Asset('ETH'), Asset('USD')
+    with patch('rotkehlchen.data_import.importers.binance.PriceHistorian.query_historical_price', return_value=ONE) as price:  # noqa: E501
+        events = BinanceTradeEntry.process_trades(
+            importer=Mock(),
+            timestamp=Timestamp(1704110400),
+            data=[
+                {INDEX: index, 'Operation': 'Buy', 'Coin': coin, 'Change': FVal(change)}
+                for index, (coin, change) in enumerate([(btc, 1), (usd, -2), (eth, 3), (usd, -4)])
+            ],
+        )
+
+    assert price.call_count == 3
+    assert [(event.asset, event.amount) for event in events] == [
+        (usd, 4), (eth, 3), (usd, 2), (btc, 1),
+    ]
