@@ -239,9 +239,50 @@ describe.each(CONTENT_KINDS)('unmatched matching content ($name)', (kind) => {
   });
 
   it('should open the ignored tab when only ignored items remain', async () => {
-    set(source.ignored, [item(2)]);
+    source.refresh.mockImplementationOnce(async () => {
+      set(source.ignored, [item(2)]);
+    });
 
     const wrapper = await mountContent();
+
+    expect(wrapper.getComponent({ name: 'RuiTabs' }).props('modelValue')).toBe(1);
+  });
+
+  it('should show newly pending items even when only ignored items were cached', async () => {
+    set(source.ignored, [item(2)]);
+    source.refresh.mockImplementationOnce(async () => {
+      set(source.unmatched, [item(1)]);
+    });
+
+    const wrapper = await mountContent();
+
+    expect(wrapper.getComponent({ name: 'RuiTabs' }).props('modelValue')).toBe(0);
+  });
+
+  it('should show a failed unmatched refresh even when ignored items were cached', async () => {
+    set(source.ignored, [item(2)]);
+    const error = new Error('unmatched down');
+    source.refresh.mockImplementationOnce(async () => {
+      set(source.unmatchedError, error);
+    });
+
+    const wrapper = await mountContent({ isPinned: true });
+
+    expect(wrapper.getComponent({ name: 'RuiTabs' }).props('modelValue')).toBe(0);
+    expect(wrapper.getComponent(ListStub).props('error')).toBe(error);
+  });
+
+  it('should keep the tab the user picked while the opening refresh was pending', async () => {
+    let finishRefresh!: () => void;
+    source.refresh.mockReturnValueOnce(new Promise<void>((resolve) => {
+      finishRefresh = resolve;
+    }));
+    const wrapper = await mountContent();
+    await openIgnoredTab(wrapper);
+
+    set(source.unmatched, [item(1)]);
+    finishRefresh();
+    await flushPromises();
 
     expect(wrapper.getComponent({ name: 'RuiTabs' }).props('modelValue')).toBe(1);
   });

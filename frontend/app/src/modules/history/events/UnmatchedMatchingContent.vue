@@ -5,7 +5,7 @@ import type { UnmatchedRow } from '@/modules/history/events/unmatched-row';
 import type { ConfirmQuestion } from '@/modules/shell/components/confirm-question';
 import { RuiButton, RuiButtonGroup, RuiChip, RuiTab, RuiTabItem, RuiTabItems, RuiTabs, RuiTooltip } from '@rotki/ui-library';
 import { startPromise } from '@shared/utils';
-import { get } from '@vueuse/shared';
+import { get, set } from '@vueuse/shared';
 import { computed, onBeforeMount, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import AssetMovementMatchingSettingsMenu from '@/modules/history/events/AssetMovementMatchingSettingsMenu.vue';
@@ -44,7 +44,12 @@ const {
   unmatchedError,
 } = kind.useSource();
 
-const activeTab = ref<number>(!get(unmatchedError) && get(unmatched).length === 0 && get(ignored).length > 0 ? 1 : 0);
+/** Follow the opening refresh until the user picks a tab. Later actions keep the current tab. */
+const selectedTab = ref<number>();
+const activeTab = computed<number>({
+  get: () => get(selectedTab) ?? (!get(unmatchedError) && get(unmatched).length === 0 && get(ignored).length > 0 ? 1 : 0),
+  set: tab => set(selectedTab, tab),
+});
 
 const {
   actionFailure,
@@ -143,6 +148,7 @@ const listListeners = {
 
 onBeforeMount(async () => {
   await refresh();
+  set(selectedTab, get(activeTab));
 });
 </script>
 
