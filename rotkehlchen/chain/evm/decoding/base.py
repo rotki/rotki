@@ -2,6 +2,7 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from rotkehlchen.assets.utils import (
+    TokenEncounterInfo,
     asset_normalized_value,
     get_evm_token,
     get_or_create_evm_token,
@@ -12,6 +13,7 @@ from rotkehlchen.chain.evm.constants import ETH_SPECIAL_ADDRESS, ZERO_ADDRESS
 from rotkehlchen.chain.evm.structures import EvmTxReceipt, EvmTxReceiptLog
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.resolver import tokenid_to_collectible_id
+from rotkehlchen.db.constants import EVM_ACCOUNTS_DETAILS_NFT_CUTOFF
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.chains import (
@@ -31,7 +33,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from rotkehlchen.assets.asset import Asset, CryptoAsset, EvmToken
-    from rotkehlchen.assets.utils import TokenEncounterInfo
     from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirer, EvmNodeInquirerWithProxies
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.fval import FVal
@@ -314,6 +315,23 @@ class BaseEvmDecoderTools(BaseDecoderTools[EvmTxReceipt, ChecksumEvmAddress, EVM
     def get_evm_token(self, address: ChecksumEvmAddress) -> EvmToken | None:
         """Query a token from the DB or cache. If it does not exist there return None"""
         return get_evm_token(evm_address=address, chain_id=self.evm_inquirer.chain_id)
+
+    def nft_encounter(
+            self,
+            transaction: EvmTransaction,
+            from_address: ChecksumEvmAddress,
+            to_address: ChecksumEvmAddress,
+    ) -> TokenEncounterInfo:
+        """Only accounts already tracked at the v54 upgrade have a historical backfill."""
+        with self.database.conn.read_ctx() as cursor:
+            backfill = cursor.execute(
+                'SELECT 1 FROM evm_accounts_details WHERE account IN (?, ?) AND chain_id=? '
+                'AND key=? AND CAST(value AS INTEGER)>? LIMIT 1',
+                (from_address, to_address, transaction.chain_id.serialize_for_db(),
+                 EVM_ACCOUNTS_DETAILS_NFT_CUTOFF, transaction.timestamp),
+            ).fetchone() is not None
+
+        return TokenEncounterInfo(tx_ref=transaction.tx_hash, should_notify=not backfill)
 
     def get_or_create_evm_token(
             self,

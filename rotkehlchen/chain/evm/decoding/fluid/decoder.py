@@ -7,7 +7,6 @@ from eth_utils import keccak, to_checksum_address
 
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.utils import (
-    TokenEncounterInfo,
     asset_normalized_value,
     get_or_create_evm_token,
 )
@@ -338,7 +337,7 @@ class FluidCommonDecoder(EvmDecoderInterface):
             decimals=0,
             collectible_id=str(nft_id),
             protocol=CPT_FLUID,
-            encounter=TokenEncounterInfo(tx_ref=context.transaction.tx_hash),
+            encounter=self.base.nft_encounter(context.transaction, from_addr, to_addr),
         )
         mint_vault, mint_user = next((
             (bytes_to_address(tx_log.topics[1]), bytes_to_address(tx_log.topics[2]))

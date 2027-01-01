@@ -3,7 +3,7 @@ from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING
 
 from rotkehlchen.api.websockets.typedefs import UserMessageOperation
-from rotkehlchen.assets.utils import TokenEncounterInfo, get_or_create_evm_token
+from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.chain.ethereum.abi import decode_event_data_abi_str
 from rotkehlchen.chain.ethereum.modules.ens.constants import CPT_ENS
 from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
@@ -83,7 +83,9 @@ class EnsCommonDecoder(EvmDecoderInterface, CustomizableDateMixin, ABC):
             name=name,
             collectible_id=str(collectible_id := int.from_bytes(context.tx_log.topics[3])),
             evm_inquirer=self.node_inquirer,
-            encounter=TokenEncounterInfo(tx_ref=context.transaction.tx_hash),
+            encounter=self.base.nft_encounter(
+                context.transaction, bytes_to_address(context.tx_log.topics[1]), to_address,
+            ),
         )
         transfer_event = self.base.decode_erc20_721_transfer(
             token=token,

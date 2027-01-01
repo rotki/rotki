@@ -687,6 +687,11 @@ def test_fluid_nft_secondary_transfers_and_non_vault_liquidity_ignored(
         all_logs=[non_vault_liq_log],
     )) == DEFAULT_EVM_DECODING_OUTPUT
 
+    with ethereum_transaction_decoder.database.user_write() as cursor:
+        cursor.execute(
+            "INSERT INTO evm_accounts_details VALUES (?, 1, 'nft_notification_cutoff', ?)",
+            (ethereum_accounts[0], str(tx.timestamp + 1)),
+        )
     external_sender = make_evm_address()
     transfer_log = EvmTxReceiptLog(
         log_index=1,
@@ -731,6 +736,7 @@ def test_fluid_nft_secondary_transfers_and_non_vault_liquidity_ignored(
             all_logs=[transfer_log, receive_log],
         ))
 
+    assert ethereum_transaction_decoder.database.msg_aggregator.consume_held()[0] == []
     assert transfer_output.matched_counterparty == CPT_FLUID
     assert transfer_output.events is not None
     assert len(transfer_output.events) == 1

@@ -2445,7 +2445,16 @@ def test_create_subname_for_untracked_owner(
     )]
 
 
-@pytest.mark.usefixtures('offline_nft_info')
+@pytest.fixture(name='nft_cutoff')
+def fixture_nft_cutoff(ethereum_inquirer: EthereumInquirer) -> None:
+    with ethereum_inquirer.database.user_write() as cursor:
+        cursor.execute(
+            "INSERT INTO evm_accounts_details VALUES (?, 1, 'nft_notification_cutoff', ?)",
+            (ADDY, '1700000001'),
+        )
+
+
+@pytest.mark.usefixtures('offline_nft_info', 'nft_cutoff')
 @pytest.mark.parametrize('ethereum_accounts', [[ADDY]])
 def test_batch_transfer_of_wrapped_names(
         ethereum_inquirer: EthereumInquirer,
@@ -2479,6 +2488,7 @@ def test_batch_transfer_of_wrapped_names(
         ),
     )
     output = _decode_with(decoder._decode_name_wrapper_event, tx, batch_log, [batch_log], [])
+    assert ethereum_inquirer.database.msg_aggregator.consume_held()[0] == []
 
     assert [(event.event_type, event.asset.identifier, event.notes) for event in output.events] == [  # noqa: E501
         (HistoryEventType.SPEND, _wrapped_name_identifier(ALICE_NODE), f'Send wrapped ENS name alice.eth from {user} to {OTHER_ADDRESS}'),  # noqa: E501
@@ -2486,7 +2496,7 @@ def test_batch_transfer_of_wrapped_names(
     ]
 
 
-@pytest.mark.usefixtures('offline_nft_info')
+@pytest.mark.usefixtures('offline_nft_info', 'nft_cutoff')
 @pytest.mark.parametrize('ethereum_accounts', [[ADDY]])
 def test_unwrap_eth_name_without_controller(
         ethereum_inquirer: EthereumInquirer,
@@ -2521,6 +2531,7 @@ def test_unwrap_eth_name_without_controller(
     all_logs = [unwrapped_log, erc721_log]
     _decode_with(decoder._decode_name_wrapper_event, tx, unwrapped_log, all_logs, decoded_events)
     output = _decode_with(decoder._decode_name_transfer, tx, erc721_log, all_logs, decoded_events)
+    assert ethereum_inquirer.database.msg_aggregator.consume_held()[0] == []
 
     assert (burn.event_subtype, burn.notes) == (
         HistoryEventSubType.RETURN_WRAPPED, 'Unwrap ENS name alice.eth with no controller',
