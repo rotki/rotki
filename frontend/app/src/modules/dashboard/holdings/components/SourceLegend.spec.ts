@@ -35,6 +35,29 @@ describe('sourceLegend', () => {
     expect(wrapper.findAll('[data-testid=percentage]').map(share => share.text())).toEqual(['60.00', '20.00', '20.00']);
   });
 
+  it('should label incomplete subtotals until the remaining chains and exchanges arrive', async () => {
+    const extras = { liabilities: Zero, nfts: undefined };
+    const wrapper = createWrapper(summarizeSources(contributions, extras), { loading: true });
+
+    for (const kind of [SourceKind.BLOCKCHAIN, SourceKind.EXCHANGE]) {
+      const row = wrapper.get(`[data-kind="${kind}"]`);
+      expect(row.get('[data-testid=dashboard-source-partial]').text()).toBe('dashboard.holdings.partial');
+      expect(row.find('[data-testid=percentage]').exists()).toBe(false);
+    }
+
+    await wrapper.setProps({
+      loading: false,
+      summary: summarizeSources([
+        ...contributions,
+        { chain: 'btc', kind: SourceKind.BLOCKCHAIN, loading: false, value: bigNumberify(200) },
+        { kind: SourceKind.EXCHANGE, loading: false, location: 'binance', value: bigNumberify(400) },
+      ], extras),
+    });
+    expect(wrapper.find('[data-testid=dashboard-source-partial]').exists()).toBe(false);
+    expect(wrapper.findAll('[data-testid=fiat]').map(amount => amount.text())).toEqual(['500', '500']);
+    expect(wrapper.findAll('[data-testid=percentage]').map(share => share.text())).toEqual(['50.00', '50.00']);
+  });
+
   it('should ask to narrow the tiles to a kind, and to clear it when that kind is picked again', async () => {
     const summary = summarizeSources(contributions, { liabilities: Zero, nfts: undefined });
 

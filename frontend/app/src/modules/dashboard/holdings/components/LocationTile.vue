@@ -14,9 +14,10 @@ import PercentageDisplay from '@/modules/shell/components/display/PercentageDisp
 const { holding, showKinds = true } = defineProps<{
   holding: LocationHolding;
   label: string;
-  to: RouteLocationRaw;
+  /** Omitted until all sources that determine the destination have arrived. */
+  to?: RouteLocationRaw;
   /** Share of the strip's total, as a percentage string. */
-  share: string;
+  share?: string;
   /** Marks for the kinds held here; pointless once the strip is narrowed to one kind. */
   showKinds?: boolean;
 }>();
@@ -36,10 +37,11 @@ const excludedLabel = computed<string>(() => (get(isHistory) ? t('balance_view.n
 </script>
 
 <template>
-  <RouterLink
+  <component
+    :is="to ? 'RouterLink' : 'div'"
     :to="to"
-    class="grid grid-cols-[28px_1fr] items-center gap-x-2.5 min-w-0 text-rui-text! rounded-md border border-transparent bg-rui-grey-100 dark:bg-rui-grey-900 px-3 py-2 hover:border-default hover:bg-white dark:hover:bg-rui-grey-800 focus-visible:focus-ring"
-    :class="{ 'opacity-60': holding.excluded }"
+    class="grid grid-cols-[28px_1fr] items-center gap-x-2.5 min-w-0 text-rui-text! rounded-md border border-transparent bg-rui-grey-100 dark:bg-rui-grey-900 px-3 py-2"
+    :class="{ 'opacity-60': holding.excluded, 'hover:border-default hover:bg-white dark:hover:bg-rui-grey-800 focus-visible:focus-ring': to }"
     data-testid="dashboard-location-tile"
     :data-location="holding.place.location"
     :data-chain="holding.place.chain"
@@ -91,10 +93,17 @@ const excludedLabel = computed<string>(() => (get(isHistory) ? t('balance_view.n
           :loading="holding.loading"
         />
       </span>
+      <span
+        v-if="!to && !holding.loading"
+        class="shrink-0 text-xs font-normal text-rui-text-secondary"
+      >
+        {{ t('dashboard.holdings.partial') }}
+      </span>
       <PercentageDisplay
+        v-else-if="share !== undefined"
         class="shrink-0 text-xs font-normal text-rui-text-secondary"
         :value="share"
       />
     </div>
-  </RouterLink>
+  </component>
 </template>

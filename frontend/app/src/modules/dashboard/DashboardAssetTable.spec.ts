@@ -100,7 +100,7 @@ describe('dashboardAssetTable', () => {
         plugins: [pinia],
         stubs: {
           AssetValueDisplay: valueStub('row-value'),
-          DashboardExpandableTable: { template: '<div><slot name="details" /><slot /></div>' },
+          DashboardExpandableTable: { props: ['count'], template: '<div :data-count="count"><slot name="details" /><slot /></div>' },
           FiatDisplay: valueStub('total-value'),
           RowAppend: { template: '<div><slot /></div>' },
           RuiDataTable: RuiDataTableStub,
@@ -137,6 +137,20 @@ describe('dashboardAssetTable', () => {
     useBalanceRefreshState().settleFirstLoad();
   });
 
+  afterEach(() => {
+    wrapper?.unmount();
+  });
+
+  it('should distinguish an unknown count from a loaded empty table', async () => {
+    wrapper = createWrapper([]);
+    await wrapper.setProps({ loading: true });
+    expect(wrapper.find('[data-count]').exists()).toBe(false);
+    await wrapper.setProps({ balances: createBalances(2) });
+    expect(wrapper.get('[data-count]').attributes('data-count')).toBe('2');
+    await wrapper.setProps({ balances: [], loading: false });
+    expect(wrapper.get('[data-count]').attributes('data-count')).toBe('0');
+  });
+
   describe('the empty assets table', () => {
     it('should stay neutral when nothing is tracked, since the card above already shows the tracked accounts row', () => {
       set(tracksNothing, true);
@@ -156,10 +170,6 @@ describe('dashboardAssetTable', () => {
 
       expect(wrapper.find('[data-testid=empty]').text()).toBe('data_table.no_data');
     });
-  });
-
-  afterEach(() => {
-    wrapper?.unmount();
   });
 
   it('should name the unknown price marker and let the keyboard reach it', () => {

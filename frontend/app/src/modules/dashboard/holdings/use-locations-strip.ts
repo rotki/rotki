@@ -30,6 +30,8 @@ interface UseLocationsStripReturn {
   readonly hiddenValue: ComputedRef<BigNumber>;
   /** What each tile's share is measured against: every tile shown, before the cap. */
   readonly base: ComputedRef<BigNumber>;
+  /** A pending location affects every share, even when it is below the visible rows. */
+  readonly pricing: ComputedRef<boolean>;
   /** Whether the grid overflows two rows, so the toggle has something to do. */
   readonly canExpand: ComputedRef<boolean>;
 }
@@ -49,6 +51,7 @@ export function useLocationsStrip({ holdings, kind, modelExpanded, width }: Loca
     canExpand: computed<boolean>(() => get(split).hidden.length > 0),
     hiddenCount: computed<number>(() => (get(modelExpanded) ? 0 : get(split).hidden.length)),
     hiddenValue: computed<BigNumber>(() => get(split).hiddenValue),
+    pricing: computed<boolean>(() => get(narrowed).some(holding => holding.loading)),
     visible: computed<readonly LocationHolding[]>(() => (get(modelExpanded) ? get(narrowed) : get(split).visible)),
   };
 }

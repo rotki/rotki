@@ -55,6 +55,13 @@ describe('locationTile', () => {
     expect(wrapper.find('[data-testid=dashboard-location-tile]').attributes('data-chain')).toBe('eth2');
   });
 
+  it('should keep the amount visible without a share while other locations load', async () => {
+    const wrapper = createWrapper(kraken);
+    await wrapper.setProps({ share: undefined });
+    expect(wrapper.get('[data-testid=fiat]').text()).toBe('120');
+    expect(wrapper.find('[data-testid=percentage]').exists()).toBe(false);
+  });
+
   it('should render the badge slot and the share', () => {
     const wrapper = createWrapper(eth2);
 

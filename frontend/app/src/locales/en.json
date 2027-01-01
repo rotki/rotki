@@ -2968,6 +2968,7 @@
         "show_more": "Show {count} more",
         "title": "Locations"
       },
+      "partial": "Partial",
       "share_of_assets": "share of assets",
       "title": "Assets by source"
     },

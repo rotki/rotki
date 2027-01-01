@@ -53,9 +53,10 @@ function choose(source: SourceTotal): void {
 <template>
   <ul
     class="grid"
+    :aria-busy="loading"
     data-testid="dashboard-source-legend"
   >
-    <template v-if="loading">
+    <template v-if="loading && summary.sources.length === 0">
       <li
         v-for="row in LOADING_ROWS"
         :key="row"
@@ -110,7 +111,15 @@ function choose(source: SourceTotal): void {
               class="text-right"
               :value="source.value"
             />
+            <span
+              v-if="loading"
+              class="text-right text-xs text-rui-text-secondary"
+              data-testid="dashboard-source-partial"
+            >
+              {{ t('dashboard.holdings.partial') }}
+            </span>
             <PercentageDisplay
+              v-else-if="!summary.loading"
               class="text-rui-text-secondary text-xs"
               justify="end"
               :value="sharePercent(source)"
@@ -119,7 +128,7 @@ function choose(source: SourceTotal): void {
         </button>
       </li>
       <li
-        v-if="!summary.liabilities.isZero() || summary.liabilitiesExcluded"
+        v-if="!loading && (!summary.liabilities.isZero() || summary.liabilitiesExcluded)"
         class="border-t border-default mt-1 pt-1"
       >
         <button
@@ -153,7 +162,7 @@ function choose(source: SourceTotal): void {
           </template>
         </button>
       </li>
-      <li v-if="summary.emptyKinds.length > 0">
+      <li v-if="!loading && summary.emptyKinds.length > 0">
         <AddSourceMenu />
       </li>
     </template>
