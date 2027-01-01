@@ -8,6 +8,7 @@ import pytest
 
 from rotkehlchen.api.rest import RestAPI
 from rotkehlchen.api.websockets.typedefs import WSMessageType
+from rotkehlchen.concurrency import CancellationToken, Task, TaskCancelledError
 from rotkehlchen.db.connections import DBConnections
 from rotkehlchen.errors.misc import SystemPermissionError
 from rotkehlchen.exchanges.constants import EXCHANGES_WITH_PASSPHRASE, SUPPORTED_EXCHANGES
@@ -137,12 +138,17 @@ def test_shutdown_waits_for_indexer_analytics_after_cleanup() -> None:
 def test_cancel_api_tasks_without_initialized_premium_sync_manager() -> None:
     rest_api = object.__new__(RestAPI)
     rest_api.rotkehlchen = object.__new__(Rotkehlchen)
-    rest_api.rotkehlchen.api_tasks = []
+    task = Task(name='pending', target=(command := mock.Mock()), token=CancellationToken())
+    rest_api.rotkehlchen.api_tasks = [task]
     rest_api.task_lock = threading.Semaphore()
     rest_api.api_tasks_stop_reason = None
 
     rest_api._cancel_api_tasks(reason='Cancelled before login')
 
+    assert rest_api.rotkehlchen.api_tasks == []
+    task.start().join()
+    command.assert_not_called()
+    assert isinstance(task.exception, TaskCancelledError)
     assert rest_api.api_tasks_stop_reason == 'Cancelled before login'
 
 

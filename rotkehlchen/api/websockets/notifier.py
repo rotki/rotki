@@ -2,7 +2,7 @@ import json
 import logging
 import threading
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from rotkehlchen.api.websockets.typedefs import WebsocketSendError
 from rotkehlchen.logging import RotkehlchenLogsAdapter
@@ -18,10 +18,15 @@ logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
 
 
+class WebsocketFrame(NamedTuple):
+    text: str
+    generation: int | None  # None for client echoes, which must never reach polling
+
+
 def _ws_send_impl(
         websocket: AsgiWebsocketSubscriber,
         lock: threading.Lock,
-        to_send_msg: str,
+        to_send_msg: WebsocketFrame,
         success_callback: Callable | None = None,
         success_callback_args: dict[str, Any] | None = None,
 ) -> bool:
@@ -52,14 +57,15 @@ class RotkiNotifier:
         # Invoked with each message that was still queued for a client when its
         # connection died, so error-class messages reach the polling fallback
         # instead of vanishing. Wired to the messages aggregator at startup.
-        self.undelivered_callback: Callable[[str], None] | None = None
+        self.undelivered_callback: Callable[[str, int], None] | None = None
 
-    def requeue_undelivered(self, messages: list[str]) -> None:
+    def requeue_undelivered(self, messages: list[WebsocketFrame]) -> None:
         """Hand messages a dead client never received to the undelivered callback"""
         if self.undelivered_callback is None:
             return
         for message in messages:
-            self.undelivered_callback(message)
+            if message.generation is not None:
+                self.undelivered_callback(message.text, message.generation)
 
     def subscribe(self, websocket: AsgiWebsocketSubscriber) -> None:
         log.info('Websocket with hash id %s subscribed to rotki notifier', hash(websocket))
@@ -113,6 +119,7 @@ class RotkiNotifier:
             success_callback_args: dict[str, Any] | None = None,
             failure_callback: Callable | None = None,
             failure_callback_args: dict[str, Any] | None = None,
+            generation: int = 0,
     ) -> None:
         """Broadcasts a websocket message
 
@@ -123,7 +130,7 @@ class RotkiNotifier:
         """
         message_data = process_result({'type': message_type, 'data': to_send_data})
         try:
-            message = json.dumps(message_data)
+            message = WebsocketFrame(json.dumps(message_data), generation)
         except TypeError as e:
             log.error(f'Failed to broadcast websocket {message_type} message due to {e!s}')
             if failure_callback is not None:

@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Final, cast
 from a2wsgi import WSGIMiddleware
 
 from rotkehlchen.api.session_token import SESSION_COOKIE_NAME, read_session_token
+from rotkehlchen.api.websockets.notifier import WebsocketFrame
 from rotkehlchen.api.websockets.typedefs import WebsocketSendError
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 
@@ -94,7 +95,7 @@ class AsgiWebsocketSubscriber:
         self.loop = loop
         self.username = username
         self.sid = sid
-        self.queue: asyncio.Queue[str] = asyncio.Queue(maxsize=WS_QUEUE_MAXSIZE)
+        self.queue: asyncio.Queue[WebsocketFrame] = asyncio.Queue(maxsize=WS_QUEUE_MAXSIZE)
         self.closed = False
         # closed because the session it was accepted under ended, see take_undelivered
         self.revoked = False
@@ -104,9 +105,10 @@ class AsgiWebsocketSubscriber:
         self.close_callback: Callable[[int], None] | None = None
         # messages that found the queue full, retained so teardown hands them to
         # the notifier along with the queued ones instead of losing them
-        self._overflowed: list[str] = []
+        self._overflowed: list[WebsocketFrame] = []
+        self.in_flight: WebsocketFrame | None = None
 
-    def enqueue(self, message: str) -> None:
+    def enqueue(self, message: WebsocketFrame) -> None:
         """Put a message on the queue. Must run on the event-loop thread.
 
         On overflow the client has not consumed WS_QUEUE_MAXSIZE messages: mark
@@ -140,7 +142,7 @@ class AsgiWebsocketSubscriber:
         with suppress(RuntimeError):  # the event loop is closed (server shutdown)
             self.loop.call_soon_threadsafe(self.close_callback, code)
 
-    def send(self, message: str) -> None:
+    def send(self, message: WebsocketFrame) -> None:
         """Enqueue a message for delivery by the connection's sender coroutine.
 
         May raise WebsocketSendError if the client is gone or the server's
@@ -154,12 +156,15 @@ class AsgiWebsocketSubscriber:
             self.closed = True
             raise WebsocketSendError(str(e)) from e
 
-    def drain_pending(self) -> list[str]:
+    def drain_pending(self) -> list[WebsocketFrame]:
         """Return and clear the messages still queued plus the ones dropped on
         queue overflow (queued first: the overflowed ones are newer). To be
         called on the event-loop thread during connection teardown, after closed
         is set, so undelivered messages can be given back to the notifier."""
         pending = []
+        if self.in_flight is not None:
+            pending.append(self.in_flight)
+            self.in_flight = None
         while True:
             try:
                 pending.append(self.queue.get_nowait())
@@ -168,7 +173,7 @@ class AsgiWebsocketSubscriber:
                 self._overflowed.clear()
                 return pending
 
-    def take_undelivered(self) -> list[str]:
+    def take_undelivered(self) -> list[WebsocketFrame]:
         """Drain the messages this client never received, for the notifier to hold.
 
         A connection revoked because its session ended gives nothing back: its messages
@@ -210,8 +215,15 @@ async def _serve_websocket(
 
     async def drain_queue() -> None:
         while True:
-            text = await subscriber.queue.get()
-            await send({'type': 'websocket.send', 'text': text})
+            subscriber.in_flight = await subscriber.queue.get()
+            try:
+                await send({'type': 'websocket.send', 'text': subscriber.in_flight.text})
+            except OSError as e:
+                # The transport may fail before receive() reports the disconnect.
+                subscriber.closed = True
+                log.debug('Websocket send failed: %s', e)
+                return
+            subscriber.in_flight = None
 
     async def close_connection(code: int) -> None:
         nonlocal closing
@@ -269,7 +281,7 @@ async def _serve_websocket(
             if message['type'] == 'websocket.disconnect':
                 break
             if isinstance(text := message.get('text'), str):
-                subscriber.enqueue(text)  # echo, as the gevent app does
+                subscriber.enqueue(WebsocketFrame(text, generation=None))
     finally:
         subscriber.closed = True
         notifier.unsubscribe(subscriber)
@@ -281,9 +293,10 @@ async def _serve_websocket(
             sender_task.cancel()
             with suppress(BaseException):  # swallow CancelledError and any send failure
                 await sender_task
-        # give messages the client never received back to the notifier, so they
-        # reach the /messages polling fallback instead of vanishing with the queue
-        notifier.requeue_undelivered(subscriber.take_undelivered())
+        # A session change during sender cancellation cannot reach an unsubscribed socket.
+        pending = subscriber.take_undelivered()
+        if pending and (claims is None or is_session_active is None or is_session_active(claims)):
+            notifier.requeue_undelivered(pending)
 
 
 async def _handle_lifespan(receive: Receive, send: Send) -> None:

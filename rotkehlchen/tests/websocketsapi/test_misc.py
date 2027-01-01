@@ -17,7 +17,7 @@ from rotkehlchen.api.asgi import (
     _serve_websocket,
 )
 from rotkehlchen.api.session_token import SessionClaims
-from rotkehlchen.api.websockets.notifier import RotkiNotifier
+from rotkehlchen.api.websockets.notifier import RotkiNotifier, WebsocketFrame
 from rotkehlchen.api.websockets.typedefs import (
     DeliveryPolicy,
     UserMessageEntry,
@@ -57,6 +57,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from a2wsgi.asgi_typing import (
+        ReceiveEvent,
         SendEvent,
         WebSocketConnectEvent,
         WebSocketDisconnectEvent,
@@ -597,16 +598,16 @@ def test_queue_overflow_retains_dropped_messages():
         subscriber = AsgiWebsocketSubscriber(loop=loop)
         subscriber.close_callback = (close_callback := Mock())
         for i in range(WS_QUEUE_MAXSIZE):
-            subscriber.enqueue(f'message {i}')
+            subscriber.enqueue(WebsocketFrame(f'message {i}', 0))
         assert subscriber.closed is False
 
-        subscriber.enqueue('the overflowing message')
+        subscriber.enqueue(WebsocketFrame('the overflowing message', 0))
         assert subscriber.closed is True
         close_callback.assert_called_once_with(WS_CLOSE_TRY_AGAIN_LATER)
         # an enqueue already scheduled before the overflow closed it is kept too
-        subscriber.enqueue('a message scheduled before the disconnect')
+        subscriber.enqueue(WebsocketFrame('a message scheduled before the disconnect', 0))
 
-        pending = subscriber.drain_pending()
+        pending = [frame.text for frame in subscriber.drain_pending()]
         assert len(pending) == WS_QUEUE_MAXSIZE + 2
         assert pending[0] == 'message 0'
         assert pending[-2] == 'the overflowing message'
@@ -645,13 +646,13 @@ def test_revoked_websocket_gives_back_no_undelivered_messages() -> None:
     try:
         revoked, lagging = AsgiWebsocketSubscriber(loop=loop), AsgiWebsocketSubscriber(loop=loop)
         for subscriber in (revoked, lagging):
-            subscriber.enqueue('undelivered')
+            subscriber.enqueue(WebsocketFrame('undelivered', 0))
 
         revoked.disconnect()
         lagging.disconnect(WS_CLOSE_TRY_AGAIN_LATER)
 
         assert revoked.take_undelivered() == []
-        assert lagging.take_undelivered() == ['undelivered']
+        assert lagging.take_undelivered() == [WebsocketFrame('undelivered', 0)]
     finally:
         loop.close()
 
@@ -663,6 +664,7 @@ def test_websocket_subscribes_before_accept_delivers_immediate_broadcast() -> No
     async def run() -> None:
         notifier = RotkiNotifier()
         sent_events: list[SendEvent] = []
+        notifier.undelivered_callback = (fallback := Mock())
         message_sent = asyncio.Event()
         connected = False
 
@@ -684,6 +686,7 @@ def test_websocket_subscribes_before_accept_delivers_immediate_broadcast() -> No
                 )
             elif event['type'] == 'websocket.send':
                 message_sent.set()
+                return
             await asyncio.sleep(0)
 
         await _serve_websocket(notifier=notifier, receive=receive, send=send)
@@ -692,6 +695,7 @@ def test_websocket_subscribes_before_accept_delivers_immediate_broadcast() -> No
         assert ws_send['type'] == 'websocket.send'
         assert isinstance(ws_send['text'], str)
         assert json.loads(ws_send['text'])['data'] == {'value': 'immediate'}
+        fallback.assert_not_called()
         assert notifier.subscribers == []
 
     asyncio.run(run())
@@ -733,7 +737,7 @@ def test_websocket_revoked_during_accept_closes_without_sending() -> None:
     async def run() -> None:
         notifier = RotkiNotifier()
         requeued: list[str] = []
-        notifier.undelivered_callback = requeued.append
+        notifier.undelivered_callback = lambda text, _generation: requeued.append(text)
         sent_events: list[SendEvent] = []
 
         async def send(event: SendEvent) -> None:
@@ -812,3 +816,94 @@ def test_websocket_receive_failure_preserves_scheduled_close() -> None:
         call({'type': 'websocket.close', 'code': WS_CLOSE_POLICY_VIOLATION}),
     ]
     assert notifier.subscribers == []
+
+
+@pytest.mark.parametrize('outcome', ['failed', 'cancelled', 'revoked'])
+def test_websocket_interrupted_send(outcome: str) -> None:
+    """An interrupted send precedes the remaining queue in the polling fallback."""
+    async def run() -> None:
+        notifier = RotkiNotifier()
+        requeued: list[str] = []
+        notifier.undelivered_callback = lambda text, _generation: requeued.append(text)
+        sending = asyncio.Event()
+
+        async def receive() -> WebSocketConnectEvent | WebSocketDisconnectEvent:
+            if len(notifier.subscribers) == 0:
+                return {'type': 'websocket.connect'}
+            await sending.wait()
+            if outcome == 'revoked':
+                notifier.subscribers[0].disconnect()
+            return {'type': 'websocket.disconnect', 'code': 1000}
+
+        async def send(event: SendEvent) -> None:
+            if event['type'] == 'websocket.accept':
+                subscriber, = notifier.subscribers
+                subscriber.enqueue(WebsocketFrame('first', 0))
+                subscriber.enqueue(WebsocketFrame('second', 0))
+            elif event['type'] == 'websocket.send':
+                sending.set()
+                if outcome == 'failed':
+                    raise ConnectionError('send failed')
+                await asyncio.Future()  # disconnect while the send is in flight
+
+        await asyncio.wait_for(_serve_websocket(notifier, receive, send), timeout=2)
+        assert requeued == ([] if outcome == 'revoked' else ['first', 'second'])
+        assert notifier.subscribers == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('action', ['logout', 'revoke', 'echo', 'relogin'])
+def test_websocket_fallback_during_teardown(action: str) -> None:
+    """Only undelivered backend messages of the current session reach polling."""
+    async def run() -> None:
+        notifier = RotkiNotifier()
+        messages = MessagesAggregator()
+        messages.rotki_notifier = notifier
+        notifier.undelivered_callback = messages.requeue_undelivered
+        active = True
+        sending = asyncio.Event()
+        incoming: asyncio.Queue[ReceiveEvent] = asyncio.Queue()
+        incoming.put_nowait({'type': 'websocket.connect'})
+
+        async def send(event: SendEvent) -> None:
+            nonlocal active
+            if event['type'] == 'websocket.accept':
+                if action == 'echo':
+                    incoming.put_nowait({'type': 'websocket.receive', 'text': 'null'})
+                    incoming.put_nowait({'type': 'websocket.receive', 'text': json.dumps({
+                        'type': 'balance_snapshot_error', 'data': {'error': 'echo'},
+                    })})
+                else:
+                    messages.add_error('previous', classification=_TAG_PROBLEM)
+            elif event['type'] == 'websocket.send':
+                sending.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    if action == 'logout':
+                        messages.clear()
+                    elif action == 'revoke':
+                        active = False
+                        notifier.disconnect_deauthorized(lambda _user, _sid: False)
+
+        async def receive() -> ReceiveEvent:
+            if incoming.empty():
+                await sending.wait()
+                if action == 'relogin':
+                    messages.clear()
+                messages.add_error('queued', classification=_TAG_PROBLEM)
+                await asyncio.sleep(0)
+                return {'type': 'websocket.disconnect', 'code': 1000}
+            return await incoming.get()
+
+        await asyncio.wait_for(_serve_websocket(
+            notifier, receive, send,
+            claims=(
+                SessionClaims(username='alice', exp=2, sid='sid') if action == 'revoke' else None
+            ),
+            is_session_active=lambda _claims: active,
+        ), timeout=2)
+        assert consume_errors(messages) == (['queued'] if action in ('echo', 'relogin') else [])
+
+    asyncio.run(run())
