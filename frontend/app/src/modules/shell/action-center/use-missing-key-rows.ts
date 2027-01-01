@@ -43,7 +43,6 @@ const MISSING_KEY_DESCRIPTIONS: Readonly<Record<string, MessageKey>> = {
   [SuppressibleMissingKeyService.BLOCKSCOUT]: msg.$t('action_center.rows.integrations.missing_api_key.description_blockscout'),
   [SuppressibleMissingKeyService.ETHERSCAN]: msg.$t('action_center.rows.integrations.missing_api_key.description_etherscan'),
   [SuppressibleMissingKeyService.HELIUS]: msg.$t('action_center.rows.integrations.missing_api_key.description_helius'),
-  [SuppressibleMissingKeyService.OPENSEA]: msg.$t('action_center.rows.integrations.missing_api_key.description_opensea'),
   [SuppressibleMissingKeyService.THEGRAPH]: msg.$t('action_center.rows.integrations.missing_api_key.description_thegraph'),
 };
 
@@ -138,7 +137,7 @@ export function useMissingKeyRows(): UseMissingKeyRowsReturn {
 
   function missingKeyRow(condition: MissingApiKeyCondition): ActionItem {
     const { keyRejected, location, service } = condition;
-    const serviceName = toHumanReadable(service, 'capitalize');
+    const serviceName = service === SuppressibleMissingKeyService.OPENSEA ? 'OpenSea' : toHumanReadable(service, 'capitalize');
     const params: Record<string, string> = location
       ? { location: toHumanReadable(location, 'capitalize'), service: serviceName }
       : { service: serviceName };
@@ -167,6 +166,9 @@ export function useMissingKeyRows(): UseMissingKeyRowsReturn {
    * clears the condition instead.
    */
   function isMissingKeyOpen({ keyRejected, service }: MissingApiKeyCondition): boolean {
+    if (service === SuppressibleMissingKeyService.OPENSEA && !keyRejected)
+      return false;
+
     return !isSuppressed(service) && (keyRejected === true || !hasKey(service));
   }
 
