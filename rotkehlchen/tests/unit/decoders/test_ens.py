@@ -5,6 +5,7 @@ import pytest
 from eth_abi import encode as abi_encode
 from eth_utils import keccak
 
+from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.assets.utils import get_evm_token
 from rotkehlchen.chain.decoding.constants import CPT_GAS
@@ -2452,6 +2453,45 @@ def fixture_nft_cutoff(ethereum_inquirer: EthereumInquirer) -> None:
             "INSERT INTO evm_accounts_details VALUES (?, 1, 'nft_notification_cutoff', ?)",
             (ADDY, '1700000001'),
         )
+
+
+@pytest.mark.usefixtures('offline_nft_info', 'nft_cutoff')
+@pytest.mark.parametrize('ethereum_accounts', [[ADDY]])
+@pytest.mark.parametrize(('timestamp', 'should_notify'), [(1700000000, False), (1700000001, True)])
+def test_ens_registration_via_controller(
+        ethereum_inquirer: EthereumInquirer,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        timestamp: Timestamp,
+        should_notify: bool,
+) -> None:
+    """Only the transfer from the controller to the registrant can trigger a notification."""
+    decoder = _make_ens_decoder(ethereum_inquirer)
+    tx = _make_renewal_tx(
+        user_address=(user := ethereum_accounts[0]), to_address=ENS_REGISTRAR_CONTROLLER_1,
+        value=0, timestamp=timestamp,
+    )
+    logs = [EvmTxReceiptLog(
+        log_index=idx,
+        address=ENS_BASE_REGISTRAR_IMPLEMENTATION,
+        topics=[
+            ERC20_OR_ERC721_TRANSFER, _address_topic(sender), _address_topic(recipient),
+            ALICE_LABELHASH,
+        ],
+        data=b'',
+    ) for idx, (sender, recipient) in enumerate((
+        (ZERO_ADDRESS, ENS_REGISTRAR_CONTROLLER_1),
+        (ENS_REGISTRAR_CONTROLLER_1, user),
+    ))]
+    with patch.object(decoder, '_maybe_get_labelhash_name', return_value='alice'):
+        assert not _decode_with(decoder._decode_name_transfer, tx, logs[0], logs, []).events
+        assert ethereum_inquirer.database.msg_aggregator.consume_held()[0] == []
+        event, = _decode_with(decoder._decode_name_transfer, tx, logs[1], logs, []).events
+
+    assert (event.event_type, event.location_label) == (HistoryEventType.RECEIVE, user)
+    messages = ethereum_inquirer.database.msg_aggregator.consume_held()[0]
+    assert [message['type'] for message in messages] == (
+        [WSMessageType.NEW_TOKEN_DETECTED] if should_notify else []
+    )
 
 
 @pytest.mark.usefixtures('offline_nft_info', 'nft_cutoff')
