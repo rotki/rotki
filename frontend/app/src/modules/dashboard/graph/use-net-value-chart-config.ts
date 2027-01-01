@@ -197,7 +197,7 @@ export function useNetValueChartConfig(
   const isolated = computed<Set<number>>(() => {
     const { historical, missingValues = [], times } = toValue(chartData);
     const indices = new Set<number>();
-    if (historical) {
+    if (historical || missingValues.length > 0) {
       for (let i = 0; i < times.length; i++) {
         if (!missingValues[i] && (i === 0 || missingValues[i - 1]) && (i === times.length - 1 || missingValues[i + 1]))
           indices.add(i);

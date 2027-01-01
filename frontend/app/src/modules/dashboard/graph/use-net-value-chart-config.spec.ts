@@ -70,6 +70,13 @@ describe('useNetValueChartConfig', () => {
     state.isDark = false;
   });
 
+  it('should draw a lone snapshot while the live value is missing', () => {
+    const option = useNetValueChartConfig(() => chartData({ missingValues: [false, true], snapshotCount: 1 }));
+    const series = get(option.chartOption).series;
+    expect(Array.isArray(series) ? series[0] : series).toMatchObject({ showSymbol: true });
+    expect(seriesData(option)).toEqual([[1000, 10], [2000, Number.NaN]]);
+  });
+
   it('should map times and values into millisecond data points', () => {
     const option = useNetValueChartConfig(() => chartData());
     expect(seriesData(option)).toEqual([[1000, 10], [2000, 20]]);

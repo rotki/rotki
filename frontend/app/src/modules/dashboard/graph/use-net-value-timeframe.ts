@@ -12,6 +12,8 @@ import { useSettingsOperations } from '@/modules/settings/use-settings-operation
 import { useStatisticsStore } from '@/modules/statistics/use-statistics-store';
 
 interface UseNetValueTimeframeOptions {
+  /** The appended live point is incomplete while balances refresh. */
+  readonly livePending?: ComputedRef<boolean>;
   /** Runs after a new timeframe is put in the session and before it is persisted, e.g. to reset the chart zoom. */
   readonly onTimeframeChange?: () => void;
 }
@@ -33,7 +35,7 @@ interface UseNetValueTimeframeReturn {
  * handler that switches it, and the guard that drops a premium-only period for non-premium users.
  */
 export function useNetValueTimeframe(options: UseNetValueTimeframeOptions): UseNetValueTimeframeReturn {
-  const { onTimeframeChange } = options;
+  const { livePending, onTimeframeChange } = options;
   const modelZoomRange = ref<NetValueZoomRange>();
 
   const settingsRepo = useSettingsRepo();
@@ -46,7 +48,13 @@ export function useNetValueTimeframe(options: UseNetValueTimeframeOptions): UseN
   const snapshots = timeframes((unit, amount) => dayjs().subtract(amount, unit).startOf(TimeUnit.DAY).unix());
   const history = timeframes((unit, amount) => dayjs.utc().subtract(amount, unit).startOf(TimeUnit.DAY).unix());
   const startingDate = computed<number>(() => history[get(timeframe)].startingDate());
-  const timeframeData = computed<NetValueChartData>(() => statistics.getNetValue(snapshots[get(timeframe)].startingDate()));
+  const timeframeData = computed<NetValueChartData>(() => {
+    const series = statistics.getNetValue(snapshots[get(timeframe)].startingDate());
+    if (!get(livePending) || series.snapshotCount === 0)
+      return series;
+
+    return { ...series, missingValues: series.times.map((_, index) => index >= series.snapshotCount) };
+  });
 
   const stats = computed(() => {
     const { data, times } = get(timeframeData);
