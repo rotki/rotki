@@ -602,9 +602,9 @@ class Bitfinex(ExchangeInterface, SignatureGeneratorMixin):
                     f'Check further logs',
                 )
             else:
+                test_assets = set(BITFINEX_EXCHANGE_TEST_ASSETS)
                 currencies = [
-                    currency for currency in response_list[0]
-                    if currency not in set(BITFINEX_EXCHANGE_TEST_ASSETS)
+                    currency for currency in response_list[0] if currency not in test_assets
                 ]
 
         return CurrenciesResponse(

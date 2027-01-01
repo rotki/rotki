@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
     from rotkehlchen.history.events.structures.evm_event import EvmEvent
     from rotkehlchen.history.events.structures.solana_event import SolanaEvent
-    from rotkehlchen.types import AnyBlockchainAddress, SupportedBlockchain
+    from rotkehlchen.types import AnyBlockchainAddress, EVMTxHash, SupportedBlockchain
     from rotkehlchen.user_messages import MessagesAggregator
 
 logger = logging.getLogger(__name__)
@@ -82,7 +82,7 @@ def decode_safely(
         msg_aggregator: MessagesAggregator,
         blockchain: SupportedBlockchain,
         func: Callable,
-        tx_reference: str | None = None,
+        tx_reference: str | EVMTxHash | None = None,
         *args: tuple[Any],
         raise_on_error: bool = False,
         **kwargs: Any,
