@@ -7,6 +7,11 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+Manual EVM transaction imports
+------------------------------
+
+``PUT /api/1/blockchains/transactions`` now accepts ``return_status: true`` to resume an incomplete EVM import. Its result (or task result) is ``decoded``, ``already_decoded`` or ``pending``. By default the original boolean response and duplicate checks still apply.
+
 Colibri session checks
 ----------------------
 

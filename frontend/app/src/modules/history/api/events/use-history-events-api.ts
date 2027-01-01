@@ -75,7 +75,7 @@ interface UseHistoryEventsApiReturn {
   ) => Promise<boolean>;
   getEventDetails: (identifier: number) => Promise<HistoryEventDetail>;
   getHistoryEventGroupPosition: (groupIdentifier: string, payload?: Partial<HistoryEventRequestPayload>) => Promise<number>;
-  addTransactionHash: (payload: AddTransactionHashPayload) => Promise<boolean>;
+  addTransactionHash: (payload: AddTransactionHashPayload) => Promise<PendingTask>;
   hasPendingTransactions: (payload: RepullingTransactionPayload) => Promise<boolean>;
   repullingTransactions: (payload: RepullingTransactionPayload) => Promise<PendingTask>;
   repullingEthStakingEvents: (payload: RepullingEthStakingPayload) => Promise<PendingTask>;
@@ -190,13 +190,14 @@ export function useHistoryEventsApi(): UseHistoryEventsApiReturn {
     return response.position;
   };
 
-  const addTransactionHash = async (payload: AddTransactionHashPayload): Promise<boolean> => api.put<boolean>(
-    '/blockchains/transactions',
-    payload,
-    {
-      validStatuses: VALID_TASK_STATUS,
-    },
-  );
+  const addTransactionHash = async (payload: AddTransactionHashPayload): Promise<PendingTask> => {
+    const response = await api.put<PendingTask>(
+      '/blockchains/transactions',
+      { ...payload, asyncQuery: true, returnStatus: true },
+      { validStatuses: VALID_TASK_STATUS },
+    );
+    return PendingTaskSchema.parse(response);
+  };
 
   const hasPendingTransactions = async (payload: RepullingTransactionPayload): Promise<boolean> => {
     const response = await api.get<unknown>('/blockchains/transactions/refetch', { query: { ...payload } });

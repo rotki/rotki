@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.api.result import ApiResult, FailResult, OkResult
+from rotkehlchen.api.websockets.typedefs import UserMessageRecord
 from rotkehlchen.chain.evm.constants import GENESIS_HASH
 from rotkehlchen.chain.evm.decoding.monerium.constants import CPT_MONERIUM
 from rotkehlchen.chain.evm.types import NodeName, string_to_evm_address
@@ -74,6 +75,7 @@ from rotkehlchen.types import (
     EVM_CHAIN_IDS_WITH_TRANSACTIONS,
     EVM_CHAIN_IDS_WITH_TRANSACTIONS_TYPE,
     EVM_CHAINS_WITH_TRANSACTIONS,
+    EVM_CHAINS_WITH_TRANSACTIONS_TYPE,
     SUPPORTED_BITCOIN_CHAINS,
     SUPPORTED_EVM_CHAINS_TYPE,
     ExternalService,
@@ -81,6 +83,7 @@ from rotkehlchen.types import (
     SupportedBlockchain,
     Timestamp,
 )
+from rotkehlchen.user_messages import BadData, NetworkFailure
 from rotkehlchen.utils.misc import ts_now
 
 if TYPE_CHECKING:
@@ -120,14 +123,73 @@ class TransactionsService:
     def __init__(self, rotkehlchen: Rotkehlchen) -> None:
         self.rotkehlchen = rotkehlchen
 
+    def _import_evm_transaction(
+            self,
+            chain: EVM_CHAINS_WITH_TRANSACTIONS_TYPE,
+            tx_hash: EVMTxHash,
+            address: ChecksumEvmAddress,
+    ) -> str:
+        """Resume an incomplete import without replacing a decoded transaction or its edits."""
+        manager = self.rotkehlchen.chains_aggregator.get_chain_manager(blockchain=chain)
+
+        try:
+            transaction, _ = manager.transactions.add_transaction_by_hash(
+                tx_hash=tx_hash,
+                associated_address=address,
+                resume_undecoded=True,
+            )
+        except AlreadyExists:
+            return 'already_decoded'
+
+        if transaction.to_address is not None:
+            try:
+                manager.transactions.get_and_ensure_internal_txns_of_parent_in_db(
+                    tx_hash=tx_hash,
+                    chain_id=transaction.chain_id,
+                    user_address=address,
+                    tx_timestamp=transaction.timestamp,
+                )
+            except (RemoteError, DataIntegrityError) as e:
+                classification = (
+                    BadData
+                    if isinstance(e, DataIntegrityError) or e.cause == FailureCause.BAD_DATA
+                    else NetworkFailure
+                )
+                self.rotkehlchen.msg_aggregator.add_warning(
+                    f'Could not refresh internal transfers for {tx_hash!s} on {chain!s}. '
+                    f'History may be incomplete. Re-decode the transaction later. {e!s}',
+                    classification=classification(
+                        record=UserMessageRecord.TRANSACTION, error=str(e),
+                    ),
+                    subject=location_from_chain(chain),
+                )
+
+        services_without_credentials = self._services_without_credentials(chain)
+        events = manager.transactions_decoder.decode_and_get_transaction_hashes(
+            tx_hashes=[tx_hash],
+            ignore_cache=True,
+            retry_deferred=True,
+        )
+        self._maybe_notify_missing_credentials_after_decode(events, services_without_credentials)
+        return 'decoded' if manager.transactions.is_transaction_decoded(tx_hash) else 'pending'
+
     def add_transaction_by_reference(
             self,
             blockchain: CHAINS_WITH_TRANSACTIONS_TYPE,
             tx_ref: EVMTxHash | Signature,
             associated_address: ChecksumEvmAddress | SolanaAddress,
+            return_status: bool = False,
     ) -> ApiResult:
-        chain_manager = self.rotkehlchen.chains_aggregator.get_chain_manager(blockchain)
         try:
+            if return_status and blockchain != SupportedBlockchain.SOLANA:
+                status = self._import_evm_transaction(
+                    chain=cast('EVM_CHAINS_WITH_TRANSACTIONS_TYPE', blockchain),
+                    tx_hash=cast('EVMTxHash', tx_ref),
+                    address=cast('ChecksumEvmAddress', associated_address),
+                )
+                return OkResult(status)
+
+            chain_manager = self.rotkehlchen.chains_aggregator.get_chain_manager(blockchain)
             if blockchain == SupportedBlockchain.SOLANA:
                 chain_manager.transactions.get_or_create_transaction(  # type: ignore[attr-defined]
                     signature=tx_ref,

@@ -1,3 +1,4 @@
+import type { AddTransactionHashPayload } from '@/modules/history/events/event-payloads';
 import type { ProtocolCacheDetail } from '@/modules/history/protocol-cache.activity';
 import { defineActivity } from '@/modules/task-center/core/activity-descriptor';
 import { DECODE_LANE } from '@/modules/task-center/core/orchestrator/spec';
@@ -49,6 +50,16 @@ export interface TargetedDecodeSubject {
  */
 export const decodeActivity = defineActivity<DecodeSubject, readonly [string, ActivityPart], ProtocolCacheDetail>({
   key: subject => [subject.chain, cachePart(subject.ignoreCache)],
+  kind: ActivityKind.TX_DECODING,
+  lane: () => DECODE_LANE,
+});
+
+/**
+ * A manual import resumes decoding for the selected account. Two accounts importing the
+ * same hash must each get their own address association.
+ */
+export const importTransactionActivity = defineActivity<AddTransactionHashPayload, readonly [string, ActivityPart, string, string]>({
+  key: payload => [payload.blockchain, ActivityPart.IMPORT, payload.txRef, payload.associatedAddress],
   kind: ActivityKind.TX_DECODING,
   lane: () => DECODE_LANE,
 });

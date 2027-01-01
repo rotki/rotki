@@ -85,6 +85,6 @@ export function useHistoryEventsDialogHandlers(deps: UseHistoryEventsDialogHandl
         title: t('actions.repulling_transaction.task.title'),
       });
     },
-    onTransactionAdded: handleTransactionRedecode,
+    onTransactionAdded: fetchDataAndLocations,
   };
 }

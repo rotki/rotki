@@ -2,6 +2,8 @@
 Changelog
 =========
 
+* :bug:`-` Adding a transaction by hash now runs in the background. If rotki saved an EVM transaction but couldn't decode it, you can retry it from the same dialog.
+* :bug:`14048` Kraken history now syncs beyond 50 ledger entries and retries interrupted queries. Refreshing history repairs incomplete swaps when the full trade is available. If you edited the swap, rotki keeps your changes and asks you to review it.
 * :feature:`-` In Realized PnL, apply accounting presets for Canada, France, Germany, the United Kingdom or the United States. Keep other settings and custom rules or reset them to defaults.
 * :bug:`-` Realized PnL now splits the cost of a multi-asset swap across the tokens received. If a price is missing, it keeps the quantities and flags sales that depend on the missing price. It also pairs Compound v2 liquidator repayments and DigixDAO redemptions with their payouts and respects custom DigixDAO refund rules.
 * :bug:`-` Splitting a withdrawal across multiple receipts now preserves the cost of transfer fees in UK reports. Fully sold assets no longer cause missing price warnings on later French sales because of a transfer rounding error.

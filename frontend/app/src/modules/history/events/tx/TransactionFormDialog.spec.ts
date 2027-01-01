@@ -1,105 +1,118 @@
-import type { AddTransactionHashPayload } from '@/modules/history/events/event-payloads';
+import { createMock } from '@test/utils/create-mock';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { defineComponent } from 'vue';
+import { get } from '@vueuse/shared';
+import { createPinia } from 'pinia';
+import { err, ok } from 'plainfp/result';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useRoute } from 'vue-router';
+import { TaskFailed } from '@/modules/core/tasks/task-result';
 import TransactionFormDialog from '@/modules/history/events/tx/TransactionFormDialog.vue';
-import BigDialog from '@/modules/shell/components/dialogs/BigDialog.vue';
+import { useHistoryTransactions } from '@/modules/history/events/tx/use-history-transactions';
 
-type AddResult = { success: true } | { success: false; message?: string | Record<string, string[]> };
+vi.mock(import('@/modules/history/events/tx/use-history-transactions'), { spy: true });
 
-const { spies } = vi.hoisted(() => ({
-  spies: {
-    addTransactionHash: vi.fn<(payload: object) => Promise<AddResult>>(),
-    validate: vi.fn<() => Promise<boolean>>(),
-  },
-}));
+type HistoryTransactions = ReturnType<typeof useHistoryTransactions>;
+const addTransactionHash = vi.fn<HistoryTransactions['addTransactionHash']>();
+const payload = { associatedAddress: '0x123', blockchain: 'base', txRef: '0xabc' };
 
-vi.mock('@/modules/history/events/tx/use-history-transactions', () => ({
-  useHistoryTransactions: (): object => ({ addTransactionHash: spies.addTransactionHash }),
-}));
+function renderDialog(submit?: HistoryTransactions['addTransactionHash']): VueWrapper {
+  if (submit)
+    vi.mocked(useHistoryTransactions).mockReturnValueOnce(createMock<HistoryTransactions>({ addTransactionHash: submit }));
 
-const FormStub = defineComponent({
-  name: 'TransactionForm',
-  props: { errorMessages: { default: () => ({}), type: Object } },
-  setup(_props, { expose }) {
-    expose({ validate: spies.validate });
-    return {};
-  },
-  template: '<div />',
-});
-
-const PAYLOAD: AddTransactionHashPayload = {
-  associatedAddress: '0x5A0b54D5dc17e0AadC383d2db43B0a0D3E029c4c',
-  blockchain: 'eth',
-  txRef: '0xabc',
-};
-
-function createWrapper(): VueWrapper<InstanceType<typeof TransactionFormDialog>> {
   return mount(TransactionFormDialog, {
     global: {
+      plugins: [createPinia()],
       stubs: {
         BigDialog: {
           emits: ['confirm', 'cancel'],
-          props: ['display', 'failure', 'failureTitle', 'loading', 'title'],
-          template: '<div v-if="display"><slot /></div>',
+          props: ['action', 'failure', 'failureTitle', 'loading'],
+          template: '<div><span v-if="failure">{{ failureTitle }} {{ failure }}</span><slot /><button :disabled="loading" @click="$emit(\'confirm\')">{{ action.primary }}</button></div>',
         },
-        TransactionForm: FormStub,
+        RuiAlert: { template: '<div><slot /></div>' },
+        TransactionForm: {
+          methods: { validate: () => true },
+          props: ['errorMessages'],
+          template: '<div data-testid="tx-account-error">{{ errorMessages.associatedAddress?.[0] }}</div>',
+        },
       },
     },
-    props: { modelValue: { ...PAYLOAD } },
+    props: { modelValue: payload },
   });
 }
 
-async function save(wrapper: VueWrapper): Promise<void> {
-  wrapper.findComponent(BigDialog).vm.$emit('confirm');
-  await flushPromises();
-}
-
-describe('transactionFormDialog', () => {
+describe('history/events/tx/TransactionFormDialog.vue', () => {
   beforeEach(() => {
-    vi.clearAllMocks();
-    spies.validate.mockResolvedValue(true);
-    spies.addTransactionHash.mockResolvedValue({ success: true });
+    addTransactionHash.mockReset();
   });
 
-  it('should close and ask for the transaction to be reloaded once added', async () => {
-    const wrapper = createWrapper();
-
-    await save(wrapper);
-
-    expect(wrapper.emitted('update:modelValue')).toEqual([[undefined]]);
-    expect(wrapper.emitted('reload')).toEqual([[{ location: 'eth', txRef: '0xabc' }]]);
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
-  it('should hand field errors back to the form and name no failure', async () => {
-    spies.addTransactionHash.mockResolvedValue({ message: { txRef: ['not found'] }, success: false });
-    const wrapper = createWrapper();
+  it('should retain a saved transaction for immediate retry and refresh only after decoding', async () => {
+    addTransactionHash.mockResolvedValueOnce(ok('pending')).mockResolvedValueOnce(ok('decoded'));
+    const wrapper = renderDialog(addTransactionHash);
+    await wrapper.get('button').trigger('click');
+    await flushPromises();
 
-    await save(wrapper);
-
-    expect(wrapper.findComponent(FormStub).props('errorMessages')).toEqual({ txRef: ['not found'] });
-    expect(wrapper.findComponent(BigDialog).props('failure')).toBeUndefined();
-  });
-
-  it('should name a failure that blames no field in the dialog, which stays open', async () => {
-    spies.addTransactionHash.mockResolvedValue({ message: 'node unreachable', success: false });
-    const wrapper = createWrapper();
-
-    await save(wrapper);
-
-    const dialog = wrapper.findComponent(BigDialog);
-    expect(dialog.props('failure')).toBe('node unreachable');
-    expect(dialog.props('failureTitle')).toBe('transactions.dialog.add_tx_error');
+    expect(wrapper.text()).toContain('transactions.dialog.pending');
+    expect(wrapper.get('button').text()).toBe('transactions.dialog.retry');
+    expect(wrapper.emitted('reload')).toBeUndefined();
     expect(wrapper.emitted('update:modelValue')).toBeUndefined();
+
+    await wrapper.get('button').trigger('click');
+    await flushPromises();
+    expect(addTransactionHash).toHaveBeenNthCalledWith(2, payload);
+    expect(wrapper.emitted('reload')).toEqual([[{ location: 'base', txRef: '0xabc' }]]);
+    expect(wrapper.emitted('update:modelValue')).toEqual([[undefined]]);
   });
 
-  it('should drop the failure when the next save starts', async () => {
-    spies.addTransactionHash.mockResolvedValueOnce({ message: 'node unreachable', success: false });
-    const wrapper = createWrapper();
+  it('should offer to view a decoded transaction without importing again', async () => {
+    addTransactionHash.mockResolvedValueOnce(ok('already_decoded'));
+    const wrapper = renderDialog(addTransactionHash);
+    await wrapper.get('button').trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('transactions.dialog.already_decoded');
+    expect(wrapper.get('button').text()).toBe('transactions.dialog.view');
+    await wrapper.get('button').trigger('click');
+    await flushPromises();
+    expect(get(useRoute()).query.txRefs).toEqual([payload.txRef]);
+    expect(addTransactionHash).toHaveBeenCalledOnce();
+    expect(wrapper.emitted('update:modelValue')).toEqual([[undefined]]);
+  });
 
-    await save(wrapper);
-    await save(wrapper);
+  it('should show a task failure inline and keep the form open', async () => {
+    addTransactionHash.mockResolvedValueOnce(err(TaskFailed({ message: 'RPC unavailable' })));
+    const wrapper = renderDialog(addTransactionHash);
+    await wrapper.get('button').trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('transactions.dialog.add_tx_error RPC unavailable');
+    expect(wrapper.emitted('reload')).toBeUndefined();
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined();
 
-    expect(wrapper.findComponent(BigDialog).props('failure')).toBeUndefined();
+    addTransactionHash.mockResolvedValueOnce(ok(true));
+    await wrapper.get('button').trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).not.toContain('RPC unavailable');
+    expect(wrapper.emitted('reload')).toEqual([[{ location: 'base', txRef: '0xabc' }]]);
+    expect(wrapper.emitted('update:modelValue')).toEqual([[undefined]]);
+  });
+
+  it('should show a 400 from the import request on the associated address field', async () => {
+    const request = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({
+      message: JSON.stringify({ associated_address: ['Address is not tracked'] }),
+      result: null,
+    }, { status: 400 }));
+    const wrapper = renderDialog();
+    await wrapper.get('button').trigger('click');
+    await vi.waitFor(() => {
+      expect(wrapper.get('[data-testid="tx-account-error"]').text()).toBe('Address is not tracked');
+    });
+    expect(request).toHaveBeenCalledWith(
+      `${process.env.VITE_BACKEND_URL}/api/1/blockchains/transactions`,
+      expect.objectContaining({ method: 'PUT' }),
+    );
+    expect(wrapper.text()).not.toContain('transactions.dialog.add_tx_error');
+    expect(wrapper.emitted('reload')).toBeUndefined();
   });
 });

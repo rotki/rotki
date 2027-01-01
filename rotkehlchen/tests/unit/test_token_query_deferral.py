@@ -22,6 +22,7 @@ from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
 from rotkehlchen.chain.evm.decoding.structures import DEFAULT_EVM_DECODING_OUTPUT
 from rotkehlchen.chain.evm.structures import EvmTxReceipt, EvmTxReceiptLog
 from rotkehlchen.chain.evm.token_query_failures import track_token_query_failures
+from rotkehlchen.chain.evm.types import EvmIndexer
 from rotkehlchen.concurrency import spawn
 from rotkehlchen.constants.resolver import evm_address_to_identifier
 from rotkehlchen.constants.timing import DAY_IN_SECONDS, TOKEN_QUERY_FAILURE_COOLDOWN
@@ -50,6 +51,7 @@ from rotkehlchen.tests.utils.mock import SignalingLock
 from rotkehlchen.types import (
     CacheType,
     ChainID,
+    EvmInternalTransaction,
     EvmTransaction,
     SupportedBlockchain,
     Timestamp,
@@ -657,3 +659,101 @@ def test_user_retry_forgets_the_cooldown_once_it_has_the_lock(
     assert multicall.call_count == 1
     assert _is_decoded(database, tx_hash)
     assert _deferred(database) == []
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[make_evm_address(), make_evm_address()]])
+@pytest.mark.parametrize('have_decoders', [True])
+@pytest.mark.parametrize('cached', ['nothing', 'transaction', 'transaction_and_receipt'])
+@pytest.mark.parametrize('indexer_down', [True, False])
+def test_manual_import_retry(
+        rotkehlchen_api_server: APIServer,
+        ethereum_accounts: list[ChecksumEvmAddress],
+        cached: str,
+        indexer_down: bool,
+) -> None:
+    """An incomplete import can be retried immediately, without refetching a saved receipt."""
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    database = rotki.data.db
+    manager = rotki.chains_aggregator.get_evm_manager(ChainID.ETHEREUM)
+    user, other_user = ethereum_accounts
+    tx_hash = _add_transaction(database, user, [log := _transfer_log(user)])
+    with database.user_write() as cursor:
+        transaction = DBEvmTx(database).get_transactions(
+            cursor=cursor,
+            filter_=EvmTransactionsFilterQuery.make(tx_hash=tx_hash, chain_id=ChainID.ETHEREUM),
+        )[0]
+        if cached == 'transaction':
+            cursor.execute('DELETE FROM evmtx_receipts WHERE tx_id=?', (transaction.db_id,))
+        elif cached == 'nothing':
+            cursor.execute('DELETE FROM evm_transactions WHERE identifier=?', (transaction.db_id,))
+
+    url = api_url_for(rotkehlchen_api_server, 'blockchaintransactionsresource')
+    payload = {'blockchain': 'eth', 'tx_ref': str(tx_hash), 'associated_address': user}
+
+    def submit() -> str:
+        return assert_proper_response_with_result(
+            response=requests.put(url, json=dict(payload, async_query=True, return_status=True)),
+            rotkehlchen_api_server=rotkehlchen_api_server,
+            async_query=True,
+        )
+
+    with (
+        patch.object(manager.node_inquirer, 'maybe_get_transaction_by_hash', return_value=(
+            transaction, txreceipt_to_data(EvmTxReceipt(
+                tx_hash=tx_hash,
+                chain_id=ChainID.ETHEREUM,
+                contract_address=None,
+                status=True,
+                tx_type=0,
+                logs=[log],
+            )),
+        )) as fetch,
+        patch.object(
+            manager.transactions,
+            '_query_internal_transactions_for_parent_hash',
+            side_effect=RemoteError(
+                'indexer unavailable', cause=FailureCause.NETWORK,
+            ) if indexer_down else None,
+            return_value=([EvmInternalTransaction(
+                parent_tx_hash=tx_hash,
+                chain_id=ChainID.ETHEREUM,
+                trace_id=0,
+                from_address=TOKEN_ADDRESS,
+                to_address=user,
+                value=10**18,
+                gas=21000,
+                gas_used=21000,
+            )], None, EvmIndexer.ETHERSCAN),
+        ) as internals,
+    ):
+        with patch.object(manager.node_inquirer, 'multicall_2', **NODES_DOWN):
+            assert submit() == 'pending'
+        assert _deferred(database) == [tx_hash]
+        assert not _has_events(database, tx_hash)
+        assert any(
+            'Could not refresh internal transfers' in warning
+            for warning in consume_warnings(database.msg_aggregator)
+        ) is indexer_down
+        assert 'already present' in requests.put(url, json=payload).text
+        assert 'not tracked' in requests.put(url, json=dict(
+            payload, associated_address=make_evm_address(), return_status=True,
+        )).text
+        payload['associated_address'] = other_user
+        with patch.object(manager.node_inquirer, 'multicall_2', return_value=_erc20_output()):
+            assert submit() == 'decoded'
+        assert _deferred(database) == []
+        expected = [(evm_address_to_identifier(TOKEN_ADDRESS, ChainID.ETHEREUM), FVal('1.5'))]
+        if not indexer_down:
+            expected.insert(0, ('ETH', FVal(1)))
+        assert _transfers(database, tx_hash) == expected
+        with patch.object(manager.transactions_decoder, 'decode_and_get_transaction_hashes') as decode:  # noqa: E501
+            assert submit() == 'already_decoded'
+            decode.assert_not_called()
+        assert fetch.call_count == (0 if cached == 'transaction_and_receipt' else 1)
+        assert internals.call_count == (2 if indexer_down else 1)
+        with database.conn.read_ctx() as cursor:
+            assert {row[0] for row in cursor.execute(
+                'SELECT address FROM evmtx_address_mappings AS m JOIN evm_transactions AS tx '
+                'ON tx.identifier=m.tx_id WHERE tx.tx_hash=? AND tx.chain_id=?',
+                (tx_hash, ChainID.ETHEREUM.serialize_for_db()),
+            )} == set(ethereum_accounts)

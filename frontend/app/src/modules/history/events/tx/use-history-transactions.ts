@@ -1,4 +1,3 @@
-import type { ActionStatus } from '@/modules/core/common/action';
 import type {
   AddTransactionHashPayload,
   RepullingEthStakingPayload,
@@ -14,13 +13,13 @@ import { get } from '@vueuse/shared';
 import { isErr, map as mapResult, type Result } from 'plainfp/result';
 import { useI18n } from 'vue-i18n';
 import { isRequestCancellation } from '@/modules/core/api/request-queue/is-request-cancellation';
-import { ApiValidationError, type ValidationErrors } from '@/modules/core/api/types/errors';
 import { displayDateFormatter } from '@/modules/core/common/date-formatter';
 import { logger } from '@/modules/core/common/logging/logging';
-import { getErrorMessage, useNotifications } from '@/modules/core/notifications/use-notifications';
+import { useNotifications } from '@/modules/core/notifications/use-notifications';
 import { captureSession } from '@/modules/core/session/session-lifecycle';
 import { isActionable, type TaskError } from '@/modules/core/tasks/task-result';
 import { useHistoryEventsApi } from '@/modules/history/api/events/use-history-events-api';
+import { importTransactionActivity } from '@/modules/history/events/tx/decode.activity';
 import {
   repullEthStakingActivity,
   repullExchangeEventsActivity,
@@ -30,6 +29,8 @@ import { useHistoryTransactionDecoding } from '@/modules/history/events/tx/use-h
 import { useRefreshTransactions } from '@/modules/history/events/tx/use-refresh-transactions';
 import { useSetting } from '@/modules/settings/use-setting';
 import { useNativeTask } from '@/modules/task-center/use-native-task';
+
+type TransactionImportResult = 'already_decoded' | 'decoded' | 'pending' | true;
 
 export interface RepullingTransactionResult extends RepullingTransactionResponse {
   /** Targeted re-pulls handle decoding here. Bulk re-pulls use the chain breakdown. */
@@ -59,22 +60,14 @@ export const useHistoryTransactions = createSharedComposable(() => {
     return displayDateFormatter.format(new Date(seconds * 1000), get(dateDisplayFormat));
   };
 
-  const addTransactionHash = async (payload: AddTransactionHashPayload): Promise<ActionStatus<ValidationErrors | string>> => {
-    let success = false;
-    let message: ValidationErrors | string = '';
-    try {
-      await addTransactionHashCaller(payload);
-      success = true;
-    }
-    catch (error: unknown) {
-      message = getErrorMessage(error);
-      if (error instanceof ApiValidationError) {
-        message = error.getValidationErrors(payload);
-      }
-    }
-
-    return { message, success };
-  };
+  const addTransactionHash = async (payload: AddTransactionHashPayload): Promise<Result<TransactionImportResult, TaskError>> => submitTask<TransactionImportResult>({
+    id: importTransactionActivity.id(payload),
+    kind: importTransactionActivity.kind,
+    lane: importTransactionActivity.laneOf?.(payload),
+    rerunnable: false,
+    run: async ({ runTask }) => runTask<TransactionImportResult>(async () => addTransactionHashCaller(payload)),
+    title: t('transactions.dialog.add_tx'),
+  });
 
   const buildDateRange = (fromTimestamp?: number, toTimestamp?: number): string => {
     const from = formatTimestamp(fromTimestamp);

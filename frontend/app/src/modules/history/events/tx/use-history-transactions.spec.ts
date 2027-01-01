@@ -270,44 +270,34 @@ describe('useHistoryTransactions', () => {
   });
 
   describe('addTransactionHash', () => {
+    const payload = { associatedAddress: '0x0', blockchain: 'eth', txRef: '0x9' };
+
     beforeEach(() => {
-      addTransactionHash.mockReset();
+      reset();
+      addTransactionHash.mockResolvedValue({ taskId: 1 });
     });
 
-    it('should report a hash that was accepted', async () => {
-      const result = await useHistoryTransactions().addTransactionHash({
-        associatedAddress: '0x0',
-        blockchain: 'eth',
-        txRef: '0x9',
-      });
+    it('should return the decoding status and scope an import to its chain, hash and account', async () => {
+      outcome.value = ok('pending');
+      const result = await useHistoryTransactions().addTransactionHash(payload);
 
-      expect(result).toEqual({ message: '', success: true });
+      expect(result).toEqual(ok('pending'));
+      expect(addTransactionHash).toHaveBeenCalledExactlyOnceWith(payload);
+      expect(submitted).toMatchObject([{ id: 'tx-decoding:eth:import:0x9:0x0', lane: 'decode', rerunnable: false }]);
     });
 
     it('should report the message a rejection carried', async () => {
-      addTransactionHash.mockRejectedValue(new Error('already tracked'));
-
-      const result = await useHistoryTransactions().addTransactionHash({
-        associatedAddress: '0x0',
-        blockchain: 'eth',
-        txRef: '0x9',
-      });
-
-      expect(result).toEqual({ message: 'already tracked', success: false });
+      outcome.value = err(TaskFailed({ message: 'already tracked' }));
+      expect(await useHistoryTransactions().addTransactionHash(payload)).toEqual(outcome.value);
     });
 
-    /** A form needs the failure per field, not one message covering the whole submission. */
-    it('should report a validation failure against the fields it names', async () => {
-      addTransactionHash.mockRejectedValue(new ApiValidationError('{"txRef":["not a transaction hash"]}'));
+    it('should preserve the validation failure for the dialog to show per field', async () => {
+      const cause = new ApiValidationError('{"txRef":["not a transaction hash"]}');
+      outcome.value = err(TaskFailed({ cause, message: cause.message }));
+      const result = await useHistoryTransactions().addTransactionHash(payload);
 
-      const result = await useHistoryTransactions().addTransactionHash({
-        associatedAddress: '0x0',
-        blockchain: 'eth',
-        txRef: 'nonsense',
-      });
-
-      assert(!result.success);
-      expect(result.message).toEqual({ txRef: ['not a transaction hash'] });
+      assert(!result.ok);
+      expect(result.error).toHaveProperty('cause', cause);
     });
   });
 

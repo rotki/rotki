@@ -2586,11 +2586,20 @@ class EvmTransactions(ABC):  # noqa: B024
                             data=tx_receipt_data,
                         )
 
+    def is_transaction_decoded(self, tx_hash: EVMTxHash) -> bool:
+        with self.database.conn.read_ctx() as cursor:
+            return cursor.execute(
+                'SELECT 1 FROM evm_transactions AS tx JOIN evm_tx_mappings AS m '
+                'ON tx.identifier=m.tx_id WHERE tx.tx_hash=? AND tx.chain_id=? AND m.value=?',
+                (tx_hash, self.evm_inquirer.chain_id.serialize_for_db(), TX_DECODED),
+            ).fetchone() is not None
+
     def add_transaction_by_hash(
             self,
             tx_hash: EVMTxHash,
             associated_address: ChecksumEvmAddress,
             must_exist: bool = False,
+            resume_undecoded: bool = False,
     ) -> tuple[EvmTransaction, EvmTxReceipt]:
         """Adds a transaction to the database by its hash and associates it with the provided address.
 
@@ -2599,18 +2608,35 @@ class EvmTransactions(ABC):  # noqa: B024
         - KeyError if there's a missing key in the tx_receipt dict.
         - DeserializationError if there's an issue deserializing a value.
         - InputError if the tx_hash or its receipt is not found on the blockchain or the address is not tracked.
-        - AlreadyExists if the tx_hash and receipt are present in the db.
+        - AlreadyExists if the transaction and receipt are cached, unless resume_undecoded
+          is set and the transaction still needs decoding.
         """  # noqa: E501
         with self.database.conn.read_ctx() as cursor:
             tracked_accounts = self.database.get_blockchain_accounts(cursor).get(self.evm_inquirer.blockchain)  # noqa: E501
             if associated_address not in tracked_accounts:
                 raise InputError(f'Address {associated_address} to associate with tx {tx_hash!s} is not tracked')  # noqa: E501
 
-            if len(self.dbevmtx.get_transactions(
+            chain_id = self.evm_inquirer.chain_id
+            cached = self.dbevmtx.get_transactions(
                 cursor=cursor,
-                filter_=EvmTransactionsFilterQuery.make(tx_hash=tx_hash, chain_id=self.evm_inquirer.chain_id),  # noqa: E501
-            )) == 1 and self.dbevmtx.get_receipt(cursor=cursor, tx_hash=tx_hash, chain_id=self.evm_inquirer.chain_id) is not None:  # noqa: E501
+                filter_=EvmTransactionsFilterQuery.make(tx_hash=tx_hash, chain_id=chain_id),
+            )
+            receipt = self.dbevmtx.get_receipt(
+                cursor=cursor,
+                tx_hash=tx_hash,
+                chain_id=chain_id,
+            ) if cached else None
+
+        if receipt is not None:
+            if not resume_undecoded or self.is_transaction_decoded(tx_hash):
                 raise AlreadyExists(f'Transaction {tx_hash!s} is already in the DB')
+
+            with self.database.user_write() as write_cursor:
+                write_cursor.execute(
+                    'INSERT OR IGNORE INTO evmtx_address_mappings(tx_id, address) VALUES (?, ?)',
+                    (cached[0].db_id, associated_address),
+                )
+            return cached[0], receipt
 
         transaction, receipt_data = self.evm_inquirer.maybe_get_transaction_by_hash(tx_hash=tx_hash, must_exist=must_exist)  # noqa: E501
         with self.database.user_write() as write_cursor:

@@ -381,14 +381,14 @@ describe('composables/api/history/events/index', () => {
   });
 
   describe('addTransactionHash', () => {
-    it('should add transaction hash', async () => {
+    it('should request an asynchronous import with decoding status', async () => {
       let capturedBody: DefaultBodyType = null;
 
       server.use(
         http.put(`${backendUrl}/api/1/blockchains/transactions`, async ({ request }) => {
           capturedBody = await request.json();
           return HttpResponse.json({
-            result: true,
+            result: { task_id: 12 },
             message: '',
           });
         }),
@@ -402,11 +402,13 @@ describe('composables/api/history/events/index', () => {
       });
 
       expect(capturedBody).toEqual({
+        async_query: true,
+        return_status: true,
         blockchain: 'eth',
         tx_ref: '0xabc123',
         associated_address: '0x456',
       });
-      expect(result).toBe(true);
+      expect(result).toEqual({ taskId: 12 });
     });
 
     it('should throw error on failure', async () => {
