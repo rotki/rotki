@@ -472,7 +472,12 @@ class Balancerv3CommonDecoder(BalancerCommonDecoder):
                     processed_tokens.add(event.asset)
 
         if not (in_event and out_event):
-            log.error(f'Failed to find in/out event for balancer v3 swap in transaction {transaction}')  # noqa: E501
+            # A router can settle outside the Vault, so check only after matching both assets.
+            if any(self._is_vault_transfer(event, VAULT_ADDRESS) for event in decoded_events):
+                log.error(
+                    'Failed to find in/out event for balancer v3 swap in transaction %s',
+                    transaction,
+                )
             return decoded_events
 
         out_event.amount = out_amounts[out_event.asset]

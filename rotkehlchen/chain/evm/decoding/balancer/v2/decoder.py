@@ -196,6 +196,12 @@ class Balancerv2CommonDecoder(BalancerCommonDecoder):
             all_logs: list[EvmTxReceiptLog],
     ) -> list[EvmEvent]:
         """Decode Balancer v2 swaps by matching swap logs against transfer events."""
+        vault_transfers = [
+            event for event in decoded_events if self._is_vault_transfer(event, VAULT_ADDRESS)
+        ]
+        if not vault_transfers:
+            return decoded_events
+
         token_amounts_spent, token_amounts_received = set(), set()
         total_token_amounts_spent: defaultdict[Any, Any] = defaultdict(lambda: ZERO)
         total_token_amounts_received: defaultdict[Any, Any] = defaultdict(lambda: ZERO)
@@ -207,12 +213,7 @@ class Balancerv2CommonDecoder(BalancerCommonDecoder):
                 total_token_amounts_received[to_token] += to_amount
 
         spend_event, receive_event = None, None
-        for event in decoded_events:
-            if (
-                event.event_subtype != HistoryEventSubType.NONE or
-                event.address != VAULT_ADDRESS
-            ):
-                continue  # This event isn't associated with a balancer swap
+        for event in vault_transfers:
             event_token = self.node_inquirer.wrapped_native_token if event.asset == self.node_inquirer.native_token else event.asset  # noqa: E501
             event_token_amount = (event_token, event.amount)
 

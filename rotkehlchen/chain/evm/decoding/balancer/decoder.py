@@ -351,6 +351,15 @@ class BalancerCommonDecoder(EvmDecoderInterface, ReloadablePoolsAndGaugesDecoder
 
         return decoded_events
 
+    @staticmethod
+    def _is_vault_transfer(event: EvmEvent, vault_address: ChecksumEvmAddress) -> bool:
+        """A swap log may belong to a router without a tracked transfer to or from the Vault."""
+        return (
+            event.address == vault_address and
+            event.event_subtype == HistoryEventSubType.NONE and
+            event.event_type in (HistoryEventType.SPEND, HistoryEventType.RECEIVE)
+        )
+
     def _finalize_swap_events(
             self,
             decoded_events: list[EvmEvent],
