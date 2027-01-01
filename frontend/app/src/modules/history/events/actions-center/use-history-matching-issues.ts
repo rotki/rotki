@@ -21,13 +21,7 @@ interface UseHistoryMatchingIssuesReturn {
   sources: HistoryIssueSources;
 }
 
-/**
- * The unmatched asset movements and unmatched bridges rows of the history actions center.
- *
- * @remarks
- * A row whose unmatched count reaches zero switches to showing what was *ignored*, since the dialog
- * behind it is the only place an ignored item can be restored from.
- */
+/** Only pending matches count. A passed check still opens the dialog to restore ignored items. */
 export function useHistoryMatchingIssues(): UseHistoryMatchingIssuesReturn {
   const { t } = useI18n({ useScope: 'global' });
   const { allowed: matchingAllowed, minimumTier: matchingTier } = useFeatureAccess(PremiumFeature.ASSET_MOVEMENT_MATCHING);
@@ -52,33 +46,35 @@ export function useHistoryMatchingIssues(): UseHistoryMatchingIssuesReturn {
   const bridgesIgnoredOnly = computed<boolean>(() => get(unmatchedBridgesCount) === 0 && get(ignoredBridgesCount) > 0);
 
   const movementsIssue = computed<HistoryEventIssue>(() => createIssue({
-    actionLabel: get(movementsIgnoredOnly) ? t('transactions.alerts.review_ignored') : t('transactions.alerts.issues.unmatched_movements.action'),
-    count: get(movementsIgnoredOnly) ? get(ignoredMovementsCount) : get(unmatchedMovementsCount),
-    description: get(movementsIgnoredOnly) ? t('transactions.alerts.ignored_description') : t('transactions.alerts.issues.unmatched_movements.description'),
+    actionLabel: t('transactions.alerts.issues.unmatched_movements.action'),
+    count: get(unmatchedMovementsCount),
+    description: t('transactions.alerts.issues.unmatched_movements.description'),
     icon: 'lu-arrow-left-right',
     id: HISTORY_ISSUE_IDS.UNMATCHED_MOVEMENTS,
-    informational: get(movementsIgnoredOnly),
     loading: get(autoMatchLoading),
     locked: !get(matchingAllowed),
     minimumTier: get(matchingTier),
-    urgency: get(movementsIgnoredOnly) ? ActionUrgency.AUTOMATIC : ActionUrgency.DECISION,
+    urgency: ActionUrgency.DECISION,
     target: { kind: 'dialog', options: { type: DIALOG_TYPES.MATCH_ASSET_MOVEMENTS } },
-    title: t('transactions.alerts.issues.unmatched_movements.title'),
+    title: get(movementsIgnoredOnly)
+      ? t('transactions.alerts.issues.unmatched_movements.review_ignored', { count: get(ignoredMovementsCount) })
+      : t('transactions.alerts.issues.unmatched_movements.title'),
   }));
 
   const bridgesIssue = computed<HistoryEventIssue>(() => createIssue({
-    actionLabel: get(bridgesIgnoredOnly) ? t('transactions.alerts.review_ignored') : t('transactions.alerts.issues.unmatched_bridges.action'),
-    count: get(bridgesIgnoredOnly) ? get(ignoredBridgesCount) : get(unmatchedBridgesCount),
-    description: get(bridgesIgnoredOnly) ? t('transactions.alerts.ignored_description') : t('transactions.alerts.issues.unmatched_bridges.description'),
+    actionLabel: t('transactions.alerts.issues.unmatched_bridges.action'),
+    count: get(unmatchedBridgesCount),
+    description: t('transactions.alerts.issues.unmatched_bridges.description'),
     icon: 'lu-git-compare-arrows',
     id: HISTORY_ISSUE_IDS.UNMATCHED_BRIDGES,
-    informational: get(bridgesIgnoredOnly),
     loading: get(bridgeAutoMatchLoading),
     locked: !get(matchingAllowed),
     minimumTier: get(matchingTier),
-    urgency: get(bridgesIgnoredOnly) ? ActionUrgency.AUTOMATIC : ActionUrgency.DECISION,
+    urgency: ActionUrgency.DECISION,
     target: { kind: 'dialog', options: { type: DIALOG_TYPES.MATCH_BRIDGE_TRANSACTIONS } },
-    title: t('transactions.alerts.issues.unmatched_bridges.title'),
+    title: get(bridgesIgnoredOnly)
+      ? t('transactions.alerts.issues.unmatched_bridges.review_ignored', { count: get(ignoredBridgesCount) })
+      : t('transactions.alerts.issues.unmatched_bridges.title'),
   }));
 
   const autoMatching = logicOr(autoMatchLoading, bridgeAutoMatchLoading);

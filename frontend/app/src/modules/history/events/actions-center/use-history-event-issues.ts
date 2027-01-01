@@ -35,8 +35,7 @@ interface UseHistoryEventIssuesReturn extends UseActionCenterReturn<HistoryIssue
  * @remarks
  * The order is not cosmetic. "No tracked accounts" comes first because every other count below it
  * is legitimately zero while it is raised, so a user tracking nothing would otherwise be told there
- * is nothing to do. Locked and ignored-only rows sit last: their counts are real information, but
- * neither asks for anything right now.
+ * is nothing to do.
  */
 export function useHistoryEventIssues(): UseHistoryEventIssuesReturn {
   const { t } = useI18n({ useScope: 'global' });

@@ -31,8 +31,6 @@ const emit = defineEmits<{
 
 const { t } = useI18n({ useScope: 'global' });
 
-const activeTab = ref<number>(0);
-
 const {
   autoMatch,
   autoMatchLoading,
@@ -45,6 +43,8 @@ const {
   unmatched,
   unmatchedError,
 } = kind.useSource();
+
+const activeTab = ref<number>(!get(unmatchedError) && get(unmatched).length === 0 && get(ignored).length > 0 ? 1 : 0);
 
 const {
   actionFailure,

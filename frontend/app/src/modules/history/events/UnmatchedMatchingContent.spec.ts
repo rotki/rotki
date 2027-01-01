@@ -238,6 +238,14 @@ describe.each(CONTENT_KINDS)('unmatched matching content ($name)', (kind) => {
     expect(source.refresh).toHaveBeenCalledOnce();
   });
 
+  it('should open the ignored tab when only ignored items remain', async () => {
+    set(source.ignored, [item(2)]);
+
+    const wrapper = await mountContent();
+
+    expect(wrapper.getComponent({ name: 'RuiTabs' }).props('modelValue')).toBe(1);
+  });
+
   it('should hand each list the failure of its own fetch', async () => {
     const unmatchedFailure = new Error('unmatched down');
     const ignoredFailure = new Error('ignored down');

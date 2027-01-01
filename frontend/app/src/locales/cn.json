@@ -5975,7 +5975,6 @@
       "redecode_with_options": "带选项重新解码"
     },
     "alerts": {
-      "ignored_description": "已没有待匹配的项目。打开可恢复你忽略的内容。",
       "issues": {
         "auto_fix_duplicates": {
           "action": "查看",
@@ -6010,15 +6009,16 @@
         "unmatched_bridges": {
           "action": "匹配",
           "description": "在另一条链上缺少对应交易的跨链桥转账。",
+          "review_ignored": "查看已忽略的跨链桥交易（{count}）",
           "title": "未匹配的跨链桥交易"
         },
         "unmatched_movements": {
           "action": "匹配",
           "description": "未与链上交易配对的充值和提现。",
+          "review_ignored": "查看已忽略的资产转移（{count}）",
           "title": "未匹配的资产转移"
         }
-      },
-      "review_ignored": "查看已忽略项"
+      }
     },
     "dialog": {
       "add_tx": "按交易哈希添加交易",

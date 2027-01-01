@@ -348,18 +348,29 @@ describe('useHistoryEventIssues', () => {
     expect(get(lockedItems)).toEqual([]);
   });
 
-  it('should offer the ignored items for review once nothing is left unmatched', () => {
-    set(state.ignoredMovementsCount, 4);
+  it('should keep ignored-only matching checks in the passed list with links to their dialogs', () => {
+    set(state.ignoredMovementsCount, 191);
+    set(state.ignoredBridgesCount, 2);
 
-    const { activeItems, categoryCount, reviewItems } = createHistoryEventIssues();
-    const [movements] = get(reviewItems);
+    const { activeItems, categoryCount, clearedItems, reviewItems } = createHistoryEventIssues();
 
     expect(get(activeItems)).toEqual([]);
+    expect(get(reviewItems)).toEqual([]);
     expect(get(categoryCount)).toBe(0);
-    expect(movements.id).toBe(HISTORY_ISSUE_IDS.UNMATCHED_MOVEMENTS);
-    expect(movements.count).toBe(4);
-    expect(movements.urgency).toBe(ActionUrgency.AUTOMATIC);
-    expect(movements.actionLabel).toBe('transactions.alerts.review_ignored');
+    expect(get(clearedItems)).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        checkTarget: { kind: 'dialog', options: { type: DIALOG_TYPES.MATCH_ASSET_MOVEMENTS } },
+        count: 0,
+        id: HISTORY_ISSUE_IDS.UNMATCHED_MOVEMENTS,
+        title: 'transactions.alerts.issues.unmatched_movements.review_ignored::191',
+      }),
+      expect.objectContaining({
+        checkTarget: { kind: 'dialog', options: { type: DIALOG_TYPES.MATCH_BRIDGE_TRANSACTIONS } },
+        count: 0,
+        id: HISTORY_ISSUE_IDS.UNMATCHED_BRIDGES,
+        title: 'transactions.alerts.issues.unmatched_bridges.review_ignored::2',
+      }),
+    ]));
   });
 
   it('should prefer the unmatched count over the ignored one', () => {

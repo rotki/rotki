@@ -8478,7 +8478,6 @@
       "redecode_with_options": "Redecode with options"
     },
     "alerts": {
-      "ignored_description": "Nothing left to match. Open to restore anything you ignored.",
       "issues": {
         "auto_fix_duplicates": {
           "action": "Review",
@@ -8513,15 +8512,16 @@
         "unmatched_bridges": {
           "action": "Match",
           "description": "Bridge transfers without their counterpart on the other chain.",
+          "review_ignored": "Review ignored bridge transactions ({count})",
           "title": "Unmatched bridge transactions"
         },
         "unmatched_movements": {
           "action": "Match",
           "description": "Deposits and withdrawals not paired with an on-chain transaction.",
+          "review_ignored": "Review ignored asset movements ({count})",
           "title": "Unmatched asset movements"
         }
-      },
-      "review_ignored": "Review ignored"
+      }
     },
     "dialog": {
       "add_tx": "Add transaction by tx hash",
