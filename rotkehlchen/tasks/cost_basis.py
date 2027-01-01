@@ -172,6 +172,7 @@ from rotkehlchen.chain.evm.decoding.curve.constants import CPT_CURVE
 from rotkehlchen.chain.evm.decoding.extrafi.constants import CPT_EXTRAFI
 from rotkehlchen.chain.evm.decoding.extrafi.lending import ExtrafiReserve
 from rotkehlchen.chain.evm.decoding.thegraph.constants import CPT_THEGRAPH
+from rotkehlchen.chain.evm.manual_price_nfts import is_manual_price_nft
 from rotkehlchen.concurrency import TaskCancelledError, checkpoint
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_BCH, A_BTC, A_ETH2, A_KFEE
@@ -785,6 +786,9 @@ class _CostBasisPass:
             amount: FVal | None = None,
     ) -> None:
         """Record a `MISSING_PRICE` data issue candidate for an unpriced cost-basis event."""
+        if is_manual_price_nft(bucket.asset):
+            return
+
         assert event.identifier is not None
         payload = MissingPriceIssuePayload(
             event_identifier=event.identifier,
@@ -865,6 +869,7 @@ class _CostBasisPass:
             if (
                 event.identifier not in self.prepared.price_batch_ids or
                 event.asset.identifier in self.ignored_asset_ids or
+                is_manual_price_nft(event.asset.identifier) or
                 (event.asset.identifier, timestamp) in self.prepared.prices or
                 is_stream(event) or self._is_fiat(event.asset)
             ):
@@ -916,7 +921,9 @@ class _CostBasisPass:
 
         if (
             self.france is not None and price is not None and
-            (not price.num.is_finite() or price <= ZERO)
+            (not price.num.is_finite() or price < ZERO or (
+                price == ZERO and not is_manual_price_nft(asset.identifier)
+            ))
         ):
             price = None
         self.prepared.prices[key] = price
@@ -2038,6 +2045,16 @@ class _CostBasisPass:
                     anchor, dependencies, basis,
                 )
 
+    def _swap_price(self, asset: Asset, timestamp: Timestamp) -> Price | None:
+        """A default zero is not evidence that the payment on the other leg was worth zero."""
+        if (
+            (price := self.get_price(asset, timestamp)) == ZERO and
+            is_manual_price_nft(asset.identifier)
+        ):
+            return None
+
+        return price
+
     def _price_swap(
             self,
             out_event: HistoryBaseEntry,
@@ -2071,24 +2088,29 @@ class _CostBasisPass:
         # Evaluate the preferred leg first so the secondary leg is only queried on fallback:
         # priority is (1) fiat out, (2) fiat in, (3) out, (4) in.
         if not out_is_fiat and in_is_fiat:
-            if (in_price := self.get_price(asset=in_event.asset, timestamp=timestamp)) is not None:
+            if (in_price := self._swap_price(in_event.asset, timestamp)) is not None:
                 base_total, out_priced_receipt = in_event.amount * in_price, False
             elif (
                 self.france is None and
-                (out_price := self.get_price(out_event.asset, timestamp)) is not None
+                (out_price := self._swap_price(out_event.asset, timestamp)) is not None
             ):
                 base_total = out_event.amount * out_price
             else:
                 base_total, source = ZERO, BasisSource.ZERO_COST
-        elif (out_price := self.get_price(asset=out_event.asset, timestamp=timestamp)) is not None:
+        elif (out_price := self._swap_price(out_event.asset, timestamp)) is not None:
             base_total = out_event.amount * out_price
             if out_is_fiat:
                 source = BasisSource.EVENT_AMOUNT
         elif (
             self.france is None and
-            (in_price := self.get_price(in_event.asset, timestamp)) is not None
+            (in_price := self._swap_price(in_event.asset, timestamp)) is not None
         ):
             base_total, out_priced_receipt = in_event.amount * in_price, False
+        elif (
+            is_manual_price_nft(out_event.asset.identifier) and
+            is_manual_price_nft(in_event.asset.identifier)
+        ):
+            base_total, source = ZERO, BasisSource.FREE_ACQUISITION
         else:
             base_total, source = ZERO, BasisSource.ZERO_COST
         priced = source != BasisSource.ZERO_COST  # priced fees below may change `source`
@@ -2098,7 +2120,10 @@ class _CostBasisPass:
             out_event.timestamp >= self.from_ts or
             in_event.timestamp >= self.from_ts
         ):
-            missing = in_event if self.france is not None and in_is_fiat else out_event
+            missing = in_event if (
+                (self.france is not None and in_is_fiat) or
+                is_manual_price_nft(out_event.asset.identifier)
+            ) else out_event
             self.record_missing_price(
                 event=out_event,
                 amount=missing.amount,
@@ -2116,7 +2141,7 @@ class _CostBasisPass:
         uk_exchange = self.uk is not None and taxable and not in_is_fiat and not out_is_fiat
         proceeds = base_total
         if uk_exchange and out_priced_receipt and priced and (
-            in_price := self.get_price(asset=in_event.asset, timestamp=timestamp)
+            in_price := self._swap_price(in_event.asset, timestamp)
         ) is not None:
             proceeds = in_event.amount * in_price
         fee_value = base_total if self.settings.include_fees_in_cost_basis else proceeds
@@ -3015,6 +3040,8 @@ class _CostBasisPass:
         if swap_basis is not None:
             return swap_basis
         if (price := self._event_price(event, timestamp)) is not None:
+            if price == ZERO and is_manual_price_nft(event.asset.identifier):
+                return ZERO, BasisSource.FREE_ACQUISITION
             return price, BasisSource.PRICE_ORACLE
         return ZERO, BasisSource.ZERO_COST
 
