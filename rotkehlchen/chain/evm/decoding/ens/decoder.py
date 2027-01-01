@@ -68,12 +68,18 @@ class EnsCommonDecoder(EvmDecoderInterface, CustomizableDateMixin, ABC):
         self.display_name = display_name
 
     def _decode_name_transfer(self, context: DecoderContext) -> EvmDecodingOutput:
-        if context.tx_log.topics[0] != ERC20_OR_ERC721_TRANSFER:
+        if (
+            len(context.tx_log.topics) != 4 or
+            context.tx_log.topics[0] != ERC20_OR_ERC721_TRANSFER or
+            not self.base.any_tracked((
+                from_address := bytes_to_address(context.tx_log.topics[1]),
+                to_address := bytes_to_address(context.tx_log.topics[2]),
+            ))
+        ):
             return DEFAULT_EVM_DECODING_OUTPUT
 
         # The ENS contract doesn't implement the `symbol` and `name` methods so we must hardcode them here  # noqa: E501
         symbol, name = ('ENS', 'Ethereum Name Service') if self.counterparty == CPT_ENS else (None, None)  # noqa: E501
-        to_address = bytes_to_address(context.tx_log.topics[2])
         token = get_or_create_evm_token(
             userdb=self.database,
             evm_address=context.tx_log.address,
@@ -83,16 +89,14 @@ class EnsCommonDecoder(EvmDecoderInterface, CustomizableDateMixin, ABC):
             name=name,
             collectible_id=str(collectible_id := int.from_bytes(context.tx_log.topics[3])),
             evm_inquirer=self.node_inquirer,
-            encounter=self.base.nft_encounter(
-                context.transaction, bytes_to_address(context.tx_log.topics[1]), to_address,
-            ),
+            encounter=self.base.nft_encounter(context.transaction, from_address, to_address),
         )
         transfer_event = self.base.decode_erc20_721_transfer(
             token=token,
             tx_log=context.tx_log,
             transaction=context.transaction,
         )
-        if transfer_event is None:  # Can happen if neither from/to is tracked
+        if transfer_event is None:
             return DEFAULT_EVM_DECODING_OUTPUT
 
         label_hash = f'0x{collectible_id:064x}'  # Transform the int token id to a 32 bytes hex label hash  # noqa: E501
