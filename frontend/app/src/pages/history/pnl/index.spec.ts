@@ -209,6 +209,11 @@ const RuiMenuStub = defineComponent({
 
 const PAGE_STUBS = {
   FiatDisplay: FiatDisplayStub,
+  PnlAccountingPresets: {
+    emits: ['applied'],
+    props: ['processing'],
+    template: '<button data-testid="pnl-apply-stub" :disabled="processing" @click="$emit(\'applied\')" />',
+  },
   PnlBreakdownSection: PnlBreakdownSectionStub,
   PnlCostBasisSection: true,
   PnlExportAction: PnlExportActionStub,
@@ -543,6 +548,17 @@ describe('history pnl report page', () => {
     set(loadedFilterRef, { fromTimestamp: 1672531200, toTimestamp: 1704067199 });
     await nextTick();
     expect(wrapper.get('[data-testid="pnl-unruled-toggle"]').attributes('aria-expanded')).toBe('false');
+  });
+
+  it('should process preset changes even without a loaded report and refresh if processing was deferred', async () => {
+    set(summaryRef, undefined);
+    const wrapper = mountPage();
+    await wrapper.get('[data-testid=pnl-apply-stub]').trigger('click');
+    expect(processNow).toHaveBeenCalledOnce();
+    expect(refresh).toHaveBeenCalledOnce();
+    set(processingStateRef, ProcessingState.RUNNING);
+    await nextTick();
+    expect(wrapper.get('[data-testid=pnl-apply-stub]').attributes('disabled')).toBeDefined();
   });
 
   it('should confirm in a popover before recalculating and disable recalculate while processing', async () => {

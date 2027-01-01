@@ -13,6 +13,7 @@ interface PnlReportActions {
   isStaleEmptyPeriod: ComputedRef<boolean>;
   isStaleInPeriod: ComputedRef<boolean>;
   loadedPeriodKey: ComputedRef<string>;
+  onPresetApplied: () => Promise<void>;
   onRuleSaved: () => Promise<void>;
   report: ReturnType<typeof usePnlReport>;
   reportPending: ComputedRef<boolean>;
@@ -80,13 +81,17 @@ export function usePnlReportActions(): PnlReportActions {
     }, ruleSaved, get(report.loadedFilter));
   }
 
-  /** Rule saves invalidate affected history. A deferred or failed start still needs a fresh stale marker. */
-  async function onRuleSaved(): Promise<void> {
-    startReview(true);
+  /** A deferred or failed start still needs a fresh stale marker. */
+  async function processChanges(): Promise<void> {
     if (!get(report.isProcessing))
       await report.processNow();
     if (!get(report.isProcessing))
       await report.refresh();
+  }
+
+  async function onRuleSaved(): Promise<void> {
+    startReview(true);
+    await processChanges();
   }
 
   async function confirmRecalculate(): Promise<void> {
@@ -102,6 +107,7 @@ export function usePnlReportActions(): PnlReportActions {
     isStaleEmptyPeriod,
     isStaleInPeriod,
     loadedPeriodKey,
+    onPresetApplied: processChanges,
     onRuleSaved,
     report,
     reportPending,

@@ -46,6 +46,7 @@ const {
   isStaleEmptyPeriod,
   isStaleInPeriod,
   loadedPeriodKey,
+  onPresetApplied,
   onRuleSaved,
   report,
   reportPending,
@@ -86,6 +87,7 @@ const {
         :filter="loadedFilter"
         :processing="isProcessing"
         :updating="isSnapshotUpdating"
+        @preset-applied="onPresetApplied()"
         @recalculate="confirmRecalculate()"
       />
     </template>

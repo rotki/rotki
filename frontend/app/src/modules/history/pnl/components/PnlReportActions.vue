@@ -3,6 +3,7 @@ import type { PnlReportSummary, PnlSummaryFilter } from '@/modules/history/pnl/t
 import { RuiButton, RuiIcon, RuiTooltip } from '@rotki/ui-library';
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
+import PnlAccountingPresets from '@/modules/history/pnl/components/PnlAccountingPresets.vue';
 import PnlExportAction from '@/modules/history/pnl/components/PnlExportAction.vue';
 import ConfirmPopover from '@/modules/shell/components/ConfirmPopover.vue';
 
@@ -15,7 +16,8 @@ const { filter, processing = false, summary, updating = false } = defineProps<{
 }>();
 
 const emit = defineEmits<{
-  recalculate: [];
+  'preset-applied': [];
+  'recalculate': [];
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
@@ -29,6 +31,11 @@ const recalculateQuestion = computed<InstanceType<typeof ConfirmPopover>['$props
 </script>
 
 <template>
+  <PnlAccountingPresets
+    :processing="processing"
+    @applied="emit('preset-applied')"
+  />
+
   <ConfirmPopover
     :question="recalculateQuestion"
     @confirm="emit('recalculate')"
