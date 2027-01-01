@@ -687,7 +687,7 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
         - A list of decoders to reload or None if no need
         """
         signature = str(transaction.signature)
-        log.debug(f'Starting decoding of solana transaction {signature}')
+        log.debug('Starting decoding of solana transaction %s', signature)
 
         if (tx_id := transaction.db_id) == -1:
             with self.database.conn.read_ctx() as read_cursor:
@@ -695,8 +695,9 @@ class SolanaTransactionDecoder(TransactionDecoder[SolanaTransaction, SolanaDecod
 
         if len(transaction.account_keys) == 0 or len(transaction.instructions) == 0:
             log.warning(
-                f'Solana transaction {signature} '
-                f'has empty instructions or accounts. Ignoring this transaction.',
+                'Solana transaction %s has empty instructions or accounts. '
+                'Ignoring this transaction.',
+                signature,
             )
             self._write_new_tx_events_to_the_db(
                 events=[],  # marks the tx as decoded and adds to the ignored action ids since there are no events.  # noqa: E501
