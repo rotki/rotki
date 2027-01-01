@@ -481,8 +481,8 @@ macro_rules! create_test_userdb {
 }
 
 #[cfg(test)]
-mod tests {
-    fn test_password() -> String {
+pub(crate) mod tests {
+    pub(crate) fn test_password() -> String {
         rusqlite::Connection::open_in_memory()
             .unwrap()
             .query_row("SELECT hex(randomblob(32))", [], |row| row.get(0))
