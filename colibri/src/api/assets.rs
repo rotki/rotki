@@ -4,7 +4,7 @@ use search::{is_hyperliquid_token_address, SearchResultEntry};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use axum::{extract::Json, extract::State, http::StatusCode, response::IntoResponse};
+use axum::{extract::Json, extract::State, http::StatusCode, response::IntoResponse, Extension};
 
 use serde::Serialize;
 use serde_json::Value as JsonValue;
@@ -18,6 +18,7 @@ use crate::api::AppState;
 use crate::blockchain::utils::{is_valid_solana_address, to_checksum_address};
 use crate::database::user_db::{NftData, ReceiptContextRequest};
 use crate::globaldb::{AssetMappings, CollectionInfo};
+use crate::session::RequestSession;
 use crate::spam_detection::{predict_spam, SpamPrediction, SpamRecord};
 use crate::types::{AssetType, ChainID};
 
@@ -33,8 +34,9 @@ enum AssetData {
 
 pub async fn get_assets_mappings(
     State(state): State<Arc<AppState>>,
+    Extension(session): Extension<RequestSession>,
     Json(payload): Json<AssetsIdentifier>,
-) -> impl IntoResponse {
+) -> Result<impl IntoResponse, StatusCode> {
     #[derive(Serialize)]
     struct Resp {
         assets: HashMap<String, AssetData>,
@@ -51,30 +53,30 @@ pub async fn get_assets_mappings(
         Ok(result) => result,
         Err(e) => {
             log::error!("{}", e);
-            return (
+            return Ok((
                 StatusCode::BAD_REQUEST,
                 Json(ApiResponse::<Resp> {
                     result: None,
                     message: "Failed to query identifiers from database".to_string(),
                 }),
-            );
+            ));
         }
     };
 
     // Query NFTs from user database
     let nft_mappings = {
-        let userdb = state.userdb.read().await;
+        let userdb = state.read_user_db(&session).await?;
         match userdb.get_nft_mappings(payload.identifiers).await {
             Ok(mappings) => mappings,
             Err(e) => {
                 log::error!("Failed to query NFT mappings: {}", e);
-                return (
+                return Ok((
                     StatusCode::BAD_REQUEST,
                     Json(ApiResponse::<Resp> {
                         result: None,
                         message: "Failed to query NFT mappings from database".to_string(),
                     }),
-                );
+                ));
             }
         }
     };
@@ -90,7 +92,7 @@ pub async fn get_assets_mappings(
             .map(|(k, v)| (k, AssetData::Nft(v))),
     );
 
-    (
+    Ok((
         StatusCode::OK,
         Json(ApiResponse::<Resp> {
             result: Some(Resp {
@@ -99,13 +101,14 @@ pub async fn get_assets_mappings(
             }),
             message: "".to_string(),
         }),
-    )
+    ))
 }
 
 pub async fn search_assets_levenshtein(
     State(state): State<Arc<AppState>>,
+    Extension(session): Extension<RequestSession>,
     Json(payload): Json<AssetsLevenshteinSearch>,
-) -> impl IntoResponse {
+) -> Result<impl IntoResponse, StatusCode> {
     let substring_search = payload
         .value
         .as_ref()
@@ -114,30 +117,30 @@ pub async fn search_assets_levenshtein(
         .as_ref()
         .is_some_and(|value| !value.is_empty());
     if !has_substring && payload.address.is_none() {
-        return (
+        return Ok((
             StatusCode::BAD_REQUEST,
             Json(ApiResponse::<Vec<SearchResultEntry>> {
                 result: None,
                 message: "Either value or address need to be provided".to_string(),
             }),
-        );
+        ));
     }
 
     let limit = payload.limit;
     if limit == 0 {
-        return (
+        return Ok((
             StatusCode::OK,
             Json(ApiResponse::<Vec<SearchResultEntry>> {
                 result: Some(Vec::new()),
                 message: "".to_string(),
             }),
-        );
+        ));
     }
 
     let (ignored_assets, treat_eth2_as_eth) = if payload.nft_handling == NftHandling::ShowOnly {
         (HashSet::new(), false)
     } else {
-        let userdb = state.userdb.read().await;
+        let userdb = state.read_user_db(&session).await?;
         (
             userdb.get_ignored_assets(false).await.unwrap_or_default(),
             userdb
@@ -150,9 +153,8 @@ pub async fn search_assets_levenshtein(
     let needle = substring_search.unwrap_or_default();
     let nfts = if payload.nft_handling != NftHandling::Exclude && has_substring {
         state
-            .userdb
-            .read()
-            .await
+            .read_user_db(&session)
+            .await?
             .search_nfts_for_levenshtein(needle.clone())
             .await
             .unwrap_or_default()
@@ -174,7 +176,7 @@ pub async fn search_assets_levenshtein(
         .await
         .map_err(|e| e.to_string())
         .and_then(|r| r.map_err(|e| e.to_string()));
-    match result {
+    Ok(match result {
         Ok(entries) => (
             StatusCode::OK,
             Json(ApiResponse {
@@ -192,7 +194,7 @@ pub async fn search_assets_levenshtein(
                 }),
             )
         }
-    }
+    })
 }
 
 /// Filter out absent, blank, or placeholder name/symbol text (such as the asset identifier,
@@ -219,6 +221,7 @@ fn usable_token_text(value: Option<String>, identifier: &str, address: &str) -> 
 /// show that no estimate is available.
 pub async fn get_spam_predictions(
     State(state): State<Arc<AppState>>,
+    Extension(session): Extension<RequestSession>,
     Json(payload): Json<SpamPredictionsRequest>,
 ) -> impl IntoResponse {
     let error = |message: String| {
@@ -244,8 +247,10 @@ pub async fn get_spam_predictions(
         return error("Field cannot be an empty string".to_string());
     }
 
-    if state.userdb.read().await.client.is_none() {
-        return error("DB not unlocked".to_string());
+    match state.read_user_db(&session).await {
+        Err(status) => return status.into_response(),
+        Ok(db) if db.client.is_none() => return error("DB not unlocked".to_string()),
+        Ok(_) => {}
     }
 
     let mut identifiers: Vec<String> = payload
@@ -277,13 +282,11 @@ pub async fn get_spam_predictions(
         })
         .collect();
     // One DB-worker round trip, so an unlock or logout waits for at most one batch query.
-    let mut contexts = match state
-        .userdb
-        .read()
-        .await
-        .gather_receipt_contexts(requests)
-        .await
-    {
+    let contexts = match state.read_user_db(&session).await {
+        Ok(db) => db.gather_receipt_contexts(requests).await,
+        Err(status) => return status.into_response(),
+    };
+    let mut contexts = match contexts {
         Ok(contexts) => contexts,
         Err(e) => {
             log::error!("Failed to gather spam receipt contexts: {e}");
@@ -388,6 +391,7 @@ const ALLOWED_ORDER_BY_ATTRIBUTES: &[&str] = &[
 
 pub async fn query_all_assets(
     State(state): State<Arc<AppState>>,
+    Extension(session): Extension<RequestSession>,
     Json(payload): Json<AssetsAllRequest>,
 ) -> impl IntoResponse {
     match (&payload.order_by_attributes, &payload.ascending) {
@@ -463,7 +467,10 @@ pub async fn query_all_assets(
         if payload.ignored_assets_handling == IgnoredAssetsHandling::None {
             HashSet::new()
         } else {
-            let userdb = state.userdb.read().await;
+            let userdb = match state.read_user_db(&session).await {
+                Ok(db) => db,
+                Err(status) => return status.into_response(),
+            };
             match userdb.get_ignored_assets(false).await {
                 Ok(set) => set,
                 Err(err) => {
@@ -561,13 +568,68 @@ mod tests {
         (state, vec![globaldb_dir, userdb_dir, data_dir])
     }
 
+    #[tokio::test]
+    async fn asset_routes_refuse_a_different_profiles_open_database() {
+        use crate::session::{
+            require_session,
+            tests::{post_session, temp_session_db},
+        };
+        use axum::{body::Body, middleware, routing::post, Router};
+        use tower::ServiceExt;
+
+        let (state, _dirs) = create_test_state().await;
+        let (db, _dir) = temp_session_db(&["sid"]);
+        let (gate, request) = post_session(db);
+        let router = Router::new()
+            .route("/assets/mappings", post(get_assets_mappings))
+            .route(
+                "/assets/search/levenshtein",
+                post(search_assets_levenshtein),
+            )
+            .route("/assets/spam/predict", post(get_spam_predictions))
+            .route("/assets/all", post(query_all_assets))
+            .layer(middleware::from_fn_with_state(gate, require_session))
+            .with_state(state.clone());
+        for (path, body) in [
+            ("/assets/mappings", r#"{"identifiers":["ETH"]}"#),
+            ("/assets/search/levenshtein", r#"{"value":"eth","limit":1}"#),
+            (
+                "/assets/search/levenshtein",
+                r#"{"value":"eth","limit":1,"nft_handling":"show_only"}"#,
+            ),
+            (
+                "/assets/spam/predict",
+                r#"{"tokens":[{"identifier":"ETH"}]}"#,
+            ),
+            (
+                "/assets/all",
+                r#"{"ignored_assets_handling":"exclude","limit":1}"#,
+            ),
+        ] {
+            for (owner, expected) in [
+                ("previous", StatusCode::UNAUTHORIZED),
+                ("user0", StatusCode::OK),
+            ] {
+                state.userdb.write().await.username = Some(owner.to_string());
+                let mut req = request(Body::from(body));
+                *req.uri_mut() = path.parse().unwrap();
+                let response = router.clone().oneshot(req).await.unwrap();
+                assert_eq!(response.status(), expected, "{owner} {path} {body}");
+            }
+        }
+    }
+
     async fn call_search(
         state: Arc<AppState>,
         payload: AssetsLevenshteinSearch,
     ) -> (StatusCode, JsonValue) {
-        let response = search_assets_levenshtein(State(state), Json(payload))
-            .await
-            .into_response();
+        let response = search_assets_levenshtein(
+            State(state),
+            Extension(RequestSession::DISABLED),
+            Json(payload),
+        )
+        .await
+        .into_response();
         let status = response.status();
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         (status, serde_json::from_slice(&bytes).unwrap())
@@ -1142,9 +1204,13 @@ mod tests {
                 })
                 .collect(),
         };
-        let response = get_spam_predictions(State(state), Json(payload))
-            .await
-            .into_response();
+        let response = get_spam_predictions(
+            State(state),
+            Extension(RequestSession::DISABLED),
+            Json(payload),
+        )
+        .await
+        .into_response();
         let status = response.status();
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         (status, serde_json::from_slice(&bytes).unwrap())
@@ -1405,9 +1471,13 @@ mod tests {
         state: Arc<AppState>,
         payload: AssetsAllRequest,
     ) -> (StatusCode, JsonValue) {
-        let response = query_all_assets(State(state), Json(payload))
-            .await
-            .into_response();
+        let response = query_all_assets(
+            State(state),
+            Extension(RequestSession::DISABLED),
+            Json(payload),
+        )
+        .await
+        .into_response();
         let status = response.status();
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         (status, serde_json::from_slice(&bytes).unwrap())

@@ -123,12 +123,19 @@ impl SessionStore {
             }
         }
 
-        let version = inner
-            .conn
-            .as_ref()
-            .expect("conn set above")
-            .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
-            .unwrap_or(inner.last_data_version);
+        let version = match inner.conn.as_ref().expect("conn set above").query_row(
+            "PRAGMA data_version",
+            [],
+            |row| row.get::<_, i64>(0),
+        ) {
+            Ok(version) => version,
+            Err(error) => {
+                log::error!("Failed to check session database version: {error}");
+                inner.cache.clear();
+                inner.order.clear();
+                return false;
+            }
+        };
         if version != inner.last_data_version {
             inner.last_data_version = version;
             inner.cache.clear();
@@ -166,8 +173,19 @@ impl SessionStore {
 
 /// State for the enabled cookie gate: the signing key plus the session.db reader.
 pub struct SessionGate {
-    pub key: Arc<str>,
-    pub store: SessionStore,
+    key: Arc<str>,
+    store: SessionStore,
+    now: Box<dyn Fn() -> u64 + Send + Sync>,
+}
+
+impl SessionGate {
+    pub fn new(key: Arc<str>, db_path: PathBuf) -> Self {
+        Self {
+            key,
+            store: SessionStore::new(db_path),
+            now: Box::new(unix_now),
+        }
+    }
 }
 
 /// First value of `name` in the `Cookie` header, if present.
@@ -190,6 +208,72 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Installed by the gate even when cookie authentication is disabled. A missing
+/// middleware layer must never silently select the unauthenticated path.
+#[derive(Clone)]
+pub struct RequestSession(Option<Arc<AuthenticatedSession>>);
+
+struct AuthenticatedSession {
+    gate: Arc<SessionGate>,
+    claims: Claims,
+}
+
+impl RequestSession {
+    pub const DISABLED: Self = Self(None);
+
+    pub fn owns(&self, username: Option<&str>) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|session| Some(session.claims.user.as_str()) == username)
+    }
+
+    pub async fn check(&self) -> Result<(), SessionRejection> {
+        let Some(session) = &self.0 else {
+            return Ok(());
+        };
+        // SQLite can wait for a lock. Keep that wait off the async runtime and
+        // sample the clock after the lookup, including on requests without a body.
+        let lookup = session.clone();
+        let active = tokio::task::spawn_blocking(move || {
+            lookup
+                .gate
+                .store
+                .is_active(&lookup.claims.user, &lookup.claims.sid)
+        })
+        .await
+        .map_err(|error| {
+            log::error!("Session lookup failed: {error}");
+            SessionRejection::Inactive
+        })?;
+        if !active {
+            return Err(SessionRejection::Inactive);
+        }
+        if (session.gate.now)() >= session.claims.exp {
+            return Err(SessionRejection::Expired);
+        }
+        Ok(())
+    }
+}
+
+pub enum SessionRejection {
+    Inactive,
+    Expired,
+}
+
+impl IntoResponse for SessionRejection {
+    fn into_response(self) -> Response {
+        let mut response = StatusCode::UNAUTHORIZED.into_response();
+        if matches!(self, Self::Expired) {
+            // Core can refresh the cookie with the same SID while a request runs.
+            response.headers_mut().insert(
+                "x-rotki-session-expired",
+                header::HeaderValue::from_static("1"),
+            );
+        }
+        response
+    }
+}
+
 /// Reject the request with 401 unless it carries a valid `rotki_session` cookie whose
 /// `sid` is still one of core's active sessions (hard revocation via session.db). A
 /// `None` gate disables the check (Electron/dev). Gates the whole stateful group: the
@@ -199,19 +283,16 @@ pub async fn require_session(
     State(gate): State<Option<Arc<SessionGate>>>,
     mut req: Request,
     next: Next,
-) -> Response {
+) -> Result<Response, SessionRejection> {
     let Some(gate) = gate else {
-        return next.run(req).await;
+        req.extensions_mut().insert(RequestSession::DISABLED);
+        return Ok(next.run(req).await);
     };
-    let Some(claims) = cookie_value(req.headers(), SESSION_COOKIE_NAME)
-        .and_then(|token| validated_claims(gate.key.as_bytes(), token, unix_now()))
-        .filter(|claims| gate.store.is_active(&claims.user, &claims.sid))
-    else {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
-
-    let still_active =
-        || unix_now() < claims.exp && gate.store.is_active(&claims.user, &claims.sid);
+    let claims = cookie_value(req.headers(), SESSION_COOKIE_NAME)
+        .and_then(|token| validated_claims(gate.key.as_bytes(), token, (gate.now)()))
+        .ok_or(SessionRejection::Inactive)?;
+    let session = RequestSession(Some(Arc::new(AuthenticatedSession { gate, claims })));
+    session.check().await?;
 
     // Starling streams the body. A logout or login can revoke the cookie while
     // we wait for it. Use axum's bounded extractor before dispatching to a handler.
@@ -220,29 +301,27 @@ pub async fn require_session(
         body.extensions_mut().clone_from(req.extensions());
         let bytes = match Bytes::from_request(body, &()).await {
             Ok(bytes) => bytes,
-            Err(err) => return err.into_response(),
+            Err(err) => return Ok(err.into_response()),
         };
-        if !still_active() {
-            return StatusCode::UNAUTHORIZED.into_response();
-        }
+        session.check().await?;
         *req.body_mut() = Body::from(bytes);
     }
     // A handler can also await other work before reading the unlocked user DB.
+    req.extensions_mut().insert(session.clone());
     let response = next.run(req).await;
-    if !still_active() {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    response
+    session.check().await?;
+    Ok(response)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::{
         extract::DefaultBodyLimit, http::Request as HttpRequest, middleware, routing::get, Json,
         Router,
     };
     use futures_util::stream;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use tower::ServiceExt; // for `oneshot`
 
     // Token minted by core's Python `mint_session_token(b'cross-language-test-key',
@@ -282,7 +361,7 @@ mod tests {
     ///
     /// The returned `TempDir` deletes the database when dropped, so keep it alive
     /// for as long as the path is used.
-    fn temp_session_db(sids: &[&str]) -> (PathBuf, tempfile::TempDir) {
+    pub(crate) fn temp_session_db(sids: &[&str]) -> (PathBuf, tempfile::TempDir) {
         let tmp_dir = tempfile::tempdir().expect("Failed to create temp folder for session db");
         let path = tmp_dir.path().join("session.db");
         let conn = Connection::open(&path).unwrap();
@@ -302,10 +381,18 @@ mod tests {
     }
 
     fn gate(key: &str, db_path: PathBuf) -> Option<Arc<SessionGate>> {
-        Some(Arc::new(SessionGate {
-            key: Arc::from(key),
-            store: SessionStore::new(db_path),
-        }))
+        Some(Arc::new(SessionGate::new(Arc::from(key), db_path)))
+    }
+
+    pub(crate) fn active_session(db: PathBuf) -> RequestSession {
+        RequestSession(Some(Arc::new(AuthenticatedSession {
+            gate: post_session(db).0.unwrap(),
+            claims: Claims {
+                user: "user0".to_string(),
+                sid: "sid".to_string(),
+                exp: unix_now() + 3600,
+            },
+        })))
     }
 
     fn app(gate: Option<Arc<SessionGate>>) -> Router {
@@ -320,7 +407,9 @@ mod tests {
             .layer(middleware::from_fn_with_state(gate, require_session))
     }
 
-    fn post_session(db: PathBuf) -> (Option<Arc<SessionGate>>, impl Fn(Body) -> Request) {
+    pub(crate) fn post_session(
+        db: PathBuf,
+    ) -> (Option<Arc<SessionGate>>, impl Fn(Body) -> Request) {
         let key: String = Connection::open(&db)
             .unwrap()
             .query_row("SELECT hex(randomblob(32))", [], |row| row.get(0))
@@ -354,6 +443,7 @@ mod tests {
             let (gate, post) = post_session(db);
             let response = app(gate).oneshot(post(body)).await.unwrap();
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{change}");
+            assert!(!response.headers().contains_key("x-rotki-session-expired"));
         }
     }
 
@@ -379,13 +469,105 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn preserves_json_and_body_limit_for_active_session() {
+    async fn bounds_the_body_before_a_handler_that_does_not_extract_json() {
         let (db, _dir) = temp_session_db(&["sid"]);
         let (gate, post) = post_session(db);
-        let router = app(gate).layer(DefaultBodyLimit::max(4));
+        let router = Router::new()
+            .route(
+                "/protected",
+                axum::routing::post(|| async { StatusCode::NO_CONTENT }),
+            )
+            .layer(middleware::from_fn_with_state(gate, require_session))
+            .layer(DefaultBodyLimit::max(4));
+        for (body, expected) in [
+            ("1234", StatusCode::NO_CONTENT),
+            ("12345", StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(post(Body::from(body)))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+    }
+
+    fn test_clock(gate: &mut Option<Arc<SessionGate>>) -> Arc<AtomicU64> {
+        let clock = Arc::new(AtomicU64::new(unix_now()));
+        let read = clock.clone();
+        Arc::get_mut(gate.as_mut().unwrap()).unwrap().now =
+            Box::new(move || read.load(Ordering::SeqCst));
+        clock
+    }
+
+    #[tokio::test]
+    async fn expiry_during_upload_prevents_dispatch() {
+        let (db, _dir) = temp_session_db(&["sid"]);
+        let (mut gate, post) = post_session(db);
+        let clock = test_clock(&mut gate);
+        let body = Body::from_stream(stream::once(async move {
+            clock.store(u64::MAX, Ordering::SeqCst);
+            Ok::<_, std::convert::Infallible>(r#""expired""#)
+        }));
+        let response = app(gate).oneshot(post(body)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers()["x-rotki-session-expired"], "1");
+    }
+
+    #[tokio::test]
+    async fn expiry_during_handler_discards_the_response() {
+        let (db, _dir) = temp_session_db(&["sid"]);
+        let (mut gate, post) = post_session(db);
+        let clock = test_clock(&mut gate);
+        let router = Router::new()
+            .route(
+                "/protected",
+                axum::routing::post(move || async move {
+                    clock.store(u64::MAX, Ordering::SeqCst);
+                    "private"
+                }),
+            )
+            .layer(middleware::from_fn_with_state(gate, require_session));
+        let response = router.oneshot(post(Body::empty())).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers()["x-rotki-session-expired"], "1");
+        assert!(axum::body::to_bytes(response.into_body(), 100)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn version_read_failure_invalidates_a_warm_cache() {
+        let (db, _dir) = temp_session_db(&["sid"]);
+        let writer = Connection::open(&db).unwrap();
+        // Rollback journal mode lets a writer deterministically block a reader.
+        writer.execute_batch("PRAGMA journal_mode=DELETE").unwrap();
+        let store = SessionStore::new(db);
+        assert!(store.is_active("user0", "sid"));
+        store
+            .inner
+            .lock()
+            .unwrap()
+            .conn
+            .as_ref()
+            .unwrap()
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        assert!(!store.is_active("user0", "sid"));
+        assert!(store.inner.lock().unwrap().cache.is_empty());
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert!(store.is_active("user0", "sid"));
+    }
+
+    #[tokio::test]
+    async fn preserves_json_for_active_session() {
+        let (db, _dir) = temp_session_db(&["sid"]);
+        let (gate, post) = post_session(db);
+        let router = app(gate);
         for (body, expected) in [
             (r#""ok""#, StatusCode::NO_CONTENT),
-            (r#""long""#, StatusCode::PAYLOAD_TOO_LARGE),
             ("\"ok", StatusCode::BAD_REQUEST),
         ] {
             let response = router

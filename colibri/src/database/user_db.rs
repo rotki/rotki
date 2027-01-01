@@ -26,6 +26,7 @@ pub struct NftSearchData {
 
 #[derive(Clone)]
 pub struct DBHandler {
+    pub username: Option<String>,
     pub client: Option<Arc<Client>>,
 }
 
@@ -188,7 +189,10 @@ fn gather_receipt_context_sync(
 /// from the rotki python backend
 impl DBHandler {
     pub fn new() -> Self {
-        Self { client: None }
+        Self {
+            client: None,
+            username: None,
+        }
     }
 
     // unlock database by creating the connection and setting the sqlcipher key
