@@ -42,10 +42,11 @@ from rotkehlchen.accounting.cost_basis.swap_lookahead import (
 from rotkehlchen.api.rest import RestAPI
 from rotkehlchen.api.services.assets import AssetsService
 from rotkehlchen.api.websockets.typedefs import WSMessageType
-from rotkehlchen.assets.asset import Asset, CryptoAsset
+from rotkehlchen.assets.asset import Asset, CryptoAsset, EvmToken
 from rotkehlchen.assets.resolver import AssetResolver
+from rotkehlchen.assets.spam_assets import update_spam_assets
 from rotkehlchen.assets.types import AssetType
-from rotkehlchen.assets.utils import get_or_create_evm_token
+from rotkehlchen.assets.utils import get_or_create_evm_token, get_or_create_solana_token
 from rotkehlchen.chain.accounts import BlockchainAccountData
 from rotkehlchen.chain.decoding.constants import CPT_GAS
 from rotkehlchen.chain.ethereum.constants import SHAPPELA_TIMESTAMP
@@ -108,6 +109,7 @@ from rotkehlchen.errors.price import NoPriceForGivenTimestamp, PriceQueryUnsuppo
 from rotkehlchen.externalapis.hyperliquid import HyperliquidAPI
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import MANUAL_PRICE_CHANGES_RETENTION_MS, GlobalDBHandler
+from rotkehlchen.globaldb.utils import set_token_spam_protocol
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
 from rotkehlchen.history.data_issues.diagnostics import get_accounting_health, trace_bucket
 from rotkehlchen.history.data_issues.manager import DataIssuesManager
@@ -158,7 +160,12 @@ from rotkehlchen.tests.utils.cost_basis_report import (
     run_cost_basis,
 )
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
-from rotkehlchen.tests.utils.factories import make_ethereum_transaction, make_evm_tx_hash
+from rotkehlchen.tests.utils.factories import (
+    make_ethereum_transaction,
+    make_evm_address,
+    make_evm_tx_hash,
+    make_solana_address,
+)
 from rotkehlchen.tests.utils.hyperliquid import query_history_events
 from rotkehlchen.types import (
     ApiKey,
@@ -3474,6 +3481,127 @@ def test_ignored_actions_excluded_and_invalidated_on_toggle(
         (int(lot2), None),
         (int(spend), '3000'),
     ]
+
+
+@pytest.fixture(name='spam_candidate')
+def fixture_spam_candidate(database: DBHandler) -> EvmToken:
+    """An ordinary token with no price that is flagged after its events have been saved."""
+    return get_or_create_evm_token(
+        userdb=database, chain_id=ChainID.ETHEREUM, evm_address=make_evm_address(),
+        name='Example', symbol='TEST', decimals=18,
+    )
+
+
+@pytest.mark.parametrize('path', ['cost_basis', 'balances', 'restore'])
+def test_spam_accounting_sync(
+        database: DBHandler,
+        spam_candidate: EvmToken,
+        queried_prices: list[tuple[str, Timestamp]],
+        path: str,
+) -> None:
+    """Global spam flags must reach the profile before either pass, including after a restore."""
+    solana_token = get_or_create_solana_token(
+        userdb=database, address=make_solana_address(), token_kind=TokenKind.SPL_TOKEN,
+        name='Example', symbol='TEST', decimals=6,
+    )
+    events = _init_cost_basis_db(database)
+    with database.user_write() as cursor:
+        _add_evm_event(
+            cursor, events, at=1, event_type=HistoryEventType.SPEND, asset=spam_candidate,
+        )
+        _add_evm_event(
+            cursor, events, at=2, event_type=HistoryEventType.DEPOSIT,
+            event_subtype=HistoryEventSubType.BRIDGE, asset=spam_candidate,
+        )
+        _add_evm_event(cursor, events, at=3, event_type=HistoryEventType.RECEIVE)
+
+    database.sync_spam_assets()  # warm the cache before the global classification changes
+    with GlobalDBHandler().conn.write_ctx() as cursor:
+        for asset in (spam_candidate, solana_token):
+            set_token_spam_protocol(write_cursor=cursor, token=asset, is_spam=True)
+
+    if path == 'restore':
+        _check_cost_basis_on_login_or_restore(database, via_backup=True)
+    elif path == 'balances':
+        assert process_historical_balances(database, database.msg_aggregator)
+    else:
+        assert process_cost_basis(database, database.msg_aggregator)
+        assert _rows(database, 'asset') == [(A_ETH.identifier,)]
+        assert queried_prices == [(A_ETH.identifier, _ts(3))]
+
+    with database.conn.read_ctx() as cursor:
+        assert {
+            spam_candidate.identifier, solana_token.identifier,
+        } <= database.get_ignored_asset_ids(cursor)
+        assert cursor.execute(
+            'SELECT COUNT(*) FROM history_events WHERE asset=? AND ignored=1',
+            (spam_candidate.identifier,),
+        ).fetchone() == (2,)
+    assert DataIssuesManager(database).list_issues() == []
+
+
+def test_spam_list_update_clears_accounting(
+        database: DBHandler,
+        spam_candidate: EvmToken,
+        queried_prices: list[tuple[str, Timestamp]],
+) -> None:
+    """Updating a known token must remove both warnings and invalidate already processed lots."""
+    manager = DataIssuesManager(database)
+    _process(database=database, method=CostBasisMethod.FIFO, events=[
+        _event(at=1, amount='1', event_type=HistoryEventType.SPEND, asset=spam_candidate),
+    ])
+    assert {issue.kind for issue in manager.list_issues()} == {
+        IssueKind.MISSING_PRICE, IssueKind.MISSING_COST_BASIS,
+    }
+    assert _rows(database, 'asset') == [(spam_candidate.identifier,)]
+    with patch.object(database.msg_aggregator, 'add_message') as notify:
+        assert update_spam_assets(database, [{'address': spam_candidate.evm_address}]) == 1
+        assert manager.list_issues() == []
+        assert update_spam_assets(database, [{'address': spam_candidate.evm_address}]) == 0
+        notify.assert_called_once_with(
+            message_type=WSMessageType.DATA_ISSUES_REMOVED,
+            data={'assets': [spam_candidate.identifier]},
+        )
+
+    queried_prices.clear()
+    assert process_cost_basis(database, database.msg_aggregator)
+    assert queried_prices == []
+    assert _rows(database) == []
+    assert manager.list_issues() == []
+
+
+@pytest.mark.usefixtures('queried_prices')
+@pytest.mark.parametrize('balances', [False, True])
+def test_spam_marked_during_accounting(
+        database: DBHandler,
+        spam_candidate: EvmToken,
+        balances: bool,
+) -> None:
+    """A pass cannot republish pending issues after ignoring the asset cleared its issues."""
+    events = _init_cost_basis_db(database)
+    with database.user_write() as cursor:
+        _add_evm_event(
+            cursor, events, at=1, event_type=HistoryEventType.SPEND, asset=spam_candidate,
+        )
+
+    write = DataIssuesManager.write_issue
+
+    def ignore_before_write(manager: DataIssuesManager, *args: Any, **kwargs: Any) -> int:
+        with database.user_write() as cursor:
+            database.add_to_ignored_assets(cursor, spam_candidate)
+        return write(manager, *args, **kwargs)
+
+    with patch.object(
+        DataIssuesManager, 'write_issue', autospec=True, side_effect=ignore_before_write,
+    ) as writer:
+        if balances:
+            assert process_historical_balances(database, database.msg_aggregator) is False
+            assert process_historical_balances(database, database.msg_aggregator)
+        else:
+            assert process_cost_basis(database, database.msg_aggregator)
+        assert writer.call_count == 1
+    assert DataIssuesManager(database).list_issues() == []
+    assert _rows(database) == []
 
 
 def test_ignored_assets_invalidate_cost_basis_and_swap_pairing(
@@ -14709,8 +14837,6 @@ def test_lp_pre_checkpoint_exit_and_mismatched_owner_adjustment(database: DBHand
 def test_lp_user_pool_ordinary_share_transfers_and_decoded_burn(database: DBHandler) -> None:
     """Ordinary NONE share transfers on a user pool must not emit INCOMPLETE_SWAP,
     while explicitly decoded burns without payouts still do."""
-    from rotkehlchen.tests.utils.factories import make_evm_address
-
     pool = A_DAI.resolve_to_evm_token().evm_address
     other_wallet = make_evm_address()
     DBLiquidityPools(database).add_pool(ChainID.ETHEREUM, pool)
@@ -14747,7 +14873,6 @@ def test_lp_user_pool_ordinary_share_transfers_and_decoded_burn(database: DBHand
 def test_lp_user_pool_separate_share_contract_cost_basis(database: DBHandler) -> None:
     """A user-marked pool with a separate share token contract groups joins and exits."""
     from rotkehlchen.chain.evm.constants import ZERO_ADDRESS
-    from rotkehlchen.tests.utils.factories import make_evm_address
 
     pool = make_evm_address()
     share_address = A_USDC.resolve_to_evm_token().evm_address

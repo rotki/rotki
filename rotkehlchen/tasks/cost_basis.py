@@ -196,7 +196,7 @@ from rotkehlchen.exchanges.constants import ALL_SUPPORTED_EXCHANGES
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
 from rotkehlchen.history.data_issues.manager import (
-    CostBasisMethodChanged,
+    AccountingInputsChanged,
     DataIssuesManager,
     EventIssueKey,
     event_issue_key,
@@ -5289,6 +5289,7 @@ def _detect_incomplete_swaps(
 
 def _detect_unmatched_exchange_transfer_issues(
         database: DBHandler,
+        issues_manager: DataIssuesManager,
         ignored_asset_ids: set[str],
         ignored_action_ids: set[str],
         asset_movement_time_range: int,
@@ -5306,7 +5307,6 @@ def _detect_unmatched_exchange_transfer_issues(
         database=database,
         from_ts=TimestampMS((due_from - longest_window) * 1000 - 999) if due_from else None,
     )
-    issues_manager = DataIssuesManager(database=database)
     now = ts_now()
     next_check: Timestamp | None = None
     unmatched_keys: set[EventIssueKey] = set()
@@ -5390,6 +5390,7 @@ def _detect_unmatched_exchange_transfer_issues(
 
 def _check_due_transfers(database: DBHandler) -> bool:
     """An otherwise current cost ledger may still have transfers awaiting a match."""
+    issues_manager = DataIssuesManager(database, track_accounting=True)
     with database.conn.read_ctx() as cursor:
         due_from = database.get_static_cache(
             cursor, DBCacheStatic.NEXT_UNMATCHED_TRANSFER_CHECK_TS,
@@ -5404,6 +5405,7 @@ def _check_due_transfers(database: DBHandler) -> bool:
     try:
         _detect_unmatched_exchange_transfer_issues(
             database=database,
+            issues_manager=issues_manager,
             ignored_asset_ids=ignored_asset_ids,
             ignored_action_ids=ignored_action_ids,
             asset_movement_time_range=window,
@@ -5671,6 +5673,7 @@ def process_cost_basis(
     failure. The stale marker is kept so the next pass redoes the affected range. The
     ``skip_if_running`` decorator returns None instead when another pass is running.
     """
+    database.sync_spam_assets()
     with database.conn.read_ctx() as cursor:
         streams = has_stream_history(cursor)
     if streams:
@@ -5679,17 +5682,17 @@ def process_cost_basis(
     DBHistoryEvents(database).apply_manual_price_changes()
     standalone: dict[str, TimestampMS] = {}
     changed_sale = None
-    retried_method = False
+    retried_inputs = False
     replay: _UnpricedJoins | None = None
     while True:
         try:
             result = _process_cost_basis(
                 database, msg_aggregator, standalone, on_checkpoint_restored, replay, changed_sale,
             )
-        except CostBasisMethodChanged:
-            if retried_method:
+        except AccountingInputsChanged:
+            if retried_inputs:
                 return False
-            retried_method = True
+            retried_inputs = True
             replay = None
             changed_sale = None
             standalone.clear()
@@ -5761,7 +5764,7 @@ def _process_cost_basis(
             return False
         revision = refreshed.processed_revision
 
-    issues_manager = DataIssuesManager(database, track_cost_basis=True)
+    issues_manager = DataIssuesManager(database, track_accounting=True)
     with database.conn.read_ctx() as cursor:
         if lp_profit_revision(cursor) != revision:
             return False
@@ -6518,7 +6521,7 @@ def _process_cost_basis(
             ):
                 processed_ts: TimestampMS | None = None
                 with database.user_write() as write_cursor:
-                    issues_manager.check_cost_basis_method()
+                    issues_manager.check_accounting_revision()
                     _write_rows(
                         write_cursor=write_cursor,
                         rows=cost_basis_pass.rows,
@@ -6575,7 +6578,7 @@ def _process_cost_basis(
             max_seen_ts = max(max_seen_ts, apply_forks(cost_basis_pass, ASSET_FORKS[-1].timestamp))
 
         with database.user_write() as write_cursor:  # also when empty, to drop the replaced rows
-            issues_manager.check_cost_basis_method()
+            issues_manager.check_accounting_revision()
             _write_rows(
                 write_cursor=write_cursor,
                 rows=cost_basis_pass.rows,
@@ -6613,6 +6616,7 @@ def _process_cost_basis(
             )
             _detect_unmatched_exchange_transfer_issues(
                 database=database,
+                issues_manager=issues_manager,
                 ignored_asset_ids=ignored_asset_ids,
                 ignored_action_ids=ignored_action_ids,
                 asset_movement_time_range=settings.asset_movement_time_range,
@@ -6630,7 +6634,7 @@ def _process_cost_basis(
     except StaleHistoryError as e:
         _abort_stale_pass(database, from_ts)
         record_failure = False
-        if isinstance(e, CostBasisMethodChanged):
+        if isinstance(e, AccountingInputsChanged):
             raise
         return False
     except TaskCancelledError:

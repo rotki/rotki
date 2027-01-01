@@ -5,7 +5,7 @@ import regex
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.api.websockets.typedefs import WSMessageType
-from rotkehlchen.assets.asset import Asset, EvmToken
+from rotkehlchen.assets.asset import EvmToken
 from rotkehlchen.constants.resolver import (
     evm_address_to_identifier,
     identifier_to_evm_address,
@@ -153,18 +153,9 @@ def is_spam_contract(
     return True if all_spam == 1 else None
 
 
-def _save_or_update_spam_assets(
-        db: DBHandler,
-        assets_info: list[dict[str, Any]],
-) -> set[Asset]:
-    """
-    Generate a set of assets that can be ignored using the list of spam
-    assets assets_info.
-
-    This function doesn't make any external query.
-    """
-    tokens_to_ignore = set()
-    # Try to add custom list
+def update_spam_assets(db: DBHandler, assets_info: list[dict[str, Any]]) -> int:
+    """Apply a spam list batch and return how many tokens were newly ignored."""
+    tokens_to_ignore: set[str] = set()
     for info in assets_info:
         chain_name = info.get('chain')  # use name since in the future we may have non-EVM chains
         try:
@@ -187,39 +178,25 @@ def _save_or_update_spam_assets(
             evm_token.check_existence()
         except UnknownAsset:  # token does not exist
             GlobalDBHandler.add_asset(evm_token)
-            # add the asset to the asset table in the user's db
-            with db.user_write() as cursor:
-                db.add_asset_identifiers(cursor, [evm_token.identifier])
         else:  # token exists, make sure it has spam protocol set
             db_evm_token = EvmToken(evm_token.identifier)
             if db_evm_token.protocol != SPAM_PROTOCOL:
                 GlobalDBHandler.edit_evm_token(entry=evm_token)
-        # save the asset instead of the EvmToken as we don't need all the extra information later
-        tokens_to_ignore.add(Asset(evm_token.identifier))
+        tokens_to_ignore.add(evm_token.identifier)
 
-    return tokens_to_ignore
-
-
-def update_spam_assets(db: DBHandler, assets_info: list[dict[str, Any]]) -> int:
-    """
-    Update the list of ignored assets using query_token_spam_list and avoiding
-    the addition of duplicates. It returns the amount of assets that were added
-    to the ignore list
-    """
-    spam_tokens = _save_or_update_spam_assets(db=db, assets_info=assets_info)
-    # order matters here. Make sure ignored_assets are queried after spam tokens creation
-    # since it's possible for a token to exist in ignored assets but not global DB.
-    # and in that case query_token_spam_list add it to the global DB
-    with db.conn.read_ctx() as cursor:
-        ignored_asset_ids = db.get_ignored_asset_ids(cursor)
+    if len(tokens_to_ignore) == 0:
+        return 0
 
     with db.user_write() as write_cursor:
-        write_cursor.executemany(
-            'INSERT OR IGNORE INTO multisettings(name, value) VALUES(?, ?)',
-            [('ignored_asset', x.identifier) for x in spam_tokens if x.identifier not in ignored_asset_ids],  # noqa: E501
+        db.add_asset_identifiers(write_cursor, identifiers := list(tokens_to_ignore))
+        added = len(tokens_to_ignore - db.get_ignored_asset_ids(write_cursor))
+        deleted = db.ignore_multiple_assets(write_cursor, assets=identifiers)
+
+    if deleted > 0:
+        db.msg_aggregator.add_message(
+            message_type=WSMessageType.DATA_ISSUES_REMOVED, data={'assets': identifiers},
         )
-        db.invalidate_ignored_assets_cache()
-        return write_cursor.rowcount
+    return added
 
 
 def _get_dangerous_token_collection_members(

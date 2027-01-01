@@ -990,7 +990,7 @@ def _query_rebasing_balance(
 
 
 def _write_rebasing_issue(
-        database: DBHandler,
+        issues_manager: DataIssuesManager,
         active_rebasing_keys: set[EventIssueKey],
         event: HistoryBaseEntry,
         bucket: Bucket,
@@ -1000,7 +1000,6 @@ def _write_rebasing_issue(
     """Persist why a rebasing balance could not be verified."""
     assert event.identifier is not None, 'Processed history events should have identifiers'
     active_rebasing_keys.add((*_bucket_key(bucket), event.identifier))
-    issues_manager = DataIssuesManager(database)
     issue_id, issue_state = issues_manager.write_issue_with_state(
         kind=IssueKind.REBASING_TOKEN,
         location=bucket.location,
@@ -1046,6 +1045,8 @@ def process_historical_balances(
     pass, disables `notify_completion` and sends the completion message itself.
     """
     log.debug(f'Starting historical balance processing from_ts={from_ts}')
+    database.sync_spam_assets()
+    issues_manager = DataIssuesManager(database, track_accounting=True)
     with database.user_write() as write_cursor:
         if has_stream_history(write_cursor):
             reconcile_streams(database, write_cursor)
@@ -1283,6 +1284,7 @@ def process_historical_balances(
             if directions:
                 _apply_to_buckets(
                     database=database,
+                    issues_manager=issues_manager,
                     event=event,
                     bucket_balances=bucket_balances,
                     chains_aggregator=chains_aggregator,
@@ -1338,7 +1340,6 @@ def process_historical_balances(
         ):
             return False
 
-        issues_manager = DataIssuesManager(database)
         issues_manager.resolve_superseded_negative_balance_issues(assets=rebasing_assets)
         issues_manager.resolve_event_issues_except(
             kind=IssueKind.REBASING_TOKEN,
@@ -1481,14 +1482,16 @@ def _detect_unmatched_bridge_issues(database: DBHandler) -> None:
     an inflow from an unknown source. Both are reported in the issues inbox and
     auto-resolved once the leg gets matched, ignored, or resolved as external.
     """
+    issues_manager = DataIssuesManager(database, track_accounting=True)
+    with database.conn.read_ctx() as cursor:
+        ignored_assets = database.get_ignored_asset_ids(cursor)
     deposits, withdrawals = get_unmatched_bridge_events(database=database)
-    issues_manager = DataIssuesManager(database=database)
     now_ms = ts_sec_to_ms(ts_now())
     default_window = CachedSettings().get_settings().bridge_match_time_range
     unmatched_ids: set[int] = set()
     for direction, events in (('deposit', deposits), ('withdrawal', withdrawals)):
         for event in events:
-            if event.identifier is None:
+            if event.identifier is None or event.asset.identifier in ignored_assets:
                 continue
 
             counterparty = getattr(event, 'counterparty', None)
@@ -1775,6 +1778,7 @@ def staking_reward(
 
 def _apply_to_buckets(
         database: DBHandler,
+        issues_manager: DataIssuesManager,
         event: HistoryBaseEntry,
         bucket_balances: dict[Bucket, FVal],
         chains_aggregator: ChainsAggregator | None,
@@ -1817,7 +1821,6 @@ def _apply_to_buckets(
             assert event.identifier is not None, 'Processed history events should have identifiers'
             if run_state.is_awaiting_reconciliation(bucket):
                 run_state.reconcile(bucket)
-            issues_manager = DataIssuesManager(database)
             issues_manager.write_issue(
                 kind=IssueKind.INVALID_EVENT_AMOUNT,
                 location=bucket.location,
@@ -1911,7 +1914,7 @@ def _apply_to_buckets(
             assert event.identifier is not None, 'Processed history events should have identifiers'
             if new_balance < ZERO and not isinstance(event, EvmEvent):
                 _write_rebasing_issue(
-                    database=database,
+                    issues_manager=issues_manager,
                     active_rebasing_keys=active_rebasing_keys,
                     event=event,
                     bucket=bucket,
@@ -1947,7 +1950,7 @@ def _apply_to_buckets(
                 if failure is not None:
                     if run_state.report_failure_once(bucket):
                         _write_rebasing_issue(
-                            database=database,
+                            issues_manager=issues_manager,
                             active_rebasing_keys=active_rebasing_keys,
                             event=negative_event,
                             bucket=bucket,
@@ -1991,7 +1994,6 @@ def _apply_to_buckets(
             ):
                 payload['reason'] = 'untracked_exchange'
 
-            issues_manager = DataIssuesManager(database)
             issues_manager.write_issue(
                 IssueKind.NEGATIVE_BALANCE,
                 location=bucket.location,
