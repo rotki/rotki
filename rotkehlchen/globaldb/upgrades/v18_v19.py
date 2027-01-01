@@ -30,6 +30,23 @@ SPARK_SAVINGS_V2_VAULT_ADDRESSES: Final = (
 )
 
 
+def migrate_uniswap_prices(write_cursor: DBCursor) -> None:
+    """Keep existing Onchain prices, then prefer V3 over V2 as in the old historical order."""
+    write_cursor.execute(
+        "INSERT OR IGNORE INTO price_history_source_types(type, seq) VALUES ('N', 14)",
+    )
+    write_cursor.executemany(
+        "UPDATE OR IGNORE price_history SET source_type='N' WHERE source_type=?",
+        [('H',), ('G',)],
+    )
+    write_cursor.execute("DELETE FROM price_history WHERE source_type IN ('G', 'H')")
+    # Legacy misses and quote-dependent misses from early Onchain builds are unreliable.
+    write_cursor.execute(
+        "DELETE FROM historical_price_misses WHERE source_type IN ('G', 'H', 'N')",
+    )
+    write_cursor.execute("DELETE FROM price_history_source_types WHERE type IN ('G', 'H')")
+
+
 @enter_exit_debug_log(name='globaldb v18->v19 upgrade')
 def migrate_to_v19(
         connection: DBConnection,
@@ -43,22 +60,12 @@ def migrate_to_v19(
     This upgrade takes place in v1.45
     """
 
-    @progress_step('Adding Birdeye, ECB, and Onchain to price_history_source_types')
+    @progress_step('Adding Birdeye and ECB to price_history_source_types')
     def _add_price_sources(write_cursor: DBCursor) -> None:
         write_cursor.executemany(
             'INSERT OR IGNORE INTO price_history_source_types(type, seq) VALUES (?, ?)',
-            [('L', 12), ('M', 13), ('N', 14)],
+            [('L', 12), ('M', 13)],
         )
-
-    @progress_step('Migrating Uniswap V2 and V3 prices to Onchain')
-    def _migrate_uniswap_prices(write_cursor: DBCursor) -> None:
-        # Keep existing Onchain prices, then prefer V3 over V2 as in the old historical order.
-        write_cursor.executemany(
-            "UPDATE OR IGNORE price_history SET source_type='N' WHERE source_type=?",
-            [('H',), ('G',)],
-        )
-        write_cursor.execute("DELETE FROM price_history WHERE source_type IN ('G', 'H')")
-        write_cursor.execute("DELETE FROM price_history_source_types WHERE type IN ('G', 'H')")
 
     @progress_step('Adding the ERC1155 token kind')
     def _add_erc1155_token_kind(write_cursor: DBCursor) -> None:
@@ -70,6 +77,10 @@ def migrate_to_v19(
     @progress_step('Adding historical_price_misses table')
     def _add_historical_price_misses_table(write_cursor: DBCursor) -> None:
         write_cursor.execute(DB_CREATE_HISTORICAL_PRICE_MISSES)
+
+    @progress_step('Migrating Uniswap V2 and V3 prices to Onchain')
+    def _migrate_uniswap_prices(write_cursor: DBCursor) -> None:
+        migrate_uniswap_prices(write_cursor)
 
     @progress_step('Adding nft_metadata table')
     def _add_nft_metadata_table(write_cursor: DBCursor) -> None:

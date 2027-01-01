@@ -6469,6 +6469,7 @@ def test_upgrade_db_53_to_54_history_events_hwm_and_data_issues(
     db.logout()
 
 
+@pytest.mark.parametrize('start_version', [53, 54])
 @pytest.mark.parametrize(('before', 'expected'), [
     (['coingecko', 'uniswapv2', 'uniswapv3'], ['coingecko', 'onchain']),
     (['coingecko', 'uniswapv3', 'defillama', 'uniswapv2'], ['coingecko', 'onchain', 'defillama']),
@@ -6481,18 +6482,19 @@ def test_upgrade_db_53_to_54_history_events_hwm_and_data_issues(
 def test_upgrade_db_53_to_54_replace_uniswap_oracles(
         user_data_dir: Path,
         messages_aggregator: MessagesAggregator,
+        start_version: int,
         before: list[str] | None,
         expected: list[str] | None,
 ) -> None:
-    """v53->v54 replaces uniswapv2/uniswapv3 with onchain in both oracle order settings."""
+    """Upgrade v53 and repair early v54 profiles that still have Uniswap settings."""
     _use_prepared_db(user_data_dir, 'v50_rotkehlchen.db')
-    db_v53 = _init_db_with_target_version(
-        target_version=53,
+    old_db = _init_db_with_target_version(
+        target_version=start_version,
         user_data_dir=user_data_dir,
         msg_aggregator=messages_aggregator,
         resume_from_backup=False,
     )
-    with db_v53.conn.write_ctx() as write_cursor:
+    with old_db.conn.write_ctx() as write_cursor:
         for setting_name in ('current_price_oracles', 'historical_price_oracles'):
             if before is None:
                 write_cursor.execute('DELETE FROM settings WHERE name=?', (setting_name,))
@@ -6501,7 +6503,7 @@ def test_upgrade_db_53_to_54_replace_uniswap_oracles(
                     'INSERT OR REPLACE INTO settings(name, value) VALUES (?, ?)',
                     (setting_name, json.dumps(before)),
                 )
-    db_v53.logout()
+    old_db.logout()
 
     db = _init_db_with_target_version(
         target_version=54,

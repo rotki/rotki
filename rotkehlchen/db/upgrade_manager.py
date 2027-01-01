@@ -36,7 +36,7 @@ from rotkehlchen.db.upgrades.v49_v50 import upgrade_v49_to_v50
 from rotkehlchen.db.upgrades.v50_v51 import upgrade_v50_to_v51
 from rotkehlchen.db.upgrades.v51_v52 import upgrade_v51_to_v52
 from rotkehlchen.db.upgrades.v52_v53 import upgrade_v52_to_v53
-from rotkehlchen.db.upgrades.v53_v54 import upgrade_v53_to_v54
+from rotkehlchen.db.upgrades.v53_v54 import replace_uniswap_oracles, upgrade_v53_to_v54
 from rotkehlchen.errors.misc import DBUpgradeError
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.utils.misc import ts_now
@@ -106,6 +106,8 @@ class DBUpgradeManager:
                 return True  # fresh database. Nothing to upgrade.
 
             if our_version == ROTKEHLCHEN_DB_VERSION:
+                if our_version == 54:  # Early v54 development profiles predate the oracle change.
+                    replace_uniswap_oracles(cursor)
                 return False  # rewriting the version would replace last_write_ts on every login
 
             if our_version < MIN_SUPPORTED_USER_DB_VERSION:

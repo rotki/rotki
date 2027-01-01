@@ -37,7 +37,7 @@ from .v14_v15 import migrate_to_v15
 from .v15_v16 import migrate_to_v16
 from .v16_v17 import migrate_to_v17
 from .v17_v18 import migrate_to_v18
-from .v18_v19 import migrate_to_v19
+from .v18_v19 import migrate_to_v19, migrate_uniswap_prices
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -147,6 +147,12 @@ def maybe_upgrade_globaldb(
 
     # Finally make sure to always have latest version in the DB
     with connection.write_ctx() as write_cursor:
+        # Early v19 development databases still used the two Uniswap source IDs.
+        if db_version == 19 and write_cursor.execute(
+            "SELECT 1 FROM price_history_source_types WHERE type IN ('G', 'H') LIMIT 1",
+        ).fetchone() is not None:
+            migrate_uniswap_prices(write_cursor)
+
         write_cursor.execute(
             'INSERT OR REPLACE INTO settings(name, value) VALUES(?, ?)',
             ('version', GLOBAL_DB_VERSION),

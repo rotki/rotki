@@ -2148,6 +2148,53 @@ def test_upgrade_v18_v19(
         assert spark_savings_v2_spusdc not in all_flagged
 
 
+@pytest.mark.parametrize('has_onchain', [False, True])
+def test_reopen_v19_with_uniswap_sources(
+        globaldb: GlobalDBHandler,
+        messages_aggregator: MessagesAggregator,
+        has_onchain: bool,
+) -> None:
+    """Earlier development builds wrote v19 with legacy sources and cached misses."""
+    with globaldb.conn.write_ctx() as cursor:
+        cursor.executemany(
+            'INSERT INTO price_history_source_types(type, seq) VALUES (?, ?)',
+            [('G', 7), ('H', 8)],
+        )
+        if has_onchain:
+            cursor.execute("INSERT INTO price_history VALUES('ETH', 'USD', 'N', 123, '42')")
+            cursor.execute("INSERT INTO historical_price_misses VALUES('ETH', 'N', 100, 200)")
+        else:
+            cursor.execute("DELETE FROM price_history_source_types WHERE type='N'")
+        cursor.executemany(
+            "INSERT INTO price_history VALUES('ETH', 'USD', ?, 123, ?)",
+            [('G', '12'), ('H', '22')],
+        )
+        cursor.executemany(
+            "INSERT INTO historical_price_misses VALUES('ETH', ?, 100, 200)", [('G',), ('B',)],
+        )
+
+    for _ in range(2):
+        maybe_upgrade_globaldb(
+            connection=globaldb.conn,
+            global_dir=globaldb._data_directory / GLOBALDIR_NAME,  # type: ignore
+            db_filename=GLOBALDB_NAME,
+            msg_aggregator=messages_aggregator,
+        )
+        with globaldb.conn.read_ctx() as cursor:
+            assert cursor.execute(
+                "SELECT source_type, price FROM price_history WHERE from_asset='ETH' "
+                "AND to_asset='USD' AND timestamp=123",
+            ).fetchall() == [('N', '42' if has_onchain else '22')]
+            assert cursor.execute(
+                "SELECT type FROM price_history_source_types WHERE type IN ('G', 'H')",
+            ).fetchone() is None
+            assert cursor.execute(
+                "SELECT source_type FROM historical_price_misses WHERE from_asset='ETH' "
+                'AND timestamp=100',
+            ).fetchall() == [('B',)]
+            assert cursor.execute('PRAGMA foreign_key_check').fetchone() is None
+
+
 @pytest.mark.parametrize('custom_globaldb', ['v2_global.db'])
 @pytest.mark.parametrize('target_globaldb_version', [2])
 @pytest.mark.parametrize('reload_user_assets', [False])
