@@ -609,30 +609,30 @@ class PriceHistorian:
                 sources=(oracle,),
                 same_day=SAME_DAY_PRICES.get(),
             ) if convert_usd else None
-            if cached_usd is None and not oracle_instance.can_query_history(
-                from_asset=from_asset,
-                to_asset=to_asset,
-                timestamp=timestamp,
-            ):
-                # An oracle set aside after repeated failures may answer once its penalty
-                # ends, and one skipped after a rate limit once the wait is over. Another
-                # oracle's miss doesn't settle it: no two oracles look up the same price point
-                if isinstance(oracle_instance, PenalizablePriceOracleMixin):
-                    if oracle_instance.skipped_for_penalty(
-                        from_asset=from_asset,
-                        to_asset=to_asset,
-                        timestamp=timestamp,
-                    ):
-                        remote_error = True
-                    elif oracle_instance.skipped_for_rate_limit(
-                        from_asset=from_asset,
-                        to_asset=to_asset,
-                        timestamp=timestamp,
-                    ):
-                        rate_limited = True
-                continue
-
             try:
+                if cached_usd is None and not oracle_instance.can_query_history(
+                    from_asset=from_asset,
+                    to_asset=to_asset,
+                    timestamp=timestamp,
+                ):
+                    # An oracle set aside after repeated failures may answer once its penalty
+                    # ends, and one skipped after a rate limit once the wait is over. Another
+                    # oracle's miss doesn't settle it: no two oracles look up the same price point
+                    if isinstance(oracle_instance, PenalizablePriceOracleMixin):
+                        if oracle_instance.skipped_for_penalty(
+                            from_asset=from_asset,
+                            to_asset=to_asset,
+                            timestamp=timestamp,
+                        ):
+                            remote_error = True
+                        elif oracle_instance.skipped_for_rate_limit(
+                            from_asset=from_asset,
+                            to_asset=to_asset,
+                            timestamp=timestamp,
+                        ):
+                            rate_limited = True
+                    continue
+
                 if cached_usd is not None:
                     price = cached_usd.price
                 else:

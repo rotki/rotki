@@ -41,10 +41,11 @@ from rotkehlchen.constants.assets import (
     A_WETH,
     A_WETH_ARB,
     A_WETH_BASE,
+    A_WETH_OPT,
 )
 from rotkehlchen.constants.prices import ZERO_PRICE
 from rotkehlchen.errors.cause import FailureCause
-from rotkehlchen.errors.misc import RemoteError
+from rotkehlchen.errors.misc import BlockchainQueryError, RemoteError
 from rotkehlchen.errors.price import NoPriceForGivenTimestamp, PriceQueryUnsupportedAsset
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
@@ -558,26 +559,40 @@ def test_onchain_oracle_historical_cutoffs_and_pruned_fail_fast(
 
 
 @pytest.mark.parametrize('should_mock_price_queries', [False])
-@pytest.mark.parametrize('quote', [A_ETH, A_OP])
+@pytest.mark.parametrize(('base', 'quote'), [
+    (A_LINK, A_ETH),  # Missing quote in the same response.
+    (A_LINK, A_OP),  # Pruned quote chain.
+    (A_ETH, A_OPTIMISM_USDC),  # The quote selects the chain for native ETH.
+    (A_LINK, A_1INCH),  # A combined request exceeds the provider's limit.
+    (A_LINK, A_DAI),  # No prices in the combined response.
+])
 def test_onchain_quote_miss_preserves_usd_price(
         inquirer_defi: Inquirer,
         price_historian,
         globaldb: GlobalDBHandler,
+        base: Asset,
         quote: Asset,
 ) -> None:
-    """A missing same-chain quote or a pruned quote chain must not suppress a valid USD price."""
+    """A failed base/quote request must not suppress a valid base/USD price."""
     assert (oracle := inquirer_defi._onchain) is not None
     price_historian._onchain = oracle
     price_historian.set_oracles_order([HistoricalPriceOracle.ONCHAIN])
     timestamp = Timestamp(1700000111)
     eth = inquirer_defi.get_evm_manager(ChainID.ETHEREUM).node_inquirer
     optimism = inquirer_defi.get_evm_manager(ChainID.OPTIMISM).node_inquirer
-    link_prices = {A_LINK.resolve_to_evm_token().evm_address: FVal('9.5')}
 
-    def query_prices(chain_id: ChainID, **_kwargs) -> dict[ChecksumEvmAddress, FVal]:
+    def query_prices(
+            chain_id: ChainID,
+            token_addrs: list[ChecksumEvmAddress],
+            **_kwargs,
+    ) -> dict[ChecksumEvmAddress, FVal]:
         if chain_id == ChainID.OPTIMISM:
             raise RemoteError('missing trie node', cause=FailureCause.UNSUPPORTED)
-        return link_prices
+        if A_1INCH.resolve_to_evm_token().evm_address in token_addrs:
+            raise BlockchainQueryError('batch too large')
+        if A_DAI.resolve_to_evm_token().evm_address in token_addrs:
+            return {}
+        return {token_addrs[0]: FVal('9.5')}
 
     with (
         patch.object(eth, 'get_blocknumber_by_time', return_value=18000000),
@@ -585,7 +600,96 @@ def test_onchain_quote_miss_preserves_usd_price(
         patch.object(oracle, '_query_chain_usd_via_multicall', side_effect=query_prices),
     ):
         with pytest.raises(NoPriceForGivenTimestamp):
-            price_historian.query_historical_price(A_LINK, quote, timestamp)
+            price_historian.query_historical_price(base, quote, timestamp)
 
-        assert globaldb.get_historical_price_misses(A_LINK, (timestamp,)) == set()
-        assert price_historian.query_historical_price(A_LINK, A_USD, timestamp) == FVal('9.5')
+        assert globaldb.get_historical_price_misses(base, (timestamp,)) == set()
+        assert price_historian.query_historical_price(base, A_USD, timestamp) == FVal('9.5')
+
+
+@pytest.mark.parametrize('should_mock_price_queries', [False])
+@pytest.mark.parametrize('cause', [FailureCause.NETWORK, FailureCause.RATE_LIMITED])
+def test_onchain_block_lookup_outage(
+        inquirer_defi: Inquirer,
+        price_historian,
+        globaldb: GlobalDBHandler,
+        cause: FailureCause,
+) -> None:
+    """Failure to resolve a historical block must retain the provider's outage flags."""
+    assert (oracle := inquirer_defi._onchain) is not None
+    price_historian._onchain = oracle
+    price_historian.set_oracles_order([HistoricalPriceOracle.ONCHAIN])
+    timestamp = Timestamp(1700000111)
+    eth = inquirer_defi.get_evm_manager(ChainID.ETHEREUM).node_inquirer
+    with (
+        patch.object(eth, 'get_blocknumber_by_time', side_effect=RemoteError(cause=cause)),
+        pytest.raises(NoPriceForGivenTimestamp) as exc_info,
+    ):
+        price_historian.query_historical_price(A_LINK, A_USD, timestamp)
+
+    assert exc_info.value.remote_error is True
+    assert exc_info.value.rate_limited == (cause == FailureCause.RATE_LIMITED)
+    assert globaldb.get_historical_price_misses(A_LINK, (timestamp,)) == set()
+
+
+@pytest.mark.parametrize('should_mock_price_queries', [False])
+@pytest.mark.parametrize('truncate_discovery', [True, False])
+def test_onchain_truncated_multicall(
+        inquirer_defi: Inquirer,
+        price_historian,
+        globaldb: GlobalDBHandler,
+        truncate_discovery: bool,
+) -> None:
+    """An incomplete discovery or pool state response cannot establish a price miss."""
+    assert (oracle := inquirer_defi._onchain) is not None
+    price_historian._onchain = oracle
+    price_historian.set_oracles_order([HistoricalPriceOracle.ONCHAIN])
+    timestamp = Timestamp(1700000111)
+    eth = inquirer_defi.get_evm_manager(ChainID.ETHEREUM).node_inquirer
+
+    def multicall(calls, **_kwargs):
+        if truncate_discovery or len(calls) == 1:
+            return []
+        return [(True, abi_encode(['address'], [_make_pool_address(999)]))] + [
+            (False, b'') for _ in calls[1:]
+        ]
+
+    with (
+        patch.object(eth, 'get_blocknumber_by_time', return_value=18000000),
+        patch.object(eth, 'multicall_2', side_effect=multicall) as mock_multicall,
+        pytest.raises(NoPriceForGivenTimestamp),
+    ):
+        price_historian.query_historical_price(A_LINK, A_USD, timestamp)
+
+    assert mock_multicall.call_count == (1 if truncate_discovery else 2)
+    assert globaldb.get_historical_price_misses(A_LINK, (timestamp,)) == set()
+
+
+@pytest.mark.parametrize('should_mock_price_queries', [False])
+def test_onchain_native_eth_miss_is_chain_specific(
+        inquirer_defi: Inquirer,
+        price_historian,
+        globaldb: GlobalDBHandler,
+) -> None:
+    """An ETH/USD miss on Ethereum must not block ETH pricing on another chain."""
+    assert (oracle := inquirer_defi._onchain) is not None
+    price_historian._onchain = oracle
+    price_historian.set_oracles_order([HistoricalPriceOracle.ONCHAIN])
+    timestamp = Timestamp(1700000111)
+    eth = inquirer_defi.get_evm_manager(ChainID.ETHEREUM).node_inquirer
+    optimism = inquirer_defi.get_evm_manager(ChainID.OPTIMISM).node_inquirer
+    with (
+        patch.object(eth, 'get_blocknumber_by_time', return_value=18000000),
+        patch.object(optimism, 'get_blocknumber_by_time', return_value=110000000),
+        patch.object(oracle, '_query_chain_usd_via_multicall', side_effect=[
+            {},
+            {A_WETH_OPT.resolve_to_evm_token().evm_address: FVal('2000')},
+        ]) as query,
+    ):
+        with pytest.raises(NoPriceForGivenTimestamp):
+            price_historian.query_historical_price(A_ETH, A_USD, timestamp)
+
+        assert globaldb.get_historical_price_misses(A_ETH, (timestamp,)) == set()
+        assert price_historian.query_historical_price(A_ETH, A_OPTIMISM_USDC, timestamp) == FVal('2000')  # noqa: E501
+        assert [x.kwargs['chain_id'] for x in query.call_args_list] == [
+            ChainID.ETHEREUM, ChainID.OPTIMISM,
+        ]

@@ -12,7 +12,7 @@ from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_ETH, A_USD
 from rotkehlchen.constants.prices import ZERO_PRICE
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
-from rotkehlchen.errors.cause import TRANSIENT_FAILURE_CAUSES
+from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.defi import DefiPoolError
 from rotkehlchen.errors.misc import (
     BlockchainQueryError,
@@ -725,12 +725,23 @@ class OnchainPriceOracle(HistoricalPriceOracleInterface):
         decimals_offset = len(discovery_calls)
         discovery_calls.extend((addr, '0x' + SEL_DECIMALS.hex()) for addr in missing_dec_addrs)
 
-        discovery_results = evm_inquirer.multicall_2(
-            calls=discovery_calls,
-            require_success=False,
-            block_identifier=block_identifier,
-        )
+        def checked_multicall(
+                calls: list[tuple[ChecksumEvmAddress, str]],
+        ) -> list[tuple[bool, bytes]]:
+            results = evm_inquirer.multicall_2(
+                calls=calls,
+                require_success=False,
+                block_identifier=block_identifier,
+            )
+            if len(results) != len(calls):
+                raise RemoteError(
+                    f'Multicall on {chain_id} at block {block_identifier} returned '
+                    f'{len(results)} results for {len(calls)} calls',
+                    cause=FailureCause.BAD_DATA,
+                )
+            return results
 
+        discovery_results = checked_multicall(discovery_calls)
         for idx, addr in enumerate(missing_dec_addrs):
             success, data = discovery_results[decimals_offset + idx]
             if (dec := _decode_uint_word(success, data)) is not None and 0 <= dec <= 255 and dec != POOL_PROBE_SENTINEL_DECIMALS:  # noqa: E501
@@ -774,12 +785,7 @@ class OnchainPriceOracle(HistoricalPriceOracleInterface):
                 ))
             state_specs.append((kind, pool_addr, token_addr, hub_addr, addr_a, start_idx))
 
-        state_results = evm_inquirer.multicall_2(
-            calls=state_calls,
-            require_success=False,
-            block_identifier=block_identifier,
-        )
-
+        state_results = checked_multicall(state_calls)
         hits: list[_RawHit] = []
         for kind, pool_addr, token_addr, hub_addr, _addr_a, start_idx in state_specs:
             if (dec_token := dec_map.get(token_addr)) is None or (dec_hub := dec_map.get(hub_addr)) is None:  # noqa: E501
@@ -968,24 +974,16 @@ class OnchainPriceOracle(HistoricalPriceOracleInterface):
         except PriceQueryUnsupportedAsset:
             return False
 
-        try:
-            from_inquirer = Inquirer().get_evm_manager(from_token.chain_id).node_inquirer
-            from_block = from_inquirer.get_blocknumber_by_time(timestamp)
-            if from_block < self._min_historical_block(from_token.chain_id, from_inquirer):
-                return False
-
-            if to_asset != A_USD and to_token.chain_id != from_token.chain_id:
-                to_inquirer = Inquirer().get_evm_manager(to_token.chain_id).node_inquirer
-                to_block = to_inquirer.get_blocknumber_by_time(timestamp)
-                if to_block < self._min_historical_block(to_token.chain_id, to_inquirer):
-                    return False
-        except RemoteError as e:
-            log.error(
-                'Could not check if onchain history could be queried due to %s. Assuming no.',
-                e,
-            )
+        from_inquirer = Inquirer().get_evm_manager(from_token.chain_id).node_inquirer
+        from_block = from_inquirer.get_blocknumber_by_time(timestamp)
+        if from_block < self._min_historical_block(from_token.chain_id, from_inquirer):
             return False
 
+        if to_asset != A_USD and to_token.chain_id != from_token.chain_id:
+            to_inquirer = Inquirer().get_evm_manager(to_token.chain_id).node_inquirer
+            to_block = to_inquirer.get_blocknumber_by_time(timestamp)
+            if to_block < self._min_historical_block(to_token.chain_id, to_inquirer):
+                return False
         return True
 
     def _query_historical_chain_usd(
@@ -1033,7 +1031,7 @@ class OnchainPriceOracle(HistoricalPriceOracleInterface):
                 cacheable_miss=cacheable_miss,
             ) from e
         except RemoteError as e:
-            if e.cause not in TRANSIENT_FAILURE_CAUSES:
+            if e.cause == FailureCause.UNSUPPORTED:
                 raise NoPriceForGivenTimestamp(
                     from_asset=from_asset,
                     to_asset=to_asset,
@@ -1078,6 +1076,9 @@ class OnchainPriceOracle(HistoricalPriceOracleInterface):
             if to_token.decimals is not None:
                 known_decimals[to_token.evm_address] = to_token.decimals
 
+        # Misses are shared across quotes. A batch can fail because of the quote token,
+        # and native ETH can resolve to a different chain for each quote.
+        cacheable_miss = from_asset != A_ETH and not same_chain_target
         usd_prices = self._query_historical_chain_usd(
             from_asset=from_asset,
             to_asset=to_asset,
@@ -1085,14 +1086,14 @@ class OnchainPriceOracle(HistoricalPriceOracleInterface):
             chain_id=from_token.chain_id,
             token_addrs=target_addrs,
             known_decimals=known_decimals,
-            cacheable_miss=True,
+            cacheable_miss=cacheable_miss,
         )
         if (from_usd := usd_prices.get(from_token.evm_address)) is None or from_usd <= ZERO:
             raise NoPriceForGivenTimestamp(
                 from_asset=from_asset,
                 to_asset=to_asset,
                 time=timestamp,
-                cacheable_miss=True,
+                cacheable_miss=cacheable_miss,
             )
 
         if to_is_usd:
