@@ -61,6 +61,7 @@ from rotkehlchen.errors.misc import (
     NoAvailableIndexers,
     RemoteError,
     RequestTooLargeError,
+    required_cause,
 )
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.externalapis.utils import maybe_read_integer, read_integer
@@ -262,6 +263,13 @@ class RangeQueryOutcome(IntEnum):
     # left unrecorded so a query that can serve it fills it.
     NOT_COVERED = 2
     FAILED = 3  # a range could not be queried. It is retried by the next query
+
+    @classmethod
+    def failed(cls, error: RemoteError, causes: set[FailureCause] | None) -> RangeQueryOutcome:
+        """Collect only failures of required queries. Optional NFT scans omit the collector."""
+        if causes is not None:
+            causes.add(error.cause)
+        return cls.FAILED
 
 
 def with_tx_status_messaging[T: Callable[..., Any]](func: T) -> T:
@@ -618,6 +626,7 @@ class EvmTransactions(ABC):  # noqa: B024
             start_ts: Timestamp,
             end_ts: Timestamp,
             query_end: QueryEnd | None = None,
+            failure_causes: set[FailureCause] | None = None,
     ) -> bool:
         """Only queries new transactions and adds them to the DB
 
@@ -655,18 +664,21 @@ class EvmTransactions(ABC):  # noqa: B024
                 start_ts=start_ts,
                 end_ts=query_end.timestamp,
                 query_end=query_end,
+                failure_causes=failure_causes,
             ),
             self._get_internal_transactions_for_ranges(
                 address=address,
                 start_ts=start_ts,
                 end_ts=query_end.timestamp,
                 query_end=query_end,
+                failure_causes=failure_causes,
             ),
             self._get_token_transfers_for_ranges(
                 address=address,
                 start_ts=start_ts,
                 end_ts=query_end.timestamp,
                 query_end=query_end,
+                failure_causes=failure_causes,
                 action='tokentx',
             ),
         ]
@@ -688,7 +700,7 @@ class EvmTransactions(ABC):  # noqa: B024
                 query_end=query_end,
                 action=action,
             )
-        flows_complete = discover_flows(self, address, query_end.block)
+        flows_complete = discover_flows(self, address, query_end.block, failure_causes)
         return flows_complete and RangeQueryOutcome.FAILED not in outcomes
 
     def _resolve_query_end(self, end_ts: Timestamp) -> QueryEnd:
@@ -743,6 +755,7 @@ class EvmTransactions(ABC):  # noqa: B024
         - sqlcipher3.dbapi2.OperationalError if the SQL query fails due to
         invalid filtering arguments.
         """
+        failure_causes: set[FailureCause] = set()
         try:
             query_end = self._resolve_query_end(to_timestamp)
         except RemoteError as e:
@@ -751,6 +764,7 @@ class EvmTransactions(ABC):  # noqa: B024
                 'due to %s',
                 self.evm_inquirer.chain_name, to_timestamp, e,
             )
+            failure_causes.add(e.cause)
             failed_addresses = [
                 address for address in addresses
                 if not self._skip_address_query(
@@ -769,6 +783,7 @@ class EvmTransactions(ABC):  # noqa: B024
                         start_ts=from_timestamp,
                         end_ts=query_end.timestamp,
                         query_end=query_end,
+                        failure_causes=failure_causes,
                     ) is False
                 ]
 
@@ -777,6 +792,7 @@ class EvmTransactions(ABC):  # noqa: B024
             raise IncompleteTransactionsQuery(
                 f'Could not query all {self.evm_inquirer.chain_name} transactions of '
                 f'{", ".join(failed_addresses)}. They will be retried by the next sync.',
+                cause=required_cause(failure_causes) if failure_causes else FailureCause.INTERNAL,
             )
 
     @overload
@@ -1034,6 +1050,7 @@ class EvmTransactions(ABC):  # noqa: B024
             start_ts: Timestamp,
             end_ts: Timestamp,
             query_end: QueryEnd | None = None,
+            failure_causes: set[FailureCause] | None = None,
     ) -> RangeQueryOutcome:
         """Queries etherscan for all evm transactions of address in the given ranges.
 
@@ -1080,7 +1097,7 @@ class EvmTransactions(ABC):  # noqa: B024
                     f'Skipping {self.evm_inquirer.chain_name} transactions query '
                     f'for {address} due to {e!s}.',
                 )
-                return RangeQueryOutcome.FAILED
+                return RangeQueryOutcome.failed(e, failure_causes)
             except RemoteError as e:
                 log.error(
                     f'Got error "{e!s}" while querying {self.evm_inquirer.chain_name} '
@@ -1089,7 +1106,7 @@ class EvmTransactions(ABC):  # noqa: B024
                     f'from_ts: {query_start_ts} '
                     f'to_ts: {query_end_ts} ',
                 )
-                return RangeQueryOutcome.FAILED
+                return RangeQueryOutcome.failed(e, failure_causes)
 
             covered_ranges.append((query_start_ts, query_end_ts))
 
@@ -1683,6 +1700,7 @@ class EvmTransactions(ABC):  # noqa: B024
             update_ranges: bool | None = None,
             progress_start_ts: Timestamp | None = None,
             query_end: QueryEnd | None = None,
+            failure_causes: set[FailureCause] | None = None,
     ) -> RangeQueryOutcome:
         """Query internal transactions, controlling batch progress and the final mark separately."""  # noqa: E501
         location_string = f'{self.evm_inquirer.blockchain.to_range_prefix("internaltxs")}_{address}'  # noqa: E501
@@ -1729,7 +1747,7 @@ class EvmTransactions(ABC):  # noqa: B024
                     f'Skipping {self.evm_inquirer.chain_name} internal transactions query '
                     f'for {address} due to {e!s}.',
                 )
-                return RangeQueryOutcome.FAILED
+                return RangeQueryOutcome.failed(e, failure_causes)
             except RemoteError as e:
                 log.error(
                     f'Got error "{e!s}" while querying internal {self.evm_inquirer.chain_name} '
@@ -1738,7 +1756,7 @@ class EvmTransactions(ABC):  # noqa: B024
                     f'from_ts: {query_start_ts} '
                     f'to_ts: {query_end_ts} ',
                 )
-                return RangeQueryOutcome.FAILED
+                return RangeQueryOutcome.failed(e, failure_causes)
 
         if not_covered:  # the uncovered ranges are not recorded, so a covering query fills them
             return RangeQueryOutcome.NOT_COVERED
@@ -1760,6 +1778,7 @@ class EvmTransactions(ABC):  # noqa: B024
             end_ts: Timestamp,
             query_end: QueryEnd | None = None,
             action: TokenTransferAction = 'tokentx',
+            failure_causes: set[FailureCause] | None = None,
     ) -> RangeQueryOutcome:
         """Queries the indexers for the token transfers of address in the given ranges.
 
@@ -1810,7 +1829,7 @@ class EvmTransactions(ABC):  # noqa: B024
                     f'Skipping {self.evm_inquirer.chain_name} token transactions query '
                     f'for {address} due to {e!s}.',
                 )
-                return RangeQueryOutcome.FAILED
+                return RangeQueryOutcome.failed(e, failure_causes)
             except RemoteError as e:
                 log.error(
                     f'Got error "{e!s}" while querying {self.evm_inquirer.chain_name} '
@@ -1819,7 +1838,7 @@ class EvmTransactions(ABC):  # noqa: B024
                     f'from_ts: {query_start_ts} '
                     f'to_ts: {query_end_ts} ',
                 )
-                return RangeQueryOutcome.FAILED
+                return RangeQueryOutcome.failed(e, failure_causes)
 
             covered_ranges.append((query_start_ts, query_end_ts))
 

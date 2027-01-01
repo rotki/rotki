@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     from rotkehlchen.chain.evm.node_inquirer import QueryEnd
     from rotkehlchen.chain.optimism.node_inquirer import OptimismInquirer
     from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.errors.cause import FailureCause
     from rotkehlchen.types import ChecksumEvmAddress
 
 logger = logging.getLogger(__name__)
@@ -35,6 +36,7 @@ class OptimismTransactions(L2WithL1FeesTransactions):
             update_ranges: bool | None = None,
             progress_start_ts: Timestamp | None = None,
             query_end: QueryEnd | None = None,
+            failure_causes: set[FailureCause] | None = None,
     ) -> RangeQueryOutcome:
         """Query both sides of Bedrock while keeping saved coverage contiguous.
 
@@ -44,6 +46,7 @@ class OptimismTransactions(L2WithL1FeesTransactions):
         """
         if start_ts >= OP_BEDROCK_UPGRADE or end_ts < OP_BEDROCK_UPGRADE:
             return super()._get_internal_transactions_for_ranges(
+                failure_causes=failure_causes,
                 address=address,
                 start_ts=start_ts,
                 end_ts=end_ts,
@@ -68,6 +71,7 @@ class OptimismTransactions(L2WithL1FeesTransactions):
             saved_range is None or saved_range[0] <= start_ts <= saved_range[1] + 1
         )
         pre_bedrock = super()._get_internal_transactions_for_ranges(
+            failure_causes=failure_causes,
             address=address,
             start_ts=start_ts,
             end_ts=pre_end,
@@ -89,6 +93,7 @@ class OptimismTransactions(L2WithL1FeesTransactions):
             )
         )
         post_bedrock = super()._get_internal_transactions_for_ranges(
+            failure_causes=failure_causes,
             address=address,
             start_ts=OP_BEDROCK_UPGRADE,
             end_ts=end_ts,

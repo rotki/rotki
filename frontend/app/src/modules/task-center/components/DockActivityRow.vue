@@ -4,6 +4,7 @@ import { RuiButton, RuiIcon, RuiProgress, RuiTooltip } from '@rotki/ui-library';
 import { get, set } from '@vueuse/shared';
 import { computed, inject, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { type TransactionRetry, useTransactionRetries } from '@/modules/history/events/tx/use-transaction-retries';
 import ChainIcon from '@/modules/shell/components/ChainIcon.vue';
 import LocationIcon from '@/modules/shell/components/display/LocationIcon.vue';
 import HashLink from '@/modules/shell/components/HashLink.vue';
@@ -65,6 +66,7 @@ defineSlots<{
 const { t } = useI18n({ useScope: 'global' });
 
 const { labelOf, subtitleOf } = useActivityLabel();
+const { cancel: cancelRetry, pending } = useTransactionRetries();
 const { waitingLabel } = useWaitingLabel();
 
 /**
@@ -162,6 +164,8 @@ const isFailed = computed<boolean>(() => get(status) === ActivityStatus.FAILED);
 /** Only an activity that failed itself can be run again; a parent reporting a child's failure retries through that child. */
 const retryable = computed<boolean>(() => activity.status === ActivityStatus.FAILED && offersRetry(activity));
 
+const retry = computed<TransactionRetry | undefined>(() => get(retryable) ? pending.get(activity.id) : undefined);
+
 /** Where to fix a failure only a changed key can fix, offered in place of the retry such a failure has no use for. */
 const fixRoute = computed<RouteLocationRaw | undefined>(() => (activity.status === ActivityStatus.FAILED ? fixRouteOf(activity) : undefined));
 
@@ -246,7 +250,7 @@ const hasButtons = computed<boolean>(() => get(cancellable) || get(retryable) ||
 const holdsButtonPlace = computed<boolean>(() => !!get(elapsed) && !get(hasButtons));
 
 /** A settled child with nothing but its name is one line, so it takes less room than a row that has more to say. */
-const compact = computed<boolean>(() => get(nested) && isTerminalStatus(activity.status) && !get(reasonLine) && !get(tallyLine));
+const compact = computed<boolean>(() => get(nested) && isTerminalStatus(activity.status) && !get(reasonLine) && !get(tallyLine) && !get(retry));
 
 function stop(): void {
   set(confirmingStop, false);
@@ -382,6 +386,21 @@ watch(cancellable, (canCancel) => {
         >
           {{ reasonLine }}
         </div>
+        <div
+          v-if="retry"
+          class="flex flex-wrap items-center gap-x-1 text-xs leading-4 text-rui-text-secondary"
+          data-testid="activity-auto-retry"
+        >
+          {{ t('task_dock.panel.auto_retry', { attempt: retry.attempt, time: formatElapsed(retry.due - now) }) }}
+          <RuiButton
+            variant="text"
+            size="sm"
+            data-testid="activity-cancel-retry"
+            @click="cancelRetry(activity.id)"
+          >
+            {{ t('task_dock.panel.cancel_retry') }}
+          </RuiButton>
+        </div>
         <DockActivityDetail :activity="activity" />
         <div
           v-if="showBar"
@@ -408,6 +427,13 @@ watch(cancellable, (canCancel) => {
             {{ t('pending_task.steps', { current: tallyLine.current, total: tallyLine.total }) }}
           </div>
         </slot>
+        <div
+          v-if="activity.kind === ActivityKind.HISTORY_SYNC && pending.size > 0"
+          class="text-xs leading-4 text-rui-text-secondary"
+          data-testid="activity-scheduled-retries"
+        >
+          {{ t('task_dock.panel.scheduled_retries', { count: pending.size }, pending.size) }}
+        </div>
         <slot name="details" />
         <div
           v-if="confirmingStop && cancellable"
@@ -477,7 +503,7 @@ watch(cancellable, (canCancel) => {
         data-testid="retry-activity"
         @click="emit('retry', activity)"
       >
-        {{ t('pending_task.retry') }}
+        {{ retry ? t('task_dock.panel.retry_now') : t('pending_task.retry') }}
       </RuiButton>
       <RouterLink
         v-if="fixRoute"

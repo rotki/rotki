@@ -7,6 +7,11 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+Incomplete EVM transaction syncs
+---------------------------------
+
+``POST /api/1/blockchains/transactions`` now preserves the failure cause for incomplete EVM queries. The HTTP 503 status and result shape are unchanged. Clients can use ``network`` and ``rate_limited`` to schedule retries.
+
 NFT prices and token detection
 ------------------------------
 

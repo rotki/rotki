@@ -242,12 +242,12 @@ class IncompleteTransactionsQuery(RemoteError):
     """Raised when the transactions of some addresses could not be fully queried.
 
     Its message is shown to the user, so it must not carry the underlying indexer error,
-    which can include request URLs with API keys and raw response bodies. The failed
-    addresses are retried by the next sync, so it is a transient failure.
+    which can include request URLs with API keys and raw response bodies. Only the
+    classification travels with the message.
     """
 
-    def __init__(self, message: str) -> None:
-        super().__init__(message, cause=FailureCause.NETWORK)
+    def __init__(self, message: str, *, cause: FailureCause = FailureCause.NETWORK) -> None:
+        super().__init__(message, cause=cause)
 
 
 class RequestTooLargeError(RemoteError):

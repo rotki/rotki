@@ -8338,7 +8338,9 @@
     "hide": "Hide background work",
     "more": "+{count} more",
     "panel": {
+      "auto_retry": "Auto-retry {attempt}/2 in {time}",
       "breakdown_count": "{settled}/{total}",
+      "cancel_retry": "Cancel retry",
       "detail": {
         "failed": "{count} failed",
         "running": "{count} running"
@@ -8354,6 +8356,8 @@
         "skipped": "{count} skipped"
       },
       "retry_failed": "Retry {count} failed | Retry {count} failed",
+      "retry_now": "Retry now",
+      "scheduled_retries": "{count} automatic retry scheduled | {count} automatic retries scheduled",
       "section_jobs": "{count} job | {count} jobs",
       "settled": "{settled} of {total} finished",
       "show_all": "Show {count} more | Show {count} more",
