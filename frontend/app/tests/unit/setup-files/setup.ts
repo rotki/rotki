@@ -202,7 +202,7 @@ function failUnhandledBackendRequest({ defaults, frame }: { frame: unknown; defa
 
   const { request } = frame.data;
   const backendUrl = process.env.VITE_BACKEND_URL;
-  if (!backendUrl || !request.url.startsWith(backendUrl))
+  if (!backendUrl || new URL(request.url).origin !== new URL(backendUrl).origin)
     return;
 
   defaults.error();
