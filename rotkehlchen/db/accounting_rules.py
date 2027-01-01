@@ -7,9 +7,13 @@ from typing import TYPE_CHECKING, Any
 
 from sqlcipher3 import dbapi2 as sqlcipher
 
-from rotkehlchen.accounting.cost_basis.swap_lookahead import IgnoredAwarePairLookup
+from rotkehlchen.accounting.cost_basis.swap_lookahead import (
+    IgnoredAwarePairLookup,
+    is_digixdao_refund,
+)
 from rotkehlchen.accounting.cost_basis.uniswap import NFT_POOLS
 from rotkehlchen.accounting.types import EventAccountingRuleStatus
+from rotkehlchen.chain.ethereum.modules.compound.constants import CPT_COMPOUND
 from rotkehlchen.chain.evm.accounting.structures import (
     BaseEventSettings,
     TxAccountingTreatment,
@@ -37,7 +41,7 @@ from rotkehlchen.tasks.historical_balances import STAKING_REWARD_PROTOCOLS
 from rotkehlchen.utils.misc import get_chunks
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Collection, Iterator, Sequence
 
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
@@ -730,6 +734,46 @@ def _resolve_accounting_treatment(
     )
 
 
+def compound_liquidation_payments(
+        cursor: DBCursor,
+        overrides: Collection[int],
+        repayment: RuleInformation | None,
+        receipt_ids: Sequence[int] | None = None,
+) -> Iterator[int]:
+    """Apply the collateral swap rule only to its adjacent tagged payment by the same owner.
+
+    History limits the lookup to the groups on its page. Reports need all matching payments.
+    """
+    if repayment is not None and (
+        repayment.rule.taxable or repayment.rule.accounting_treatment is not None
+    ):
+        return
+
+    chunks = get_query_chunks(receipt_ids) if receipt_ids is not None else [((), '')]
+    for chunk, placeholders in chunks:
+        scope = f' AND r.identifier IN ({placeholders})' if placeholders else ''
+        for payment, receipt in cursor.execute(
+            'SELECT p.identifier, r.identifier FROM history_events r '
+            'JOIN chain_events_info rc ON rc.identifier=r.identifier '
+            'JOIN history_events p ON p.group_identifier=r.group_identifier '
+            'AND p.sequence_index=(SELECT MAX(sequence_index) FROM history_events '
+            'WHERE group_identifier=r.group_identifier AND sequence_index<r.sequence_index) '
+            'JOIN chain_events_info pc ON pc.identifier=p.identifier '
+            'WHERE r.type=? AND r.subtype=? AND rc.counterparty=? '
+            'AND p.type=? AND p.subtype=? AND pc.counterparty=? '
+            'AND p.location_label=r.location_label AND p.timestamp=r.timestamp '
+            'AND p.ignored=0 AND r.ignored=0 AND json_valid(p.extra_data) '
+            "AND json_extract(p.extra_data, '$.in_liquidation')=1" + scope,
+            (
+                HistoryEventType.RECEIVE.serialize(), HistoryEventSubType.LIQUIDATE.serialize(),
+                CPT_COMPOUND, HistoryEventType.SPEND.serialize(),
+                HistoryEventSubType.PAYBACK_DEBT.serialize(), CPT_COMPOUND, *chunk,
+            ),
+        ):
+            if payment not in overrides and receipt not in overrides:
+                yield payment
+
+
 def _prefetch_accounting_treatments(
         cursor: DBCursor,
         related_events: Sequence[HistoryBaseEntry],
@@ -876,6 +920,33 @@ def query_missing_accounting_rules(
             cursor=cursor,
             related_events=related_events,
         )
+        collateral = (
+            HistoryEventType.RECEIVE.serialize(), HistoryEventSubType.LIQUIDATE.serialize(),
+            CPT_COMPOUND,
+        )
+        swap = TxAccountingTreatment.SWAP.serialize_for_db()
+        if generic_treatments.get(collateral) == swap:
+            del generic_treatments[collateral]
+            receipt_ids = [
+                event.identifier for event in related_events
+                if event.event_subtype == HistoryEventSubType.LIQUIDATE and
+                isinstance(event, EvmEvent) and event.counterparty == CPT_COMPOUND and
+                event.identifier is not None
+            ]
+            if receipt_ids:
+                repayments = DBAccountingRules(db).query_rules(
+                    filter_query=AccountingRulesFilterQuery.make(
+                        event_types=[HistoryEventType.SPEND],
+                        event_subtypes=[HistoryEventSubType.PAYBACK_DEBT],
+                        counterparties=[CPT_COMPOUND], custom_rule_handling='exclude',
+                    ),
+                    cursor=cursor,
+                )[0]
+                event_specific_treatments.update(dict.fromkeys(compound_liquidation_payments(
+                    cursor=cursor, overrides=event_specific_treatments,
+                    repayment=next(iter(repayments), None), receipt_ids=receipt_ids,
+                ), swap))
+
         lookup = None
         if any(event_specific_treatments.values()) or any(generic_treatments.values()):
             lookup = IgnoredAwarePairLookup(
@@ -903,6 +974,13 @@ def query_missing_accounting_rules(
             continue
 
         for paired_event in lookup.paired_events(idx, treatment):
+            if is_digixdao_refund(paired_event) and (
+                paired_event.identifier in event_specific_treatments or (
+                    paired_event.event_type.serialize(), paired_event.event_subtype.serialize(),
+                    getattr(paired_event, 'counterparty', None),
+                ) in generic_treatments
+            ):
+                break
             if paired_event.identifier is not None:
                 paired_ids.add(paired_event.identifier)
 

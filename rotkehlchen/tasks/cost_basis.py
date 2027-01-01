@@ -107,6 +107,8 @@ from rotkehlchen.accounting.cost_basis.swap_lookahead import (
     EventBucketsCache,
     IgnoredAwarePairLookup,
     event_buckets,
+    is_digixdao_burn,
+    is_digixdao_refund,
     is_fiat_asset,
     pair_treatment,
     resolve_pair_lookahead,
@@ -2826,6 +2828,11 @@ class _CostBasisPass:
                 swap_proceeds.count_entire_amount_spend,
             )
         if rule is not None:
+            if (
+                rule.accounting_treatment == TxAccountingTreatment.SWAP and
+                is_digixdao_burn(event)
+            ):
+                return None, False, False
             counts_cost_basis = rule.taxable and rule.count_cost_basis_pnl
             count_entire_amount_spend = rule.taxable and rule.count_entire_amount_spend
             rate = (
@@ -4745,6 +4752,8 @@ def _detect_incomplete_swaps(
     wrapped_indices: list[int] = []
     for idx, ev in enumerate(events):
         groups.setdefault(ev.group_identifier, []).append(ev)
+        if is_digixdao_refund(ev) and rules.has_specific_rule(ev):
+            prepared.reserved_leg_ids.add(_leg_id(ev))
         if (
             ev.event_subtype in (
                 HistoryEventSubType.RETURN_WRAPPED, HistoryEventSubType.RECEIVE_WRAPPED,

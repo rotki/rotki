@@ -1,18 +1,20 @@
 """Accounting rule lookup shared by cost basis processing and realized PnL reads."""
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
+from rotkehlchen.chain.ethereum.modules.compound.constants import CPT_COMPOUND
 from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAccountingTreatment
-from rotkehlchen.db.accounting_rules import DBAccountingRules
+from rotkehlchen.db.accounting_rules import DBAccountingRules, compound_liquidation_payments
 from rotkehlchen.db.filtering import AccountingRulesFilterQuery
 from rotkehlchen.exchanges.margin import margin_position_rule
 from rotkehlchen.history.events.structures.onchain_event import OnchainEvent
+from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 
 if TYPE_CHECKING:
     from rotkehlchen.db.accounting_rules import RuleInformation
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
-    from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 
 
 class CostBasisRules:
@@ -33,11 +35,36 @@ class CostBasisRules:
             elif rule_info.event_ids is not None:
                 self._by_event.update(dict.fromkeys(rule_info.event_ids, rule_info))
 
+        self._liquidations: dict[int, RuleInformation] = {}
+        key = (HistoryEventType.RECEIVE, HistoryEventSubType.LIQUIDATE, CPT_COMPOUND)
+        if (
+            (reward := self._by_type.get(key)) is not None and
+            reward.rule.accounting_treatment == TxAccountingTreatment.SWAP
+        ):
+            # A liquidation swap starts at the tagged payment. Never apply the swap
+            # to an ordinary loan repayment or count unpaired collateral as income.
+            del self._by_type[key]
+            with nullcontext(cursor) if cursor is not None else database.conn.read_ctx() as read:
+                self._liquidations = dict.fromkeys(compound_liquidation_payments(
+                    cursor=read,
+                    overrides=self._by_event,
+                    repayment=self._by_type.get((
+                        HistoryEventType.SPEND, HistoryEventSubType.PAYBACK_DEBT, CPT_COMPOUND,
+                    )),
+                ), reward)
+
     def has_event_override(self, event_identifier: int) -> bool:
         return event_identifier in self._by_event
 
+    def has_specific_rule(self, event: HistoryBaseEntry) -> bool:
+        """A generic receipt rule alone should not prevent automatic swap pairing."""
+        return (event.identifier is not None and self.has_event_override(event.identifier)) or (
+            isinstance(event, OnchainEvent) and event.counterparty is not None and
+            (event.event_type, event.event_subtype, event.counterparty) in self._by_type
+        )
+
     def has_swap_rules(self) -> bool:
-        return any(
+        return bool(self._liquidations) or any(
             info.rule.accounting_treatment == TxAccountingTreatment.SWAP
             for rules in (self._by_type.values(), self._by_event.values())
             for info in rules
@@ -63,7 +90,9 @@ class CostBasisRules:
         """Resolve the matching `RuleInformation` directly from DB columns."""
         if (
             event_identifier is not None and
-            (rule_info := self._by_event.get(event_identifier)) is not None
+            (rule_info := (
+                self._by_event.get(event_identifier) or self._liquidations.get(event_identifier)
+            )) is not None
         ):
             return rule_info
 
