@@ -55,6 +55,7 @@ from rotkehlchen.locations.constants import (
     LOCATION_POLONIEX,
     LOCATION_TOTAL,
 )
+from rotkehlchen.oracles.structures import CurrentPriceOracle
 from rotkehlchen.tests.api.test_liquity import make_liquity_proxy_patch
 from rotkehlchen.tests.utils.api import (
     ASYNC_TASK_WAIT_TIMEOUT,
@@ -1925,6 +1926,10 @@ def test_balance_snapshot_saves_manual_prices_as_historical(
 
 @pytest.mark.vcr(match_on=['solana_rpc_matcher'])
 @pytest.mark.freeze_time('2026-04-01 08:00:00 GMT')
+# Keep the existing cassette name and its CoinGecko-only price queries.
+@pytest.mark.parametrize('current_price_oracles_order', [
+    pytest.param((CurrentPriceOracle.COINGECKO,), id=pytest.HIDDEN_PARAM),
+])
 @pytest.mark.parametrize('should_mock_current_price_queries', [False])
 @pytest.mark.parametrize('number_of_eth_accounts', [0])
 @pytest.mark.parametrize('solana_accounts', [[
