@@ -198,6 +198,7 @@ mod tests {
     use crate::coingecko::Coingecko;
     use crate::create_globaldb;
     use crate::create_test_userdb;
+    use crate::database::user_db::tests::test_password;
     use crate::database::DBHandler;
     use crate::globaldb::GlobalDB;
     use crate::session::tests::{active_session, temp_session_db};
@@ -241,15 +242,16 @@ mod tests {
 
         let path = user_db_path(data_dir.path(), "user0").unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let password: String = {
+        let password = test_password();
+        {
             let conn = Connection::open(path).unwrap();
-            let password: String = conn
-                .query_row("SELECT hex(randomblob(32))", [], |row| row.get(0))
-                .unwrap();
             conn.pragma_update(None, "key", &password).unwrap();
-            conn.execute_batch("CREATE TABLE settings(name TEXT); CREATE TABLE multisettings(name TEXT, value TEXT);").unwrap();
-            password
-        };
+            conn.execute_batch(
+                "CREATE TABLE settings(name TEXT);
+                 CREATE TABLE multisettings(name TEXT, value TEXT);",
+            )
+            .unwrap();
+        }
         let unlock = async |username: &str, password: &str| {
             unlock_user(
                 State(state.clone()),
@@ -267,7 +269,14 @@ mod tests {
             unlock("previous", &password).await,
             StatusCode::UNAUTHORIZED
         );
-        assert_eq!(unlock("user0", "").await, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            unlock("user0", &test_password()).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            state.userdb.read().await.username.as_deref(),
+            Some("previous")
+        );
         let writer = Connection::open(db).unwrap();
         writer
             .execute("UPDATE active_sessions SET sid = 'replacement'", [])
