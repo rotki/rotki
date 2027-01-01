@@ -3537,6 +3537,41 @@ def test_spam_list_update_clears_accounting(
     assert manager.list_issues() == []
 
 
+@pytest.mark.parametrize('before_flush', [True, False])
+def test_spam_marked_before_balance_commit(
+        database: DBHandler,
+        spam_candidate: EvmToken,
+        before_flush: bool,
+) -> None:
+    """An in-flight pass cannot commit stale metrics or settle a stop for newly ignored spam."""
+    from rotkehlchen.tasks import historical_balances
+
+    events = _init_cost_basis_db(database)
+    with database.user_write() as cursor:
+        _add_evm_event(
+            cursor, events, at=1, asset=spam_candidate,
+            event_type=HistoryEventType.RECEIVE if before_flush else HistoryEventType.SPEND,
+        )
+
+    target = '_flush_metrics_batch' if before_flush else '_finalize_processing'
+    commit = getattr(historical_balances, target)
+
+    def ignore_before_commit(**kwargs: Any) -> bool | None:
+        with database.user_write() as cursor:
+            database.add_to_ignored_assets(cursor, spam_candidate)
+        return commit(**kwargs)
+
+    with patch.object(historical_balances, target, side_effect=ignore_before_commit):
+        assert process_historical_balances(database, database.msg_aggregator) is False
+
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute('SELECT COUNT(*) FROM bucket_processing_stops').fetchone() == (0,)
+        if before_flush:
+            assert cursor.execute('SELECT COUNT(*) FROM event_metrics').fetchone() == (0,)
+    assert process_historical_balances(database, database.msg_aggregator)
+    assert DataIssuesManager(database).list_issues() == []
+
+
 @pytest.mark.usefixtures('queried_prices')
 @pytest.mark.parametrize('balances', [False, True])
 def test_spam_marked_during_accounting(

@@ -1134,20 +1134,26 @@ def process_historical_balances(
     if (total_events := len(events)) == 0 and not (forks and bucket_balances):
         log.debug('No events to process for historical balances')
         # Ignoring the last parent can leave derived metrics with no event to replay.
-        with database.user_write() as write_cursor:
-            _write_metrics_batch(write_cursor, [], from_ts, first_batch_written=False)
-        issues_manager = DataIssuesManager(database)
-        for kind in (IssueKind.NEGATIVE_BALANCE, IssueKind.REBASING_TOKEN):
-            issues_manager.resolve_event_issues_except(
-                kind=kind, still_active_keys=set(), from_ts=from_ts,
+        try:
+            with database.user_write() as write_cursor:
+                issues_manager.check_accounting_revision()
+                _write_metrics_batch(write_cursor, [], from_ts, first_batch_written=False)
+            for kind in (IssueKind.NEGATIVE_BALANCE, IssueKind.REBASING_TOKEN):
+                issues_manager.resolve_event_issues_except(
+                    kind=kind, still_active_keys=set(), from_ts=from_ts,
+                )
+            _finalize_processing(
+                database=database,
+                issues_manager=issues_manager,
+                modification_ts_at_start=modification_ts_at_start,
+                from_ts=from_ts,
+                stopped_buckets={},
+                serialized_single_exchange_labels=serialized_single_exchange_labels,
             )
-        _finalize_processing(
-            database=database,
-            modification_ts_at_start=modification_ts_at_start,
-            from_ts=from_ts,
-            stopped_buckets={},
-            serialized_single_exchange_labels=serialized_single_exchange_labels,
-        )
+        except StaleHistoryError:
+            _mark_balances_for_retry(database, from_ts)
+            return False
+
         if notify_completion:
             msg_aggregator.add_message(
                 message_type=WSMessageType.HISTORICAL_BALANCE_PROCESSING_COMPLETED,
@@ -1325,6 +1331,7 @@ def process_historical_balances(
             if applied_at_tie == 0 and len(metrics_batch) >= METRICS_BATCH_SIZE:
                 if not _flush_metrics_batch(
                     database=database,
+                    issues_manager=issues_manager,
                     metrics_batch=metrics_batch,
                     from_ts=from_ts,
                     first_batch_written=first_batch_written,
@@ -1337,6 +1344,7 @@ def process_historical_balances(
         apply_forks(ASSET_FORKS[-1].timestamp)
         if (len(metrics_batch) != 0 or not first_batch_written) and not _flush_metrics_batch(
             database=database,
+            issues_manager=issues_manager,
             metrics_batch=metrics_batch,
             from_ts=from_ts,
             first_batch_written=first_batch_written,
@@ -1362,6 +1370,7 @@ def process_historical_balances(
         _detect_unmatched_bridge_issues(database=database)
         _finalize_processing(
             database=database,
+            issues_manager=issues_manager,
             modification_ts_at_start=modification_ts_at_start,
             from_ts=from_ts,
             stopped_buckets=run_state.stops,
@@ -1531,6 +1540,7 @@ def _detect_unmatched_bridge_issues(database: DBHandler) -> None:
 
 def _finalize_processing(
         database: DBHandler,
+        issues_manager: DataIssuesManager,
         modification_ts_at_start: str | None,
         from_ts: TimestampMS | None,
         stopped_buckets: Mapping[BucketKey, BucketStop],
@@ -1549,6 +1559,7 @@ def _finalize_processing(
     processing and the stale marker is kept for the next run.
     """
     with database.user_write() as write_cursor:
+        issues_manager.check_accounting_revision()
         replace_bucket_stops(write_cursor=write_cursor, stops=stopped_buckets, from_ts=from_ts)
         write_cursor.execute(
             'DELETE FROM key_value_cache WHERE name=?',
@@ -1698,14 +1709,13 @@ def _flush_metrics_batch(
         metrics_batch: list[MetricRow],
         from_ts: TimestampMS | None,
         first_batch_written: bool,
+        issues_manager: DataIssuesManager | None = None,
 ) -> bool:
-    """Flush `metrics_batch` to DB, aborting cleanly as stale if a loaded event was deleted.
-
-    Returns True on success, or False if a foreign-key `IntegrityError` was caused by one or more
-    events disappearing from `history_events` while the pass ran. Other integrity errors re-raise.
-    """
+    """Retry if an accounting input changed or a loaded event was deleted before the flush."""
     try:
         with database.user_write() as write_cursor:
+            if issues_manager is not None:
+                issues_manager.check_accounting_revision()
             _write_metrics_batch(
                 write_cursor=write_cursor,
                 metrics_batch=metrics_batch,

@@ -547,6 +547,7 @@ class DataIssuesManager:
         resolved_at = _resolved_at_for(IssueState.RESOLVED)
         sources_clause, sources = _source_states_clause(IssueState.RESOLVED)
         with self.db.user_write() as write_cursor:
+            self.check_accounting_revision()
             for chunk, placeholders in get_query_chunks(data=list(assets)):
                 write_cursor.execute(
                     'UPDATE data_issues SET state = ?, resolved_at = ? WHERE kind = ? '
@@ -748,6 +749,7 @@ class DataIssuesManager:
         resolved_at = _resolved_at_for(IssueState.RESOLVED)
         sources_clause, sources = _source_states_clause(IssueState.RESOLVED)
         with self.db.user_write() as write_cursor:
+            self.check_accounting_revision()
             write_cursor.executemany(
                 'UPDATE data_issues SET state = ?, resolved_at = ? WHERE kind = ? '
                 'AND location = ? AND location_label = ? AND protocol = ? AND asset = ? '
