@@ -75,27 +75,17 @@ def _unlock_user(backend: BackendRunner, profile: str) -> None:
     backend.use_mock_rpc_nodes()
 
 
-@pytest.fixture(scope='module', name='small_cached_profile')
-def fixture_small_cached_profile():
-    return ensure_profile_cached(REPO_ROOT, 'small')
+@pytest.fixture(scope='module', params=['small', 'whale'])
+def cached_profile_entry(request: pytest.FixtureRequest) -> tuple[str, Path]:
+    profile = request.param
+    return profile, ensure_profile_cached(REPO_ROOT, profile)
 
 
-@pytest.fixture(scope='module', name='whale_cached_profile')
-def fixture_whale_cached_profile():
-    return ensure_profile_cached(REPO_ROOT, 'whale')
-
-
-@pytest.mark.parametrize(
-    ('profile', 'cached_fixture'),
-    [('small', 'small_cached_profile'), ('whale', 'whale_cached_profile')],
-)
 def test_harness_warmup_netvalue_with_pinned_clock(
-    tmp_path,
-    profile,
-    cached_fixture,
-    request,
+        tmp_path,
+        cached_profile_entry,
 ):
-    cached_profile = request.getfixturevalue(cached_fixture)
+    profile, cached_profile = cached_profile_entry
     expected = load_expected(cached_profile, profile)
     work_dir = tmp_path / profile
     data_dir = work_dir / 'data'
@@ -112,17 +102,11 @@ def test_harness_warmup_netvalue_with_pinned_clock(
     shutil.rmtree(data_dir, ignore_errors=True)
 
 
-@pytest.mark.parametrize(
-    ('profile', 'cached_fixture'),
-    [('small', 'small_cached_profile'), ('whale', 'whale_cached_profile')],
-)
 def test_harness_warmup_netvalue_rejects_empty_graph_without_scenario_clock(
-    tmp_path,
-    profile,
-    cached_fixture,
-    request,
+        tmp_path,
+        cached_profile_entry,
 ):
-    cached_profile = request.getfixturevalue(cached_fixture)
+    profile, cached_profile = cached_profile_entry
     expected = load_expected(cached_profile, profile)
     work_dir = tmp_path / f'{profile}-far'
     data_dir = work_dir / 'data'

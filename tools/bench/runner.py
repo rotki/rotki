@@ -39,12 +39,12 @@ class BackendRunner:
     """
 
     def __init__(
-        self,
-        repo_root: Path,
-        data_dir: Path,
-        log_dir: Path,
-        *,
-        bench_now: str | None = str(SCENARIO_NOW),
+            self,
+            repo_root: Path,
+            data_dir: Path,
+            log_dir: Path,
+            *,
+            bench_now: str | None = str(SCENARIO_NOW),
     ) -> None:
         self.repo_root = repo_root
         self.data_dir = data_dir
@@ -166,9 +166,9 @@ class BackendRunner:
         return self
 
     def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        traceback: TracebackType | None,
+            self,
+            exc_type: type[BaseException] | None,
+            exc: BaseException | None,
+            traceback: TracebackType | None,
     ) -> None:
         self.stop()

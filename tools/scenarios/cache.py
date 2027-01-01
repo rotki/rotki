@@ -11,6 +11,7 @@ build itself must stay pristine.
 """
 import hashlib
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Final
 
@@ -45,22 +46,28 @@ def cached_profile_path(key: str) -> Path | None:
 
 
 def new_build_dir(key: str) -> Path:
-    """A fresh build directory on the same filesystem as the cache so the
-    final move is atomic. Any stale leftover from an interrupted build is
-    removed."""
-    build_dir = CACHE_ROOT / f'{key}.building'
-    if build_dir.exists():
-        shutil.rmtree(build_dir)
-    build_dir.mkdir(parents=True)
-    return build_dir
+    """Create a unique build directory on the same filesystem as the cache so
+    the final move is atomic and concurrent builders never overwrite each other."""
+    CACHE_ROOT.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=f'{key}.building-', dir=CACHE_ROOT))
 
 
-def commit_build(key: str, build_dir: Path) -> Path:
-    """Mark a build complete and move it into its cache slot"""
+def commit_build(key: str, build_dir: Path, *, replace: bool = False) -> Path:
+    """Mark a build complete and move it into its cache slot."""
     (build_dir / BUILD_MARKER).touch()
-    if (target := CACHE_ROOT / key).exists():
+    target = CACHE_ROOT / key
+    if not replace and (target / BUILD_MARKER).exists():
+        shutil.rmtree(build_dir, ignore_errors=True)
+        return target
+    if replace and target.exists():
         shutil.rmtree(target)
-    build_dir.rename(target)
+    try:
+        build_dir.rename(target)
+    except OSError:
+        if not replace and (target / BUILD_MARKER).exists():
+            shutil.rmtree(build_dir, ignore_errors=True)
+            return target
+        raise
     return target
 
 

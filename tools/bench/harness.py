@@ -61,9 +61,9 @@ def load_expected(cached_profile: Path, profile: str) -> dict[str, Any]:
 
 
 def warmup_operations(
-    backend: BackendRunner,
-    profile: str,
-    expected: dict[str, Any],
+        backend: BackendRunner,
+        profile: str,
+        expected: dict[str, Any],
 ) -> None:
     """Single warmup pass for all profile operations (same path as run_block)."""
     for operation in [op for op in OPERATIONS if profile in op.profiles]:
@@ -73,11 +73,11 @@ def warmup_operations(
 
 
 def run_block(
-    repo_root: Path,
-    profile: str,
-    cached_profile: Path,
-    expected: dict[str, Any],
-    work_dir: Path,
+        repo_root: Path,
+        profile: str,
+        cached_profile: Path,
+        expected: dict[str, Any],
+        work_dir: Path,
 ) -> dict[str, float]:
     """Run one measurement block against the backend of the given checkout.
     Returns operation name → duration in ms."""
@@ -125,12 +125,12 @@ def run_block(
 
 
 def run_profile(
-    repo_root: Path,
-    profile: str,
-    cached_profile: Path,
-    blocks: int,
-    work_dir: Path,
-    label: str = '',
+        repo_root: Path,
+        profile: str,
+        cached_profile: Path,
+        blocks: int,
+        work_dir: Path,
+        label: str = '',
 ) -> dict[str, list[float]]:
     """Run the given number of blocks and aggregate samples per operation"""
     expected = load_expected(cached_profile, profile)

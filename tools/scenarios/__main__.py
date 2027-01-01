@@ -41,7 +41,7 @@ def build_command(args: argparse.Namespace) -> None:
         expected = builder.finalize(extra)
         GlobalDBHandler().conn.close()  # checkpoint the WAL before caching
         build_seconds = round(time.perf_counter() - start, 2)
-        cached = commit_build(key, build_dir)
+        cached = commit_build(key, build_dir, replace=args.force)
     else:
         expected = json.loads(
             (cached / 'users' / args.profile / 'expected.json').read_text(encoding='utf-8'),
