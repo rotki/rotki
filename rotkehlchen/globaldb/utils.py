@@ -52,7 +52,12 @@ def globaldb_get_setting_value(cursor: DBCursor, name: str, default_value: int) 
 
 
 def get_spam_asset_ids(cursor: DBCursor) -> set[str]:
-    """Read the explicit spam classifications for both supported token families."""
+    """Read explicit spam classifications, including during upgrades before Solana support."""
+    if globaldb_get_setting_value(cursor, 'version', GLOBAL_DB_VERSION) < 13:
+        return {row[0] for row in cursor.execute(
+            'SELECT identifier FROM evm_tokens WHERE protocol=?', (SPAM_PROTOCOL,),
+        )}
+
     return {row[0] for row in cursor.execute(
         'SELECT identifier FROM evm_tokens WHERE protocol=? '
         'UNION ALL SELECT identifier FROM solana_tokens WHERE protocol=?',
