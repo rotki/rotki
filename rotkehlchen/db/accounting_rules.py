@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from sqlcipher3 import dbapi2 as sqlcipher
 
+from rotkehlchen.accounting.cost_basis.multi_trade import multi_trades
 from rotkehlchen.accounting.cost_basis.swap_lookahead import (
     IgnoredAwarePairLookup,
     is_digixdao_refund,
@@ -948,16 +949,38 @@ def query_missing_accounting_rules(
                 ), swap))
 
         lookup = None
+        ignored_asset_ids: set[str] = set()
         if any(event_specific_treatments.values()) or any(generic_treatments.values()):
+            ignored_asset_ids = db.get_ignored_asset_ids(cursor)
             lookup = IgnoredAwarePairLookup(
                 events=related_events,
-                ignored_asset_ids=db.get_ignored_asset_ids(cursor),
+                ignored_asset_ids=ignored_asset_ids,
                 treat_eth2_as_eth=db.get_setting(cursor, 'treat_eth2_as_eth'),
             )
 
     # Re-evaluate the whole group on a partial cache miss. An outgoing leg may still be
     # cached after its receive leg or fees have been evicted.
     paired_ids: set[int] = set()
+    reserved_ids: set[int] = set()
+    if lookup is not None:
+        def resolve_multi_rule(
+                event: HistoryBaseEntry,
+        ) -> tuple[bool, TxAccountingTreatment | None]:
+            status, treatment = _resolve_accounting_treatment(
+                event, event_specific_treatments, generic_treatments,
+            )
+            return status == EventAccountingRuleStatus.HAS_RULE, treatment
+
+        for trade in multi_trades(related_events, resolve_multi_rule):
+            reserved_ids.update(leg.identifier for leg in trade.legs if leg.identifier is not None)
+            if not trade.has_conflicting_spends and all(
+                leg.asset.identifier not in ignored_asset_ids for leg in trade.legs
+            ):
+                paired_ids.update(
+                    leg.identifier for leg in trade.paired_receipts + trade.paired_fees
+                    if leg.identifier is not None
+                )
+
     for idx, event in enumerate(related_events):
         if event.identifier in paired_ids or _is_always_processed_event(event):
             _record_status(event.identifier, EventAccountingRuleStatus.PROCESSED)
@@ -968,7 +991,7 @@ def query_missing_accounting_rules(
             generic_treatments=generic_treatments,
         )
         _record_status(event.identifier, status)
-        if lookup is None or treatment not in (
+        if lookup is None or event.identifier in reserved_ids or treatment not in (
             TxAccountingTreatment.SWAP, TxAccountingTreatment.BASIS_TRANSFER,
         ):
             continue

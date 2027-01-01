@@ -1816,7 +1816,7 @@ def query_unpriced_basis(
 
     # A matched withdrawal can carry a later-dated purchase into an earlier sale.
     # Lookup by event, keeping the asset check for events with several cost rows.
-    # A missing swap or fee quote is recorded on the payment, not its receipt.
+    # A missing quote on a payment, fee or sibling receipt can affect the lot's cost.
     unpriced_inputs: set[int] = set()
     for event_id, created, raw_metadata in cursor.execute(
         'SELECT i.event_identifier, b.lot_created_id, b.lots_consumed_json FROM data_issues i '
@@ -1833,7 +1833,11 @@ def query_unpriced_basis(
             unpriced_inputs.add(event_id)
             continue
 
-        if ETH2_REWARD_AMOUNT in (metadata := parse_receive_metadata(raw_metadata)):
+        metadata = parse_receive_metadata(raw_metadata)
+        if SWAP_OUT_EVENT_ID in metadata:
+            # An unpriced receipt can also be the missing weight of sibling receipts.
+            unpriced_inputs.add(event_id)
+        if ETH2_REWARD_AMOUNT in metadata:
             # An exit may also move priced principal or create uncovered principal under
             # the same ID as the unpriced reward. Never claim an exact split for that ID.
             lot_id = str(event_id)
