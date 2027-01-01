@@ -3433,6 +3433,8 @@
       "refresh_error": "Could not refresh this issue",
       "remediation_history": "Automatic checks and fixes",
       "resolution_note": "Resolution note",
+      "spam_confirm": "rotki will ignore this token in balances and history and remove all its data issues.",
+      "spam_manual_balance": "Remove this token from manual balances before marking it as spam.",
       "title": "Issue details",
       "untracked_exchange_cause": "The event is a withdrawal from an exchange rotki does not track. Track the exchange and sync its history, or change the event to Receive / Payment.",
       "whats_wrong": "What's wrong"

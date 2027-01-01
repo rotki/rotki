@@ -3,7 +3,8 @@ import type { DataIssue } from '@/modules/history/data-issues/schemas';
 import type { RemediationTimelineItem } from '@/modules/history/data-issues/types';
 import type { InlineRemediationAction, RemediationRequest } from '@/modules/history/data-issues/use-data-issue-remediation-actions';
 import { RuiButton, RuiIcon } from '@rotki/ui-library';
-import { computed, onWatcherCleanup, useTemplateRef, watch } from 'vue';
+import { get } from '@vueuse/shared';
+import { computed, onWatcherCleanup, ref, useTemplateRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import AccountingAssistant from '@/modules/history/data-issues/components/AccountingAssistant.vue';
 import DataIssueAuditSection from '@/modules/history/data-issues/components/DataIssueAuditSection.vue';
@@ -20,7 +21,9 @@ import { dataIssueDivergenceKey } from '@/modules/history/data-issues/use-data-i
  * One issue's detail body, shared by both of its containers: the drawer on the data-issues page and
  * the bottom sheet in the pinned rail. Owns no open state, emitting `close` for each to interpret.
  */
-const { activeAction, issue, busy = false, failure, focusOnOpen = false, reviewContext, spamAssessment, succeededAction } = defineProps<{
+const spamOpen = defineModel<boolean>('spamOpen', { default: false });
+
+const { activeAction, issue, busy: actionBusy = false, failure, focusOnOpen = false, reviewContext, spamAssessment, succeededAction } = defineProps<{
   activeAction?: InlineRemediationAction;
   /** The inline action that last succeeded on the issue shown, said beside its buttons. */
   succeededAction?: InlineRemediationAction;
@@ -51,8 +54,10 @@ const emit = defineEmits<{
 
 const { t } = useI18n({ useScope: 'global' });
 
+const confirmingSpam = ref<boolean>(false);
 const content = useTemplateRef<HTMLDivElement>('content');
 
+const busy = computed<boolean>(() => actionBusy || get(confirmingSpam));
 const timeline = computed<RemediationTimelineItem[]>(() => (issue ? toTimelineItems(issue) : []));
 
 const hasInvestigation = computed<boolean>(() => issue?.autoRemediationAttempts.some(attempt => attempt.strategy === 'balance_divergence') ?? false);
@@ -80,6 +85,9 @@ watch([content, () => focusOnOpen], ([element, focus]) => {
     @keydown.esc="emit('escape', $event)"
   >
     <DataIssueDetailHeader
+      v-model:spam-open="spamOpen"
+      v-model:confirming-spam="confirmingSpam"
+      :busy="busy"
       :issue="issue"
       :spam-assessment="spamAssessment"
       @close="emit('close')"

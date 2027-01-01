@@ -48,9 +48,10 @@ const emit = defineEmits<{
 
 const { t } = useI18n({ useScope: 'global' });
 const review = ref<RemediationTimelineItem>();
+const spamOpen = ref<boolean>(false);
 
 function onEscape(event: KeyboardEvent): void {
-  if (event.defaultPrevented || modalOpen || get(review))
+  if (event.defaultPrevented || get(spamOpen) || modalOpen || get(review))
     return;
   event.stopPropagation();
   set(open, false);
@@ -64,13 +65,14 @@ function onEscape(event: KeyboardEvent): void {
     width="min(570px, 100vw)"
     temporary
     :aria-label="t('data_issues.detail.title')"
-    :stateless="!!review || modalOpen"
+    :stateless="!!review || modalOpen || spamOpen"
     position="right"
     class="flex flex-col"
     :class-names="{ content: 'flex flex-col' }"
     data-testid="data-issue-detail-drawer"
   >
     <DataIssueDetailContent
+      v-model:spam-open="spamOpen"
       :issue="issue"
       :focus-on-open="open"
       :active-action="activeAction"

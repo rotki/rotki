@@ -2,7 +2,7 @@
 import type { SpamAssessment } from './use-spam-assessments';
 import { RuiMenu } from '@rotki/ui-library';
 import { get } from '@vueuse/shared';
-import { computed, ref } from 'vue';
+import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import SpamAssessmentDetails from './SpamAssessmentDetails.vue';
 
@@ -13,6 +13,8 @@ import SpamAssessmentDetails from './SpamAssessmentDetails.vue';
  * Renders "Spam" for a token already marked as spam and "Likely spam" for a flagged estimate;
  * anything else renders nothing.
  */
+const open = defineModel<boolean>({ default: false });
+
 const { assessment, marked = false } = defineProps<{
   assessment?: SpamAssessment;
   marked?: boolean;
@@ -24,8 +26,6 @@ defineSlots<{
 }>();
 
 const { t } = useI18n({ useScope: 'global' });
-
-const open = ref<boolean>(false);
 
 const flagged = computed<boolean>(() => assessment?.status === 'ready' && assessment.prediction.flagged);
 

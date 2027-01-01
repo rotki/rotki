@@ -30,6 +30,7 @@ const emit = defineEmits<{
 const { t } = useI18n({ useScope: 'global' });
 
 const review = ref<RemediationTimelineItem>();
+const spamOpen = ref<boolean>(false);
 const panelFilters = ref<Filters>({});
 
 const pillLabels = usePillBarLabels();
@@ -358,9 +359,10 @@ onMounted(() => {
     <PinnedDetailSheet
       v-model="modelDrawerOpen"
       :label="t('data_issues.detail.title')"
-      :suspended="remediationModalOpen || modelResolveOpen"
+      :suspended="remediationModalOpen || modelResolveOpen || spamOpen"
     >
       <DataIssueDetailContent
+        v-model:spam-open="spamOpen"
         :issue="modelSelectedIssue"
         :active-action="activeRemediationAction"
         :succeeded-action="succeededRemediationAction"

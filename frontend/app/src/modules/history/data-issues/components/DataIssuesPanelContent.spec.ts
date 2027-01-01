@@ -533,6 +533,20 @@ describe('dataIssuesPanelContent', () => {
     expect(wrapper.emitted('close')).toHaveLength(1);
   });
 
+  it('should suspend the pinned sheet keyboard shortcuts only while the spam popover is open', async () => {
+    const wrapper = await createWrapper();
+    const detail = wrapper.getComponent(DataIssueDetailContent);
+    const sheet = wrapper.getComponent(PinnedDetailSheet);
+
+    detail.vm.$emit('update:spamOpen', true);
+    await nextTick();
+    expect(sheet.props('suspended')).toBe(true);
+
+    detail.vm.$emit('update:spamOpen', false);
+    await nextTick();
+    expect(sheet.props('suspended')).toBe(false);
+  });
+
   it('should suspend PinnedDetailSheet while a remediation modal or resolve dialog is open', async () => {
     const wrapper = await createWrapper();
 
