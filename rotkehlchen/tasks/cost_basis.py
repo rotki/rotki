@@ -224,7 +224,7 @@ from rotkehlchen.history.events.structures.types import (
     HistoryEventType,
 )
 from rotkehlchen.history.forks import ASSET_FORKS, fork_replay_start, is_prefork_bch, pending_forks
-from rotkehlchen.history.price import PriceHistorian
+from rotkehlchen.history.price import HISTORICAL_PRICE_BATCH, HistoricalPriceBatch, PriceHistorian
 from rotkehlchen.history.streams import is_stream
 from rotkehlchen.locations.constants import (
     LOCATION_BITCOIN,
@@ -596,6 +596,7 @@ class _PreparedEvents:
     fiat_asset_ids: dict[str, bool] = field(default_factory=dict)
     single_exchange_labels: Mapping[str, str] | None = None
     bucket_cache: EventBucketsCache | None = None
+    price_batch_ids: set[int] = field(default_factory=set)
     prices: dict[tuple[str, Timestamp], Price | None] = field(default_factory=dict)
 
 
@@ -627,6 +628,7 @@ class _CostBasisPass:
         self.rules = rules
         self.from_ts = from_ts
         self.prepared = prepared
+        self.price_batch: HistoricalPriceBatch | None = None
         self.tracked_eth_accounts = tracked_eth_accounts
         self.ignored_asset_ids: set[str] = set() if ignored_asset_ids is None else ignored_asset_ids  # noqa: E501
         self.method = settings.cost_basis_method.serialize()
@@ -845,6 +847,35 @@ class _CostBasisPass:
             ),
         )
 
+    def price_batch_for_second(
+            self,
+            events: Sequence[HistoryBaseEntry],
+            idx: int,
+            timestamp: Timestamp,
+    ) -> HistoricalPriceBatch | None:
+        """Collect likely quotes without looking up fallback swap legs or cache-only streams."""
+        if idx + 1 == len(events) or ts_ms_to_sec(events[idx + 1].timestamp) != timestamp:
+            return None
+
+        assets: set[Asset] = set()
+        for i in range(idx, len(events)):
+            event = events[i]
+            if ts_ms_to_sec(event.timestamp) != timestamp:
+                break
+            if (
+                event.identifier not in self.prepared.price_batch_ids or
+                event.asset.identifier in self.ignored_asset_ids or
+                (event.asset.identifier, timestamp) in self.prepared.prices or
+                is_stream(event) or self._is_fiat(event.asset)
+            ):
+                continue
+            assets.add(event.asset)
+
+        if len(assets) < 2:
+            return None
+
+        return HistoricalPriceBatch(timestamp, self.profit_currency, assets)
+
     def get_price(self, asset: Asset, timestamp: Timestamp) -> Price | None:
         """The price of the asset in the profit currency, or None if no oracle knows it.
 
@@ -866,11 +897,12 @@ class _CostBasisPass:
             return self.prepared.prices[key]
 
         try:
-            price: Price | None = PriceHistorian().query_historical_price(
-                from_asset=asset,
-                to_asset=self.profit_currency,
-                timestamp=timestamp,
-            )
+            with HISTORICAL_PRICE_BATCH.set(self.price_batch):
+                price: Price | None = PriceHistorian().query_historical_price(
+                    from_asset=asset,
+                    to_asset=self.profit_currency,
+                    timestamp=timestamp,
+                )
         except PriceQueryUnsupportedAsset:
             price = None
         except NoPriceForGivenTimestamp as e:
@@ -5159,6 +5191,17 @@ def _detect_incomplete_swaps(
                 single_exchange_labels=prepared.single_exchange_labels,
             )
         )
+        # A gas quote can start a batch before replay reaches an ignored swap or a
+        # basis transfer. Only include independent legs and the primary side of active swaps.
+        prepared.price_batch_ids.update(
+            ev.identifier for ev in other_events if (
+                ev.identifier is not None and ev.identifier not in prepared.reserved_leg_ids and
+                ev.amount > ZERO and (
+                    ev.event_type in (HistoryEventType.SPEND, HistoryEventType.RECEIVE) or
+                    ev.event_subtype == HistoryEventSubType.FEE
+                )
+            )
+        )
         if canada is not None:
             for transfer_legs in basis_transfer_slices:
                 canada.register_transfer(transfer_legs, ignored_asset_ids)
@@ -5175,6 +5218,11 @@ def _detect_incomplete_swaps(
                         prepared.skipped_endpoints.add(leg_id)
                         if cost_basis_pass.canada is not None:
                             cost_basis_pass.canada.excluded.add(leg_id)
+            else:
+                outgoing, incoming, *fees = slice_events
+                if cost_basis_pass.france is None and not cost_basis_pass._is_fiat(incoming.asset):
+                    prepared.price_batch_ids.add(_leg_id(outgoing))
+                prepared.price_batch_ids.update(map(_leg_id, fees))
 
         if (
             len(unpaired_swap_slice) > 0 and
@@ -6304,6 +6352,9 @@ def _process_cost_basis(
         return last_applied
 
     def apply_event(actor: _CostBasisPass, idx: int, event: HistoryBaseEntry) -> None:
+        ts = ts_ms_to_sec(event.timestamp)
+        if idx == 0 or ts_ms_to_sec(events[idx - 1].timestamp) != ts:
+            actor.price_batch = actor.price_batch_for_second(events, idx, ts)
         if forks:
             apply_forks(actor, event.timestamp)
         if isinstance(event, EthWithdrawalEvent) and event.is_exit_or_blocknumber == 0:

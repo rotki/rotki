@@ -9,7 +9,7 @@ from eth_utils import function_signature_to_4byte_selector, to_checksum_address
 from rotkehlchen.chain.evm.contracts import EvmContract
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.constants import ONE, ZERO
-from rotkehlchen.constants.assets import A_ETH, A_USD
+from rotkehlchen.constants.assets import A_ETH, A_ETH_POL, A_USD
 from rotkehlchen.constants.prices import ZERO_PRICE
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
 from rotkehlchen.errors.cause import FailureCause
@@ -972,6 +972,14 @@ class OnchainPriceOracle(HistoricalPriceOracleInterface):
                 eth_chain_id=None if to_asset == A_USD else to_token.chain_id,
             )
         except PriceQueryUnsupportedAsset:
+            return False
+
+        # Historical Polygon gas costs first try the collection main asset, Ethereum POL.
+        # Before its launch only the member can have an on-chain price.
+        if (
+            from_token == A_ETH_POL and from_token.started is not None and
+            timestamp < from_token.started
+        ):
             return False
 
         from_inquirer = Inquirer().get_evm_manager(from_token.chain_id).node_inquirer

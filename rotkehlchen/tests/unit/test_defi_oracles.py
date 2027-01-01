@@ -33,6 +33,9 @@ from rotkehlchen.constants.assets import (
     A_DAI,
     A_DOGE,
     A_ETH,
+    A_ETH_EURE,
+    A_ETH_POL,
+    A_EUR,
     A_LINK,
     A_OP,
     A_POL,
@@ -42,6 +45,7 @@ from rotkehlchen.constants.assets import (
     A_WETH_ARB,
     A_WETH_BASE,
     A_WETH_OPT,
+    A_WPOL,
 )
 from rotkehlchen.constants.prices import ZERO_PRICE
 from rotkehlchen.errors.cause import FailureCause
@@ -62,6 +66,7 @@ from rotkehlchen.types import (
 )
 
 if TYPE_CHECKING:
+    from rotkehlchen.history.price import PriceHistorian
     from rotkehlchen.inquirer import Inquirer
 
 
@@ -449,6 +454,51 @@ def test_onchain_oracle_chunking_truncation_and_sentinel_decimals(inquirer_defi:
     assert len(probe_sizes) >= 3  # 1st truncated + 2 split halves + remaining chunk
     assert tokens[0] not in prices  # SENTINEL_DECIMALS=255 and decimals=None skipped cleanly
     assert len(prices) == 28
+
+
+def test_prelaunch_pol_skips_ethereum_block_lookup(inquirer_defi: Inquirer) -> None:
+    assert (oracle := inquirer_defi._onchain) is not None
+    assert (started := A_ETH_POL.resolve_to_evm_token().started) is not None
+    ethereum = inquirer_defi.get_evm_manager(ChainID.ETHEREUM).node_inquirer
+    polygon = inquirer_defi.get_evm_manager(ChainID.POLYGON_POS).node_inquirer
+    before = Timestamp(started - 1)
+    with (
+        patch.object(ethereum, 'get_blocknumber_by_time', return_value=20000000) as eth_block,
+        patch.object(polygon, 'get_blocknumber_by_time', return_value=50000000) as polygon_block,
+    ):
+        assert oracle.can_query_history(A_ETH_POL, A_USD, before) is False
+        eth_block.assert_not_called()
+        assert oracle.can_query_history(A_POL, A_USD, before) is True
+        polygon_block.assert_called_once_with(before)
+        assert oracle.can_query_history(A_ETH_POL, A_USD, started) is True
+        eth_block.assert_called_once_with(started)
+
+
+@pytest.mark.parametrize('should_mock_price_queries', [False])
+def test_prelaunch_pol_eur_prices_native_token_and_quote(
+        inquirer_defi: Inquirer,
+        price_historian: PriceHistorian,
+) -> None:
+    """Only the EURe quote needs an Ethereum block when pricing Polygon gas before POL."""
+    price_historian.set_oracles_order([HistoricalPriceOracle.ONCHAIN])
+    oracle = price_historian._onchain
+    ethereum = inquirer_defi.get_evm_manager(ChainID.ETHEREUM).node_inquirer
+    polygon = inquirer_defi.get_evm_manager(ChainID.POLYGON_POS).node_inquirer
+    ts = Timestamp(1640356430)
+    wpol = A_WPOL.resolve_to_evm_token().evm_address
+    eure = A_ETH_EURE.resolve_to_evm_token().evm_address
+    with (
+        patch.object(ethereum, 'get_blocknumber_by_time', return_value=14000000) as eth_block,
+        patch.object(polygon, 'get_blocknumber_by_time', return_value=23000000) as polygon_block,
+        patch.object(oracle, '_query_historical_chain_usd', side_effect=[
+            {wpol: FVal('2.4')}, {eure: FVal('1.2')},
+        ]) as prices,
+    ):
+        assert price_historian.query_historical_price(A_POL, A_EUR, ts) == 2
+
+    polygon_block.assert_called_once_with(ts)
+    eth_block.assert_called_once_with(ts)
+    assert [call.kwargs['token_addrs'] for call in prices.call_args_list] == [[wpol], [eure]]
 
 
 @pytest.mark.parametrize('should_mock_price_queries', [False])

@@ -2,6 +2,7 @@ import logging
 from collections import defaultdict
 from contextlib import suppress
 from contextvars import ContextVar
+from dataclasses import dataclass
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Final, NamedTuple
 
@@ -68,7 +69,7 @@ if TYPE_CHECKING:
     from rotkehlchen.externalapis.birdeye import Birdeye
     from rotkehlchen.externalapis.coingecko import Coingecko
     from rotkehlchen.externalapis.cryptocompare import Cryptocompare
-    from rotkehlchen.externalapis.defillama import Defillama
+    from rotkehlchen.externalapis.defillama import Defillama, DefillamaHistoricalBatch
     from rotkehlchen.externalapis.moralis import Moralis
     from rotkehlchen.history.price_oracles.coinbase import CoinbaseHistoricalPriceOracle
     from rotkehlchen.user_messages import MessagesAggregator
@@ -222,6 +223,65 @@ def query_price_or_use_default(
     return price
 
 
+@dataclass(slots=True)
+class HistoricalPriceBatch:
+    """Hints for one second of a sequential walk. Only the requested asset goes through
+    the historian, so speculative quotes cannot change cache priority or trigger fallbacks.
+    """
+    timestamp: Timestamp
+    target: Asset
+    assets: set[Asset]
+    defillama: DefillamaHistoricalBatch | None = None
+
+    def uncached_assets(self, state: HistoricalOracleState) -> set[Asset]:
+        """Resolve ordinary collection members and omit already priced or complex positions."""
+        mains = AssetResolver.get_collection_main_assets({a.identifier for a in self.assets})
+        candidates = set()
+        for asset in self.assets:
+            try:
+                components = _daily_price_components(asset, mains.get(asset.identifier))
+                if components is None or len(components) > 1:
+                    continue
+                candidate = components[0][0] if components else asset
+                if candidate != self.target and not candidate.is_fiat():
+                    candidates.add(candidate)
+            except (UnknownAsset, WrongAssetType):
+                continue  # Let the normal lookup handle the asset if it is needed.
+
+        def exclude_cached(
+                target: Asset,
+                timestamp: Timestamp,
+                sources: tuple[HistoricalPriceOracle, ...],
+                distance: int,
+        ) -> None:
+            for quote in GlobalDBHandler.get_historical_prices(
+                query_data=[(asset, target, timestamp) for asset in candidates],
+                source=set(sources),
+                max_seconds_distance=distance,
+                same_day=SAME_DAY_PRICES.get(),
+            ):
+                if quote is not None:
+                    candidates.discard(quote.from_asset)
+
+        exclude_cached(self.target, self.timestamp, state.cache_sources, HOUR_IN_SECONDS)
+        if daily_sources := state.daily_sources:
+            exclude_cached(
+                self.target, timestamp_to_daystart_timestamp(self.timestamp), daily_sources, 0,
+            )
+        oracle = state.oracles[0]
+        if oracle in USD_PRICE_ORACLES and self.target != A_USD and self.target.is_fiat():
+            exclude_cached(A_USD, self.timestamp, (oracle,), HOUR_IN_SECONDS)
+        return {
+            asset for asset in candidates if (oracle, self.timestamp) not in
+            GlobalDBHandler.get_historical_price_misses(asset, (self.timestamp,))
+        }
+
+
+HISTORICAL_PRICE_BATCH: Final[ContextVar[HistoricalPriceBatch | None]] = ContextVar(
+    'historical_price_batch', default=None,
+)
+
+
 class HistoricalOracleState(NamedTuple):
     """The oracle order and the matching oracle instances.
 
@@ -231,6 +291,18 @@ class HistoricalOracleState(NamedTuple):
     """
     oracles: tuple[HistoricalPriceOracle, ...]
     instances: list[HistoricalPriceOracleInstance]
+
+    @property
+    def cache_sources(self) -> tuple[HistoricalPriceOracle, ...]:
+        """Keep legacy CryptoCompare history available after its removal from the defaults."""
+        sources = (HistoricalPriceOracle.MANUAL, HistoricalPriceOracle.XRATESCOM, *self.oracles)
+        if HistoricalPriceOracle.CRYPTOCOMPARE not in self.oracles:
+            return (*sources, HistoricalPriceOracle.CRYPTOCOMPARE)
+        return sources
+
+    @property
+    def daily_sources(self) -> tuple[HistoricalPriceOracle, ...]:
+        return tuple(source for source in self.oracles if source in DAILY_GRANULARITY_ORACLES)
 
 
 class PriceHistorian:
@@ -546,23 +618,12 @@ class PriceHistorian:
         state = instance._oracle_state
         assert state is not None, 'PriceHistorian should never be called before setting the oracles'  # noqa: E501
         oracles, oracle_instances = state.oracles, state.instances
-        # try to get the price from the cache using only enabled historical sources
-        sources = (
-            HistoricalPriceOracle.MANUAL,
-            HistoricalPriceOracle.XRATESCOM,
-            *oracles,
-        )
-        if HistoricalPriceOracle.CRYPTOCOMPARE not in oracles:
-            # Consider cached cryptocompare prices if they exist. We removed it
-            # from the oracle list since they went paid.
-            sources = (*sources, HistoricalPriceOracle.CRYPTOCOMPARE)
-
         if (cached_price_entry := GlobalDBHandler.get_historical_price(
             from_asset=from_asset,
             to_asset=to_asset,
             timestamp=timestamp,
             max_seconds_distance=HOUR_IN_SECONDS,
-            sources=sources,
+            sources=state.cache_sources,
             same_day=SAME_DAY_PRICES.get() or (from_is_fiat and to_is_fiat),
         )) is not None:
             return cached_price_entry.price
@@ -575,7 +636,7 @@ class PriceHistorian:
             to_asset=to_asset,
             timestamp=daystart_ts,
             max_seconds_distance=0,
-            sources=tuple(source for source in sources if source in DAILY_GRANULARITY_ORACLES),
+            sources=state.daily_sources,
         )) is not None:
             return cached_price_entry.price
 

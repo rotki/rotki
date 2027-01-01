@@ -1,5 +1,6 @@
 import json
 import logging
+from dataclasses import dataclass, field
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Final, Literal
 
@@ -10,7 +11,7 @@ from rotkehlchen.constants.assets import A_USD
 from rotkehlchen.constants.prices import ZERO_PRICE
 from rotkehlchen.constants.timing import HOUR_IN_SECONDS
 from rotkehlchen.db.settings import CachedSettings
-from rotkehlchen.errors.asset import UnknownAsset, UnsupportedAsset
+from rotkehlchen.errors.asset import UnknownAsset, UnsupportedAsset, WrongAssetType
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import RemoteError, cause_for_status
 from rotkehlchen.errors.price import NoPriceForGivenTimestamp, PriceQueryUnsupportedAsset
@@ -18,7 +19,8 @@ from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.externalapis.interface import ExternalServiceWithApiKeyOptionalDB
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.deserialization import deserialize_price
-from rotkehlchen.history.price import PriceHistorian
+from rotkehlchen.history.price import HISTORICAL_PRICE_BATCH, PriceHistorian
+from rotkehlchen.history.types import HistoricalPriceOracle
 from rotkehlchen.inquirer import Inquirer
 from rotkehlchen.interfaces import HistoricalPriceOracleInterface
 from rotkehlchen.logging import RotkehlchenLogsAdapter
@@ -60,6 +62,13 @@ DEFILLAMA_FIRST_PRICE_TS_CACHE_SIZE: Final = 2048
 # /prices/historical can return the first sample up to six hours before its timestamp.
 DEFILLAMA_HISTORY_WINDOW: Final = 6 * HOUR_IN_SECONDS
 DEFILLAMA_UNTRACKED_HISTORY_CACHE_SECS: Final = 3600
+
+
+@dataclass(slots=True)
+class DefillamaHistoricalBatch:
+    """Fetch chunks on demand and share the raw responses for normal per-coin validation."""
+    pending: list[str]
+    responses: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 class Defillama(
@@ -497,6 +506,51 @@ class Defillama(
         ):
             self._first_price_ts_cache.add(coin_id, (Timestamp(raw_ts), now))
 
+    def _query_historical_coins(self, coin_id: str, timestamp: Timestamp) -> dict[str, Any]:
+        """Share a same-second request when Defillama is first in the oracle order.
+        Keep the response local until each coin actually reaches this oracle, including
+        through collection redirects. A missing coin still takes the usual fallback path.
+        """
+        if (
+            (batch := HISTORICAL_PRICE_BATCH.get()) is None or batch.timestamp != timestamp or
+            (state := PriceHistorian()._oracle_state) is None or
+            not state.oracles or state.oracles[0] != HistoricalPriceOracle.DEFILLAMA
+        ):
+            return self._query(module='prices', subpath=f'historical/{timestamp}/{coin_id}')
+
+        if (quotes := batch.defillama) is None:
+            pending = set()
+            for asset in batch.uncached_assets(state):
+                try:
+                    other = self._get_asset_id(asset.resolve_to_asset_with_oracles())
+                except (UnsupportedAsset, UnknownAsset, WrongAssetType):
+                    continue
+                if not self._has_no_history_at(other, timestamp):
+                    pending.add(other)
+            batch.defillama = quotes = DefillamaHistoricalBatch(sorted(pending, reverse=True))
+        elif coin_id in quotes.responses:
+            return quotes.responses[coin_id]
+
+        ids = [coin_id]
+        while quotes.pending and len(ids) < DEFILLAMA_CHUNK_SIZE:
+            if (other := quotes.pending.pop()) != coin_id and other not in quotes.responses:
+                ids.append(other)
+
+        try:
+            result = self._query(
+                module='prices', subpath=f'historical/{timestamp}/{",".join(ids)}',
+            )
+        except RemoteError as e:
+            if len(ids) == 1 or e.cause != FailureCause.REMOTE_REJECTED:
+                raise
+            # A rejected URL (e.g. too long) says nothing about an individual price.
+            quotes.pending.clear()
+            return self._query(module='prices', subpath=f'historical/{timestamp}/{coin_id}')
+
+        if len(ids) > 1 and isinstance(result, dict) and isinstance(result.get('coins'), dict):
+            quotes.responses.update(dict.fromkeys(ids, result))
+        return result
+
     def query_historical_price(
             self,
             from_asset: Asset,
@@ -545,10 +599,7 @@ class Defillama(
                 cacheable_miss=True,
             )
 
-        result = self._query(
-            module='prices',
-            subpath=f'historical/{timestamp}/{coin_id}',
-        )
+        result = self._query_historical_coins(coin_id, timestamp)
 
         prices, confirmed_no_data = self._deserialize_prices(
             result=result,
