@@ -77,6 +77,7 @@ contextBridge.exposeInMainWorld('interop', {
     ipcRenderer.send(IpcCommands.RENDERER_READY);
   },
   debugSettings: isDevelopment ? (): DebugSettings | undefined => debugSettings : undefined,
+  getLocaleCountryCode: (): string => ipcRenderer.sendSync(IpcCommands.SYNC_LOCALE_COUNTRY_CODE),
   apiUrl: (): string => ipcRenderer.sendSync(IpcCommands.SYNC_API_URL),
   metamaskImport: async () => ipcRenderer.invoke(IpcCommands.INVOKE_WALLET_IMPORT),
   openWalletConnectBridge: async () => ipcRenderer.invoke(IpcCommands.OPEN_WALLET_CONNECT_BRIDGE),

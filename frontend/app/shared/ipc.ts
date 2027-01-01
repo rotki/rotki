@@ -170,6 +170,7 @@ export interface Interop {
   restartBackend: (options: Partial<BackendOptions>, forceRestart?: boolean) => Promise<boolean>;
   setSelectedTheme: (selectedTheme: number) => Promise<boolean>;
   version: () => Promise<SystemVersion>;
+  getLocaleCountryCode: () => string;
   isMac: () => Promise<boolean>;
   config: (defaults: boolean) => Promise<Partial<BackendOptions>>;
   updateTray: (trayUpdate: TrayUpdate) => void;

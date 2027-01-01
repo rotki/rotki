@@ -24,6 +24,7 @@ function fillPremium(wizard: Harness['wizard']): void {
 describe('useCreateAccountWizard', () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   describe('choosing a path', () => {
@@ -148,7 +149,29 @@ describe('useCreateAccountWizard', () => {
       });
     });
 
-    it('should start in the currency the system locale suggests, with analytics on', () => {
+    it('should suggest euros in Madrid with a British browser and keep a manual change across steps', () => {
+      vi.spyOn(navigator, 'language', 'get').mockReturnValue('en-GB');
+      const options = new Intl.DateTimeFormat().resolvedOptions();
+      vi.spyOn(Intl.DateTimeFormat.prototype, 'resolvedOptions').mockReturnValue({ ...options, timeZone: 'Europe/Madrid' });
+      const { wizard } = createWizard(2, 'create');
+
+      expect(get(wizard.modelMainCurrency)).toBe('EUR');
+      set(wizard.modelMainCurrency, 'CAD');
+      wizard.prevStep();
+      wizard.nextStep();
+
+      expect(wizard.buildPayload().initialSettings.mainCurrency).toBe('CAD');
+    });
+
+    it('should use the region supplied by Electron', () => {
+      vi.stubGlobal('interop', { getLocaleCountryCode: () => 'JP' });
+      vi.spyOn(navigator, 'language', 'get').mockReturnValue('en-GB');
+      const { wizard } = createWizard(2, 'create');
+
+      expect(get(wizard.modelMainCurrency)).toBe('JPY');
+    });
+
+    it('should fall back to the browser locale in UTC, with analytics on', () => {
       vi.spyOn(navigator, 'language', 'get').mockReturnValue('de-DE');
       const { wizard } = createWizard(2, 'create');
 

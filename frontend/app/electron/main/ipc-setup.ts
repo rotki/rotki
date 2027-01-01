@@ -14,7 +14,7 @@ import { WalletImportHandlers } from '@electron/main/ipc-handlers/wallet-import-
 import { WalletBridgeHandlers } from '@electron/main/wallet-bridge-handlers';
 import { WalletBridgeWebSocketServer } from '@electron/main/ws';
 import { startPromise } from '@shared/utils';
-import { ipcMain } from 'electron';
+import { app, ipcMain } from 'electron';
 
 interface Callbacks {
   quit: () => Promise<void>;
@@ -125,6 +125,9 @@ export class IpcManager {
     });
     this.on(IpcCommands.SYNC_API_URL, (event) => {
       event.returnValue = this.systemHandlers.getApiUrl();
+    });
+    this.on(IpcCommands.SYNC_LOCALE_COUNTRY_CODE, (event) => {
+      event.returnValue = app.getLocaleCountryCode();
     });
     this.on(IpcCommands.PREMIUM_LOGIN, (_event, showPremium) => {
       callbacks.updatePremiumMenu(showPremium);
