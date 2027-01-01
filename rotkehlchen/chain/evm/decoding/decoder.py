@@ -6,6 +6,7 @@ from collections import Counter, defaultdict
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
 from eth_abi import decode as decode_abi
@@ -306,6 +307,12 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
         self.monerium = monerium
         self.dbevents = DBHistoryEvents(database)
         self.addresses_exceptions = addresses_exceptions or {}
+        self._token_rules: dict[bytes, EventDecoderFunction] = {
+            ERC20_OR_ERC721_APPROVE: self._maybe_decode_erc20_approve,
+            ERC20_OR_ERC721_TRANSFER: self._maybe_decode_erc20_721_transfer,
+            ERC1155_TRANSFER_SINGLE: self._maybe_decode_erc1155_transfer,
+            ERC1155_TRANSFER_BATCH: self._maybe_decode_erc1155_transfer,
+        }
         # Result of _is_spam_nft_transfer per contract, for the transaction being decoded
         self._nft_spam_verdicts: dict[tuple[ChecksumEvmAddress, TokenKind], bool | None] = {}
         TransactionDecoder.__init__(
@@ -318,12 +325,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             value_asset=value_asset,
             rules=EvmDecodingRules(
                 address_mappings={},
-                event_rules=[
-                    self._maybe_decode_erc20_approve,
-                    self._maybe_decode_erc20_721_transfer,
-                    self._maybe_decode_erc1155_transfer,
-                    *event_rules,
-                ],
+                event_rules=event_rules.copy(),
                 input_data_rules={},
                 token_enricher_rules=[],
                 post_decoding_rules={},
@@ -599,11 +601,13 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
         if len(tx_log.topics) == 0:
             return None  # ignore anonymous events
 
-        for rule in self.rules.event_rules:
+        token_rule = self._token_rules.get(tx_log.topics[0])
+        rules = self.rules.event_rules
+        for rule in rules if token_rule is None else chain((token_rule,), rules):
             decoding_output, err = decode_safely(
                 handled_exceptions=self.possible_decoding_exceptions,
                 msg_aggregator=self.msg_aggregator,
-                tx_reference=str(transaction.tx_hash),
+                tx_reference=transaction.tx_hash,
                 blockchain=self.evm_inquirer.blockchain,
                 func=rule,
                 raise_on_error=strict,
@@ -650,7 +654,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             self.msg_aggregator,
             self.evm_inquirer.blockchain,
             method,
-            str(context.transaction.tx_hash),
+            context.transaction.tx_hash,
             *(context, *args),
             raise_on_error=strict,
         )
@@ -702,7 +706,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             result_events, is_err = decode_safely(
                 handled_exceptions=self.possible_decoding_exceptions,
                 msg_aggregator=self.msg_aggregator,
-                tx_reference=str(transaction.tx_hash),
+                tx_reference=transaction.tx_hash,
                 blockchain=self.evm_inquirer.blockchain,
                 func=rule,
                 raise_on_error=strict,
@@ -865,11 +869,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
         for idx, tx_log in enumerate(tx_receipt.logs):
             if (
                 monerium_special_handling_event is False and
-                self.evm_inquirer.chain_id in {
-                    ChainID.ETHEREUM,
-                    ChainID.GNOSIS,
-                    ChainID.POLYGON_POS,
-                } and
+                self.addresses_exceptions and
                 (block_number := self.addresses_exceptions.get(tx_log.address)) is not None and
                 block_number < transaction.block_number
             ):
@@ -894,7 +894,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
                 result, is_err = decode_safely(
                     handled_exceptions=self.possible_decoding_exceptions,
                     msg_aggregator=self.msg_aggregator,
-                    tx_reference=str(context.transaction.tx_hash),
+                    tx_reference=context.transaction.tx_hash,
                     blockchain=self.evm_inquirer.blockchain,
                     func=input_rule,
                     raise_on_error=strict,
@@ -1956,7 +1956,7 @@ class EVMTransactionDecoder(TransactionDecoder['EvmTransaction', EvmDecodingRule
             transfer_enrich, err = decode_safely(
                 handled_exceptions=self.possible_decoding_exceptions,
                 msg_aggregator=self.msg_aggregator,
-                tx_reference=str(context.transaction.tx_hash),
+                tx_reference=context.transaction.tx_hash,
                 blockchain=self.evm_inquirer.blockchain,
                 func=enrich_call,
                 raise_on_error=strict,

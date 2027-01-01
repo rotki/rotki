@@ -15,12 +15,16 @@ from rotkehlchen.chain.evm.decoding.balancer.constants import CPT_BALANCER_V1
 from rotkehlchen.chain.evm.decoding.balancer.v1.decoder import Balancerv1CommonDecoder
 from rotkehlchen.chain.evm.decoding.constants import (
     CPT_ACCOUNT_DELEGATION,
+    ERC20_OR_ERC721_APPROVE,
     ERC20_OR_ERC721_TRANSFER,
+    ERC1155_TRANSFER_BATCH,
+    ERC1155_TRANSFER_SINGLE,
 )
 from rotkehlchen.chain.evm.decoding.interfaces import ReloadableCacheDecoderMixin
 from rotkehlchen.chain.evm.decoding.pendle.constants import CPT_PENDLE
 from rotkehlchen.chain.evm.decoding.pendle.decoder import PendleCommonDecoder
 from rotkehlchen.chain.evm.decoding.structures import (
+    DEFAULT_EVM_DECODING_OUTPUT,
     FAILED_ENRICHMENT_OUTPUT,
     TransferEnrichmentOutput,
 )
@@ -1092,6 +1096,41 @@ def test_decoding_before_protocol_caches_are_loaded(
         (HistoryEventType.TRANSFER, HistoryEventSubType.NONE),
     ]
     assert consume_errors(database.msg_aggregator) == []
+
+
+@pytest.mark.parametrize(('topic', 'expected_rule'), [
+    (ERC20_OR_ERC721_APPROVE, '_maybe_decode_erc20_approve'),
+    (ERC20_OR_ERC721_TRANSFER, '_maybe_decode_erc20_721_transfer'),
+    (ERC1155_TRANSFER_SINGLE, '_maybe_decode_erc1155_transfer'),
+    (ERC1155_TRANSFER_BATCH, '_maybe_decode_erc1155_transfer'),
+    (bytes(32), None),
+])
+def test_token_rule_dispatch(
+        ethereum_transaction_decoder: EthereumTransactionDecoder,
+        topic: bytes,
+        expected_rule: str | None,
+) -> None:
+    """Only the matching token rule runs before the general protocol rules."""
+    tx_log = EvmTxReceiptLog(log_index=0, data=b'', address=TEST_ADDR1, topics=[topic])
+    with patch(
+        'rotkehlchen.chain.evm.decoding.decoder.decode_safely',
+        return_value=(DEFAULT_EVM_DECODING_OUTPUT, False),
+    ) as decode:
+        ethereum_transaction_decoder.try_all_rules(
+            token=None,
+            tx_log=tx_log,
+            transaction=make_ethereum_transaction(),
+            decoded_events=[],
+            action_items=[],
+            all_logs=[tx_log],
+        )
+
+    expected = [] if expected_rule is None else [
+        getattr(ethereum_transaction_decoder, expected_rule),
+    ]
+    assert [call.kwargs['func'] for call in decode.call_args_list] == [
+        *expected, *ethereum_transaction_decoder.rules.event_rules,
+    ]
 
 
 def test_one_failing_enricher_does_not_hide_the_rest(
