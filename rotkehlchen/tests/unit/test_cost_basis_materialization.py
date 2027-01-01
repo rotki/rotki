@@ -12625,6 +12625,123 @@ def test_cost_basis_other_constraint_with_deleted_event(database: DBHandler) -> 
         ) is not None
 
 
+@pytest.mark.parametrize('should_mock_price_queries', [False])
+@pytest.mark.parametrize('ignored_leg', ['receive', 'fee', 'wrapped_deposit'])
+def test_price_batch_excludes_ignored_pairs(
+        database: DBHandler,
+        price_historian: PriceHistorian,
+        ignored_leg: str,
+) -> None:
+    """Batch gas with the active swap, excluding the ignored pair and the fallback asset."""
+    price_historian.set_oracles_order([HistoricalPriceOracle.DEFILLAMA])
+    _add_rule(
+        database, HistoryEventType.SPEND, HistoryEventSubType.FEE,
+        taxable=True, count_entire_amount_spend=True, count_cost_basis_pnl=True,
+    )
+    _add_rule(
+        database, HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED,
+        accounting_treatment=TxAccountingTreatment.BASIS_TRANSFER,
+    )
+    with database.user_write() as cursor:
+        database.add_to_ignored_assets(cursor, A_USDC)
+
+    tx_ref = make_evm_tx_hash()
+    legs = [(A_ETH, HistoryEventType.SPEND, HistoryEventSubType.FEE)]
+    if ignored_leg == 'wrapped_deposit':
+        legs.extend([
+            (A_USDC, HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_FOR_WRAPPED),
+            (A_DAI, HistoryEventType.RECEIVE, HistoryEventSubType.RECEIVE_WRAPPED),
+        ])
+    else:
+        received = A_USDC if ignored_leg == 'receive' else A_USDT
+        legs.extend([
+            (A_DAI, HistoryEventType.TRADE, HistoryEventSubType.SPEND),
+            (received, HistoryEventType.TRADE, HistoryEventSubType.RECEIVE),
+        ])
+        if ignored_leg == 'fee':
+            legs.append((A_USDC, HistoryEventType.TRADE, HistoryEventSubType.FEE))
+    legs.extend([
+        (A_BTC, HistoryEventType.TRADE, HistoryEventSubType.SPEND),
+        (A_MKR, HistoryEventType.TRADE, HistoryEventSubType.RECEIVE),
+    ])
+    with patch.object(price_historian._defillama, '_query', return_value={'coins': {
+        'coingecko:ethereum': {'price': '2000'},
+        'coingecko:bitcoin': {'price': '40000'},
+    }}) as query:
+        _process(
+            database=database,
+            method=CostBasisMethod.FIFO,
+            main_currency=A_USD,
+            events=[
+                _event(
+                    at=1, amount='1', asset=asset, event_type=event_type, event_subtype=subtype,
+                    tx_ref=tx_ref, sequence_index=idx, counterparty=CPT_GAS if idx == 0 else None,
+                ) for idx, (asset, event_type, subtype) in enumerate(legs)
+            ],
+        )
+
+    assert _rows(database, 'asset, direction') == [
+        ('ETH', 'spend'), ('BTC', 'spend'), (A_MKR.identifier, 'receive'),
+    ]
+    query.assert_called_once_with(
+        module='prices', subpath=f'historical/{_ts(1)}/coingecko:ethereum,coingecko:bitcoin',
+    )
+
+
+@pytest.mark.parametrize('should_mock_price_queries', [False])
+@pytest.mark.parametrize('llama_first', [True, False])
+def test_cost_basis_batches_defillama_prices(
+        database: DBHandler,
+        price_historian: PriceHistorian,
+        llama_first: bool,
+) -> None:
+    """Only combine same-second misses when Defillama has priority. The preferred
+    oracle, manual quotes, and the USD to EUR conversion still apply per asset.
+    """
+    sources = [HistoricalPriceOracle.DEFILLAMA, HistoricalPriceOracle.COINGECKO]
+    price_historian.set_oracles_order(sources if llama_first else sources[::-1])
+    ts = _ts(1)
+    tx_ref = make_evm_tx_hash()
+    GlobalDBHandler.add_historical_prices([
+        HistoricalPrice(
+            from_asset=asset, to_asset=A_EUR, price=Price(FVal(price)),
+            timestamp=ts, source=HistoricalPriceOracle.MANUAL,
+        ) for asset, price in ((A_USD, '0.8'), (A_BTC, '40000'))
+    ])
+    with (
+        patch.object(price_historian._defillama, '_query', return_value={'coins': {
+            'coingecko:ethereum': {'price': '2000'},
+            'coingecko:dai': {'price': '1'},
+        }}) as query,
+        patch.object(price_historian._coingecko, 'can_query_history', return_value=True),
+        patch.object(
+            price_historian._coingecko, 'query_historical_price', return_value=Price(FVal(2)),
+        ) as coingecko,
+    ):
+        _process(
+            database=database,
+            method=CostBasisMethod.FIFO,
+            main_currency=A_EUR,
+            events=[
+                _event(
+                    at=1, amount='1', asset=asset, event_type=HistoryEventType.RECEIVE,
+                    tx_ref=tx_ref, sequence_index=idx,
+                ) for idx, asset in enumerate((A_ETH, A_DAI, A_BTC))
+            ],
+        )
+
+    if llama_first:
+        query.assert_called_once_with(
+            module='prices', subpath=f'historical/{ts}/coingecko:ethereum,coingecko:dai',
+        )
+        coingecko.assert_not_called()
+        assert _rows(database, 'basis_per_unit') == [('1600',), ('0.8',), ('40000',)]
+    else:
+        query.assert_not_called()
+        assert [call.kwargs['from_asset'] for call in coingecko.call_args_list] == [A_ETH, A_DAI]
+        assert _rows(database, 'basis_per_unit') == [('2',), ('2',), ('40000',)]
+
+
 def test_price_swap_evaluates_legs_lazily(database: DBHandler) -> None:
     """Cost-basis swap pricing only queries the preferred leg and skips the unused leg."""
     swap1_tx = make_evm_tx_hash()

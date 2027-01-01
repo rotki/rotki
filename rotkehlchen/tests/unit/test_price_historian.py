@@ -66,7 +66,7 @@ from rotkehlchen.globaldb.handler import (
     _prioritize_manual_balances_query,
 )
 from rotkehlchen.globaldb.utils import set_token_spam_protocol
-from rotkehlchen.history.price import PriceHistorian
+from rotkehlchen.history.price import HISTORICAL_PRICE_BATCH, HistoricalPriceBatch, PriceHistorian
 from rotkehlchen.history.types import (
     DEFAULT_HISTORICAL_PRICE_ORACLES_ORDER,
     HistoricalPrice,
@@ -1198,6 +1198,146 @@ def test_historical_price_underlying_tokens_unpriced_when_a_leg_is_missing(
         max_seconds_distance=3600,
     )
     assert price is None
+
+
+@pytest.mark.parametrize('should_mock_price_queries', [False])
+@pytest.mark.parametrize(('source', 'quote', 'daily', 'batch_dai'), [
+    (HistoricalPriceOracle.COINGECKO, A_EUR, True, False),
+    (HistoricalPriceOracle.ONCHAIN, A_EUR, False, True),  # disabled source
+    (HistoricalPriceOracle.COINGECKO, A_USD, False, True),
+    (HistoricalPriceOracle.DEFILLAMA, A_USD, False, False),
+])
+def test_defillama_batch_cache_selection(
+        price_historian: PriceHistorian,
+        globaldb: GlobalDBHandler,
+        source: HistoricalPriceOracle,
+        quote: Asset,
+        daily: bool,
+        batch_dai: bool,
+) -> None:
+    """Only omit a quote when the historian can actually reuse it for the target currency."""
+    price_historian.set_oracles_order([
+        HistoricalPriceOracle.DEFILLAMA, HistoricalPriceOracle.COINGECKO,
+    ])
+    ts = Timestamp(1700823618)
+    globaldb.add_historical_prices([
+        HistoricalPrice(
+            from_asset=A_DAI, to_asset=quote, price=Price(FVal(2)), source=source,
+            timestamp=timestamp_to_daystart_timestamp(ts) if daily else ts,
+        ),
+        HistoricalPrice(
+            from_asset=A_USD, to_asset=A_EUR, price=Price(FVal('0.8')),
+            timestamp=ts, source=HistoricalPriceOracle.MANUAL,
+        ),
+    ])
+    with (
+        HISTORICAL_PRICE_BATCH.set(HistoricalPriceBatch(ts, A_EUR, {A_ETH, A_DAI})),
+        patch.object(price_historian._defillama, '_query', return_value={'coins': {
+            'coingecko:ethereum': {'price': '2000'},
+            'coingecko:dai': {'price': '1'},
+        }}) as query,
+    ):
+        assert price_historian.query_historical_price(A_ETH, A_EUR, ts) == 1600
+        expected = FVal('0.8') if batch_dai else FVal('1.6') if quote == A_USD else FVal(2)
+        assert price_historian.query_historical_price(A_DAI, A_EUR, ts) == expected
+
+    coins = 'coingecko:ethereum,coingecko:dai' if batch_dai else 'coingecko:ethereum'
+    query.assert_called_once_with(module='prices', subpath=f'historical/{ts}/{coins}')
+
+
+@pytest.mark.parametrize('should_mock_price_queries', [False])
+def test_defillama_batch_chunking_and_timestamps(price_historian: PriceHistorian) -> None:
+    """Only request another chunk on demand, and never reuse it for another second."""
+    price_historian.set_oracles_order([HistoricalPriceOracle.DEFILLAMA])
+    ts = Timestamp(1700823618)
+    later = Timestamp(ts + HOUR_IN_SECONDS + 1)
+    batch = HistoricalPriceBatch(ts, A_USD, {A_ETH, A_BTC, A_DAI, A_LINK})
+    with (
+        HISTORICAL_PRICE_BATCH.set(batch),
+        patch('rotkehlchen.externalapis.defillama.DEFILLAMA_CHUNK_SIZE', 2),
+        patch.object(price_historian._defillama, '_query', side_effect=[
+            {'coins': {'coingecko:ethereum': {'price': '2000'}, 'coingecko:bitcoin': {'price': '40000'}}},  # noqa: E501
+            {'coins': {'coingecko:dai': {'price': '1'}, 'coingecko:chainlink': {'price': '14'}}},
+            {'coins': {'coingecko:chainlink': {'price': '15'}}},
+        ]) as query,
+    ):
+        assert price_historian.query_historical_price(A_ETH, A_USD, ts) == 2000
+        assert price_historian.query_historical_price(A_BTC, A_USD, ts) == 40000
+        assert query.call_count == 1
+        assert price_historian.query_historical_price(A_DAI, A_USD, ts) == 1
+        assert price_historian.query_historical_price(A_LINK, A_USD, later) == 15
+        assert price_historian.query_historical_price(A_LINK, A_USD, ts) == 14
+
+    assert [call.kwargs['subpath'] for call in query.call_args_list] == [
+        f'historical/{ts}/coingecko:ethereum,coingecko:bitcoin',
+        f'historical/{ts}/coingecko:dai,coingecko:chainlink',
+        f'historical/{later}/coingecko:chainlink',
+    ]
+
+
+@pytest.mark.parametrize('should_mock_price_queries', [False])
+def test_defillama_batch_fallback_per_coin(
+        price_historian: PriceHistorian,
+        globaldb: GlobalDBHandler,
+) -> None:
+    """A missing coin falls back individually. Collection aliases share their main quote
+    and a speculative response must not be persisted before the asset is requested.
+    """
+    price_historian.set_oracles_order([
+        HistoricalPriceOracle.DEFILLAMA, HistoricalPriceOracle.COINGECKO,
+    ])
+    ts = Timestamp(1700823618)
+    globaldb.add_historical_price_misses(
+        from_asset=A_BTC, misses=[(HistoricalPriceOracle.DEFILLAMA, ts)],
+    )
+    batch = HistoricalPriceBatch(ts, A_USD, {A_WETH_ARB, A_ETH, A_DAI, A_BTC})
+    with (
+        HISTORICAL_PRICE_BATCH.set(batch),
+        patch.object(price_historian._defillama, '_query', side_effect=[
+            {'coins': {'coingecko:ethereum': {'price': '2000'}}},
+            {'coins': {'coingecko:dai': {'timestamp': int(ts) - 1}}},
+        ]) as query,
+        patch.object(price_historian._coingecko, 'can_query_history', return_value=True),
+        patch.object(
+            price_historian._coingecko, 'query_historical_price', return_value=Price(ONE),
+        ) as fallback,
+    ):
+        assert price_historian.query_historical_price(A_DAI, A_USD, ts) == ONE
+        assert globaldb.get_historical_price(A_ETH, A_USD, ts, 0) is None
+        assert price_historian.query_historical_price(A_WETH_ARB, A_USD, ts) == 2000
+
+    assert [call.kwargs['subpath'] for call in query.call_args_list] == [
+        f'historical/{ts}/coingecko:dai,coingecko:ethereum', 'first/coingecko:dai',
+    ]
+    fallback.assert_called_once_with(from_asset=A_DAI, to_asset=A_USD, timestamp=ts)
+
+
+@pytest.mark.parametrize('should_mock_price_queries', [False])
+@pytest.mark.parametrize('cause', [FailureCause.REMOTE_REJECTED, FailureCause.RATE_LIMITED])
+def test_defillama_batch_failure(price_historian: PriceHistorian, cause: FailureCause) -> None:
+    """Retry a rejected batch individually, but preserve rate limits for the caller."""
+    price_historian.set_oracles_order([HistoricalPriceOracle.DEFILLAMA])
+    ts = Timestamp(1700823618)
+    with (
+        HISTORICAL_PRICE_BATCH.set(HistoricalPriceBatch(ts, A_USD, {A_ETH, A_DAI})),
+        patch.object(price_historian._defillama, '_query', side_effect=[
+            RemoteError('Batch failed', cause=cause),
+            {'coins': {'coingecko:ethereum': {'price': '2000'}}},
+        ]) as query,
+    ):
+        if cause == FailureCause.RATE_LIMITED:
+            with pytest.raises(NoPriceForGivenTimestamp) as exc_info:
+                price_historian.query_historical_price(A_ETH, A_USD, ts)
+            assert exc_info.value.rate_limited is True
+            assert query.call_count == 1
+        else:
+            assert price_historian.query_historical_price(A_ETH, A_USD, ts) == 2000
+            assert query.call_count == 2
+            assert query.call_args.kwargs['subpath'] == f'historical/{ts}/coingecko:ethereum'
+
+    assert query.call_args_list[0].kwargs['subpath'] == (
+        f'historical/{ts}/coingecko:ethereum,coingecko:dai'
+    )
 
 
 def test_historical_price_collection_member_uses_main_asset(
