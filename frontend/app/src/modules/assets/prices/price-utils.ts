@@ -1,11 +1,15 @@
 import type { BigNumber } from '@rotki/common';
-import type { AssetPrices } from '@/modules/assets/prices/price-types';
 import type { AssetBalances } from '@/modules/balances/types/balances';
 import type {
   AssetProtocolBalances,
   BlockchainAssetBalances,
 } from '@/modules/balances/types/blockchain-balances';
 import type { BankConnectionBalances } from '@/modules/banks/types';
+import { type AssetPrice, type AssetPrices, DEFAULT_PRICE_SOURCE } from '@/modules/assets/prices/price-types';
+
+function balanceValue(balance: { amount: BigNumber; value: BigNumber }, price: AssetPrice): BigNumber {
+  return price.oracle === DEFAULT_PRICE_SOURCE || price.value?.gt(0) ? balance.amount.times(price.value) : balance.value;
+}
 
 export function updateBalancesPrices(
   balances: AssetProtocolBalances,
@@ -38,7 +42,7 @@ export function updateBalancesPrices(
       const balance = protocols[protocol];
       protocolResult[protocol] = {
         ...balance,
-        value: assetPrice.value?.gt(0) ? balance.amount.times(assetPrice.value) : balance.value,
+        value: balanceValue(balance, assetPrice),
       };
     }
     result[asset] = protocolResult;
@@ -67,7 +71,7 @@ export function updateExchangeBalancesPrices(
 
     result[asset] = {
       amount: assetInfo.amount,
-      value: assetPrice.value?.gt(0) ? assetInfo.amount.times(assetPrice.value) : assetInfo.value,
+      value: balanceValue(assetInfo, assetPrice),
     };
   }
   return result;
@@ -106,7 +110,7 @@ export function updateBlockchainAssetBalances(
   return result;
 }
 
-/** Each item, such as a manual balance or a bank account, valued at the given prices; one whose asset has no positive price keeps its value. */
+/** Revalue manual balances and bank accounts with the latest prices. */
 export function updateAssetValuePrices<T extends { asset: string; amount: BigNumber; value: BigNumber }>(data: readonly T[], prices: AssetPrices): T[] {
   return data.map((item) => {
     const assetPrice = prices[item.asset];
@@ -115,7 +119,7 @@ export function updateAssetValuePrices<T extends { asset: string; amount: BigNum
 
     return {
       ...item,
-      value: assetPrice.value?.gt(0) ? item.amount.times(assetPrice.value) : item.value,
+      value: balanceValue(item, assetPrice),
     };
   });
 }
