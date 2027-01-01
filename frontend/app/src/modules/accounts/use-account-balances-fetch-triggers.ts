@@ -2,8 +2,10 @@ import type { BlockchainAccountGroupWithBalance } from '@/modules/accounts/block
 import type { Collection } from '@/modules/core/common/collection';
 import { startPromise } from '@shared/utils';
 import { watchImmediate } from '@vueuse/core';
+import { get } from '@vueuse/shared';
 import { storeToRefs } from 'pinia';
 import { computed, type ComputedRef, type MaybeRefOrGetter, toValue } from 'vue';
+import { useAccountLoadState } from '@/modules/accounts/use-account-load-state';
 import { useBlockchainAccountLoading } from '@/modules/accounts/use-blockchain-account-loading';
 import { useBlockchainAccountsStore } from '@/modules/accounts/use-blockchain-accounts-store';
 import { useBalancesStore } from '@/modules/balances/use-balances-store';
@@ -40,23 +42,22 @@ export function useAccountBalancesFetchTriggers(
   const accountsStore = useBlockchainAccountsStore();
   const { accounts: accountsState } = storeToRefs(accountsStore);
   const { isChainSettled } = accountsStore;
+  const { ready } = useAccountLoadState();
 
   const { isLoadingActive } = useBlockchainAccountLoading(category);
 
   /**
-   * Whether an empty page is not the answer yet, so the table shows loading rather than "no accounts".
-   *
-   * @remarks
-   * Until a chain of the category has settled (its accounts read loaded or failed), nothing is known,
-   * and the page fetch that runs before the accounts land comes back empty. A failed read settles
-   * the chain too, so the table then shows the empty state or the fetch error instead of spinning.
+   * During the initial account read, wait for a chain in this category to load or fail.
+   * A new profile skips that read, so its empty page is final as soon as the page fetch finishes.
    */
   const awaitingAccounts = computed<boolean>(() => {
     if (toValue(accounts).data.length > 0)
       return false;
-    // with no chains known for the category there is nothing to wait on
+    if (toValue(isFetching))
+      return true;
+
     const categoryChains = toValue(chainIds);
-    return toValue(isFetching) || (categoryChains.length > 0 && !categoryChains.some(chain => isChainSettled(chain)));
+    return !get(ready) && categoryChains.length > 0 && !categoryChains.some(chain => isChainSettled(chain));
   });
 
   watchDebounced(isLoadingActive, async (isLoading, wasLoading) => {
