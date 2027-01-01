@@ -123,6 +123,17 @@ MANUALLY_MATCHABLE_ASSET_MAP: Final = {
 AMOUNT_DIFFERENCE_THRESHOLD: Final = FVal('0.1')  # 10% threshold for duplicate detection
 # extra_data key holding an asset movement's match or external resolution
 MATCHED_ASSET_MOVEMENT_KEY: Final = 'matched_asset_movement'
+# Wallet-side events, including legacy exchange deposits and withdrawals.
+RECEIPTS_FROM_EXCHANGE: Final = frozenset((
+    (HistoryEventType.RECEIVE, HistoryEventSubType.NONE),
+    (HistoryEventType.EXCHANGE_TRANSFER, HistoryEventSubType.RECEIVE),
+    (HistoryEventType.WITHDRAWAL, HistoryEventSubType.REMOVE_ASSET),
+))
+SENDS_TO_EXCHANGE: Final = frozenset((
+    (HistoryEventType.SPEND, HistoryEventSubType.NONE),
+    (HistoryEventType.EXCHANGE_TRANSFER, HistoryEventSubType.SPEND),
+    (HistoryEventType.DEPOSIT, HistoryEventSubType.DEPOSIT_ASSET),
+))
 
 
 def _amounts_within_threshold(amount_a: FVal, amount_b: FVal) -> bool:
@@ -1581,32 +1592,11 @@ def get_movement_candidate_exclusion_reason(
         ):
             return MovementCandidateRejection.PROTOCOL_COUNTERPARTY
 
-        if event.counterparty in EXCHANGES_CPT and (
-            event.extra_data is None or
-            event.extra_data.get('matched_asset_movement') is None
-        ) and (
-            (
-                is_deposit and
-                (
-                    (
-                        event.event_type == HistoryEventType.EXCHANGE_TRANSFER and
-                        event.event_subtype == HistoryEventSubType.RECEIVE
-                    ) or (
-                        event.event_type == HistoryEventType.WITHDRAWAL and
-                        event.event_subtype == HistoryEventSubType.REMOVE_ASSET
-                    )
-                )
-            ) or (
-                not is_deposit and
-                (
-                    (
-                        event.event_type == HistoryEventType.EXCHANGE_TRANSFER and
-                        event.event_subtype == HistoryEventSubType.SPEND
-                    ) or (
-                        event.event_type == HistoryEventType.DEPOSIT and
-                        event.event_subtype == HistoryEventSubType.DEPOSIT_ASSET
-                    )
-                )
+        if (
+            event.counterparty in EXCHANGES_CPT and
+            (event.extra_data or {}).get(MATCHED_ASSET_MOVEMENT_KEY) is None and
+            (event.event_type, event.event_subtype) in (
+                RECEIPTS_FROM_EXCHANGE if is_deposit else SENDS_TO_EXCHANGE
             )
         ):
             return MovementCandidateRejection.CONFLICTING_EXCHANGE_EVENT

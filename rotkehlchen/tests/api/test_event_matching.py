@@ -9,6 +9,7 @@ import requests
 from rotkehlchen.api.services.history import _split_matched_group
 from rotkehlchen.api.v1.types import IncludeExcludeFilterData, TaskName
 from rotkehlchen.chain.decoding.constants import CPT_GAS
+from rotkehlchen.chain.ethereum.constants import CPT_KRAKEN
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE_V3
 from rotkehlchen.constants import HOUR_IN_SECONDS
 from rotkehlchen.constants.assets import A_BAT, A_BTC, A_ETH, A_WETH
@@ -963,6 +964,17 @@ def test_get_possible_matches(rotkehlchen_api_server: APIServer) -> None:
                 event_subtype=HistoryEventSubType.APPROVE,
                 asset=matched_movement.asset,
                 amount=matched_movement.amount,
+            ), EvmEvent(  # A send to Kraken cannot match a withdrawal.
+                identifier=12,
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=matched_movement.timestamp,
+                location=LOCATION_ETHEREUM,
+                event_type=HistoryEventType.SPEND,
+                event_subtype=HistoryEventSubType.NONE,
+                counterparty=CPT_KRAKEN,
+                asset=A_ETH,
+                amount=matched_movement.amount,
             )],
         )
 
@@ -1058,6 +1070,17 @@ def test_protocol_counterparty_in_other_events_only(
                 amount=FVal('1'),
                 counterparty=CPT_AAVE_V3,
                 location_label=make_evm_address(),
+            ), EvmEvent(  # A receipt from Kraken cannot match a deposit.
+                identifier=3,
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=movement.timestamp,
+                location=LOCATION_ETHEREUM,
+                event_type=HistoryEventType.RECEIVE,
+                event_subtype=HistoryEventSubType.NONE,
+                counterparty=CPT_KRAKEN,
+                asset=A_ETH,
+                amount=movement.amount,
             )],
         )
 
