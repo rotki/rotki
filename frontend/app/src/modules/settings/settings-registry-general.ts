@@ -102,7 +102,18 @@ export const generalRegistry = {
     },
   }),
   ksmRpcEndpoint: general('ksmRpcEndpoint'),
-  mcpPrivacyMode: general('mcpPrivacyMode'),
+  mcpPrivacyMode: general('mcpPrivacyMode', {
+    anchor: SettingsHighlightIds.MCP_PRIVACY_MODE,
+    search: {
+      keywords: [
+        msg.$t('backend_settings.settings.mcp_server.privacy_mode.strict.title'),
+        msg.$t('backend_settings.settings.mcp_server.privacy_mode.balanced.title'),
+        msg.$t('backend_settings.settings.mcp_server.privacy_mode.raw.title'),
+      ],
+      tab: '/settings/mcp/',
+      titleKey: msg.$t('backend_settings.settings.mcp_server.privacy_mode.label'),
+    },
+  }),
   nftMediaPolicy: general('nftMediaPolicy', {
     anchor: SettingsHighlightIds.NFT_IMAGE_RENDERING,
     search: {
