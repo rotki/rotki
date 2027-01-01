@@ -174,19 +174,10 @@ export function useUsersApi(): UseUsersApiReturn {
   /**
    * Unlock colibri's copy of the user db, relocking first if it still holds one.
    *
-   * Colibri refuses to unlock while it holds any client and cannot say whose db that
-   * is: `unlock_user` never records the username, so a stale handle from a previous
-   * session and one belonging to another user are indistinguishable from here. Taking
-   * it fresh with our own credentials is the only way to know colibri ends up serving
-   * the user we just logged in as: colibri's gate authorizes any live session, so a
-   * handle left open would otherwise serve the previous user's assets to this one.
-   *
-   * Safe because this only ever runs on a fresh login or account creation, and core
-   * 409s those while any user is logged in. So core holds no unlocked user at this
-   * point, and whatever db colibri still has open is a leftover from a session that
-   * has already ended, never a live one. A resumed session takes the other branch and
-   * does not come through here at all. Should core ever allow two users to be logged
-   * in at once, this has to grow a real identity check before it relocks.
+   * A fresh login can find a leftover connection for this profile, or any profile
+   * when cookie authentication is disabled. Reopen it with the current credentials.
+   * In cookie mode Colibri handles a different profile itself after checking ownership
+   * and the new password. Resuming an existing session skips this step.
    *
    * Retried once. A second refusal is a genuine failure and rejects.
    */
