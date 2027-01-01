@@ -66,6 +66,9 @@ export const useStatisticsStore = defineStore('statistics', () => {
 
   const { getBalances, getLiabilities } = useAggregatedBalances();
 
+  const liveBalances = computed<AssetBalanceWithPriceAndChains[]>(() => getBalances());
+  const liabilityTotal = computed<BigNumber>(() => calculateSum(getLiabilities()));
+
   /**
    * Calculates the sum of balances using the `value` field (already in main currency)
    */
@@ -74,13 +77,13 @@ export const useStatisticsStore = defineStore('statistics', () => {
   }
 
   /** The value of the NFTs held on chain, or added as manual balances, in the main currency. */
-  const nftValue = computed<BigNumber>(() => calculateSum(getBalances().filter(({ asset }) => isCollectible(asset))));
+  const nftValue = computed<BigNumber>(() => calculateSum(get(liveBalances).filter(({ asset }) => isCollectible(asset))));
 
   const calculateTotalValue = (includeNft: MaybeRef<boolean> = false): ComputedRef<BigNumber> => computed<BigNumber>(() => {
     const balances = get(includeNft)
-      ? getBalances()
-      : getBalances().filter(item => !isCollectible(item.asset));
-    return calculateSum(balances).minus(calculateSum(getLiabilities()));
+      ? get(liveBalances)
+      : get(liveBalances).filter(item => !isCollectible(item.asset));
+    return calculateSum(balances).minus(get(liabilityTotal));
   });
 
   const totalNetWorth = calculateTotalValue(nftsInNetValue);
