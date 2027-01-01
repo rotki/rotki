@@ -3488,7 +3488,7 @@ def fixture_spam_candidate(database: DBHandler) -> EvmToken:
     """An ordinary token with no price that is flagged after its events have been saved."""
     return get_or_create_evm_token(
         userdb=database, chain_id=ChainID.ETHEREUM, evm_address=make_evm_address(),
-        name='Example', symbol='TEST', decimals=18,
+        name='Example', symbol='TEST', decimals=8,
     )
 
 
@@ -3540,6 +3540,22 @@ def test_spam_accounting_sync(
     assert DataIssuesManager(database).list_issues() == []
 
 
+def test_interrupted_spam_list_update(database: DBHandler) -> None:
+    """A lookup after a rolled-back batch must finish mirroring the newly published token."""
+    with (
+        patch.object(database, 'ignore_multiple_assets', side_effect=TaskCancelledError),
+        pytest.raises(TaskCancelledError),
+    ):
+        update_spam_assets(database, [{'address': (address := make_evm_address())}])
+
+    token = get_or_create_evm_token(database, address, ChainID.ETHEREUM)
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT 1 FROM assets WHERE identifier=?', (token.identifier,),
+        ).fetchone() == (1,)
+        assert token.identifier in database.get_ignored_asset_ids(cursor)
+
+
 def test_spam_list_update_clears_accounting(
         database: DBHandler,
         spam_candidate: EvmToken,
@@ -3563,6 +3579,8 @@ def test_spam_list_update_clears_accounting(
             data={'assets': [spam_candidate.identifier]},
         )
 
+    updated = EvmToken(spam_candidate.identifier)
+    assert (updated.name, updated.symbol, updated.decimals) == ('Example', 'TEST', 8)
     queried_prices.clear()
     assert process_cost_basis(database, database.msg_aggregator)
     assert queried_prices == []

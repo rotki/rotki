@@ -525,6 +525,16 @@ def get_or_create_solana_token(
     )
 
 
+def add_token_pending_profile(userdb: DBHandler, token: EvmToken | SolanaToken) -> None:
+    """Publish under get_or_create_token_lock and block cache hits until the profile commits."""
+    userdb.pending_token_identifiers.add(token.identifier)
+    try:
+        GlobalDBHandler.add_asset(token)
+    except InputError:
+        userdb.pending_token_identifiers.remove(token.identifier)
+        raise
+
+
 def _mirror_new_token(userdb: DBHandler, token: EvmToken | SolanaToken) -> None:
     """Finish the profile insert under get_or_create_token_lock before allowing cache hits."""
     with userdb.user_write() as write_cursor:
@@ -797,13 +807,7 @@ def _get_or_create_token(
                     message_type=WSMessageType.NEW_TOKEN_DETECTED,
                     data=data,
                 )
-            userdb.pending_token_identifiers.add(token.identifier)
-            try:
-                GlobalDBHandler.add_asset(token)
-            except InputError:
-                userdb.pending_token_identifiers.remove(token.identifier)
-                raise
-
+            add_token_pending_profile(userdb, token)
             token = token_class(token.identifier)
             _mirror_new_token(userdb, token)
 

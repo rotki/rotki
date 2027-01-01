@@ -6,6 +6,7 @@ from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.assets.asset import EvmToken
+from rotkehlchen.assets.utils import add_token_pending_profile
 from rotkehlchen.constants.resolver import (
     evm_address_to_identifier,
     identifier_to_evm_address,
@@ -155,7 +156,7 @@ def is_spam_contract(
 
 def update_spam_assets(db: DBHandler, assets_info: list[dict[str, Any]]) -> int:
     """Apply a spam list batch and return how many tokens were newly ignored."""
-    tokens_to_ignore: set[str] = set()
+    tokens: list[EvmToken] = []
     for info in assets_info:
         chain_name = info.get('chain')  # use name since in the future we may have non-EVM chains
         try:
@@ -164,7 +165,7 @@ def update_spam_assets(db: DBHandler, assets_info: list[dict[str, Any]]) -> int:
             log.error(f'Got unexpected chain name {chain_name} when deserializing spam asset data: {assets_info}')  # noqa: E501
             continue
 
-        evm_token = EvmToken.initialize(
+        tokens.append(EvmToken.initialize(
             address=info['address'],
             chain_id=chain,
             token_kind=TokenKind.ERC20,
@@ -172,25 +173,28 @@ def update_spam_assets(db: DBHandler, assets_info: list[dict[str, Any]]) -> int:
             decimals=info.get('decimals', 18),
             symbol=info.get('symbol', MISSING_SYMBOL_SPAM_TOKEN),
             protocol=SPAM_PROTOCOL,
-        )
+        ))
 
-        try:
-            evm_token.check_existence()
-        except UnknownAsset:  # token does not exist
-            GlobalDBHandler.add_asset(evm_token)
-        else:  # token exists, make sure it has spam protocol set
-            db_evm_token = EvmToken(evm_token.identifier)
-            if db_evm_token.protocol != SPAM_PROTOCOL:
-                GlobalDBHandler.edit_evm_token(entry=evm_token)
-        tokens_to_ignore.add(evm_token.identifier)
-
-    if len(tokens_to_ignore) == 0:
+    if len(tokens) == 0:
         return 0
 
-    with db.user_write() as write_cursor:
-        db.add_asset_identifiers(write_cursor, identifiers := list(tokens_to_ignore))
-        added = len(tokens_to_ignore - db.get_ignored_asset_ids(write_cursor))
-        deleted = db.ignore_multiple_assets(write_cursor, assets=identifiers)
+    with db.get_or_create_token_lock:
+        tokens_to_ignore: set[str] = set()
+        for token in tokens:
+            try:
+                token.check_existence()
+            except UnknownAsset:
+                add_token_pending_profile(db, token)
+            else:
+                if EvmToken(token.identifier).protocol != SPAM_PROTOCOL:
+                    GlobalDBHandler.edit_token_fields(token=token, fields={'protocol'})
+            tokens_to_ignore.add(token.identifier)
+
+        with db.user_write() as write_cursor:
+            db.add_asset_identifiers(write_cursor, identifiers := list(tokens_to_ignore))
+            added = len(tokens_to_ignore - db.get_ignored_asset_ids(write_cursor))
+            deleted = db.ignore_multiple_assets(write_cursor, assets=identifiers)
+        db.pending_token_identifiers.difference_update(tokens_to_ignore)
 
     if deleted > 0:
         db.msg_aggregator.add_message(
