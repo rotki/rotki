@@ -8,9 +8,7 @@ import { computed, type DefineComponent, defineComponent, h, nextTick, type Ref,
 import { OverlayMode } from '@/modules/history/balances/use-accounting-overlay';
 import HistoryEventsView from '@/modules/history/events/HistoryEventsView.vue';
 
-const groups = ref<Collection<HistoryEventRow>>(
-  createMock<Collection<HistoryEventRow>>({ data: [], found: 0, limit: 10, total: 0 }),
-);
+const groups = ref<Collection<HistoryEventRow>>({ data: [], found: 0, limit: 10, total: 0 });
 const processing = ref<boolean>(false);
 const refreshing = ref<boolean>(false);
 const duplicateHandlingStatus = ref<string | undefined>();
@@ -132,9 +130,9 @@ function stub(name: string, emits: string[] = [], props: string[] = []): DefineC
 const ViewButtonsStub = stub('HistoryEventsViewButtons', ['redecode', 'refresh', 'show:dialog'], ['loading', 'processing']);
 const TableActionsStub = stub('HistoryEventsTableActions', ['selection:action', 'update:action', 'update:locationLabels'], ['fields', 'ignoreStatus', 'selection']);
 const FiltersChipsStub = stub('HistoryEventsFiltersChips', ['refresh'], ['duplicateHandlingStatus', 'groupIdentifiers']);
-const VirtualTableStub = stub('HistoryEventsVirtualTable', ['clear-filters', 'refresh', 'refresh:block-event', 'set-page', 'show:dialog', 'update-event-ids'], ['duplicateHandlingStatus', 'hasActiveFilters', 'highlight', 'processing', 'source']);
+const VirtualTableStub = stub('HistoryEventsVirtualTable', ['clear-filters', 'refresh', 'refresh:block-event', 'set-page', 'show:dialog', 'update-event-ids'], ['duplicateHandlingStatus', 'hasActiveFilters', 'highlight', 'processing', 'source', 'tableHeightOffset']);
 const DialogContainerStub = stub('HistoryEventsDialogContainer', ['accounting-rule-refresh', 'bridge-matched', 'movement-matched'], ['eventHandlers', 'loading', 'sectionLoading', 'selectedEventIds']);
-const TablePageLayoutStub = stub('TablePageLayout', [], ['child', 'hideHeader', 'title']);
+const TablePageLayoutStub = stub('TablePageLayout', [], ['child', 'fillsHeight', 'hideHeader', 'title']);
 const OverlayToggleStub = stub('AccountingOverlayToggle', ['update:modelValue'], ['modelValue']);
 
 describe('modules/history/events/HistoryEventsView', () => {
@@ -162,6 +160,7 @@ describe('modules/history/events/HistoryEventsView', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    get(groups).data = [];
     set(processing, false);
     set(refreshing, false);
     set(duplicateHandlingStatus, undefined);
@@ -195,6 +194,20 @@ describe('modules/history/events/HistoryEventsView', () => {
     expect(layout.props('child')).toBe(true);
     expect(layout.props('hideHeader')).toBe(true);
     expect(view.find('sync-progress-panel-stub').exists()).toBe(false);
+  });
+
+  it.each([true, false])('should fill the available height only for populated main tables (mainPage=%s)', async (mainPage) => {
+    const view = mountView({ mainPage });
+    const layout = view.findComponent(TablePageLayoutStub);
+    const table = view.findComponent(VirtualTableStub);
+    expect(layout.props('fillsHeight')).toBe(false);
+    expect(table.props('tableHeightOffset')).toBe(0);
+
+    get(groups).data = [createMock<HistoryEventRow>()];
+    await nextTick();
+
+    expect(layout.props('fillsHeight')).toBe(mainPage);
+    expect(table.props('tableHeightOffset')).toBe(mainPage ? 'fill' : 0);
   });
 
   describe('what the table is asked to load', () => {

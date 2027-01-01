@@ -8,6 +8,7 @@ definePage({
   meta: {
     nav: { labelKey: msg.$t('navigation_menu.history_sub.events'), icon: 'lu-list', parent: '/history/', order: 10, drawer: 'history-events' },
     canNavigateBack: true,
+    scrollsItself: true,
     noteLocation: NoteLocation.HISTORY,
   },
 });

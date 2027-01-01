@@ -114,6 +114,8 @@ const {
   restrictions: () => restrictions,
 }, toggles, overlayMode);
 
+const fillsHeight = computed<boolean>(() => mainPage && get(groups).data.length > 0);
+
 useHistoryEventsOverlay(overlayMode, groups);
 
 const actions = useHistoryEventsActions({
@@ -208,6 +210,7 @@ if (section)
   <div>
     <TablePageLayout
       :hide-header="!mainPage"
+      :fills-height="fillsHeight"
       :child="!mainPage"
       :title="[t('navigation_menu.history'), usedTitle]"
       v-bind="$attrs"
@@ -222,94 +225,94 @@ if (section)
         />
       </template>
 
-      <div>
-        <div class="flex gap-4 items-start">
-          <section
-            class="flex-1 min-w-0"
-            data-testid="history-events-container"
-          >
-            <div
-              v-if="!mainPage"
-              class="flex items-center gap-x-1 mb-3 min-h-8"
-            >
-              <slot name="title">
-                <RefreshButton
-                  v-if="!section"
-                  :disabled="refreshing"
-                  :tooltip="t('transactions.refresh_tooltip')"
-                  @refresh="actions.refresh.all(true)"
-                />
-                <h3 class="text-base font-semibold text-rui-text m-0">
-                  {{ usedTitle }}
-                </h3>
-              </slot>
-            </div>
-
-            <div class="border border-rui-divider rounded-rui-card overflow-hidden bg-rui-surface">
-              <HistoryEventsTableActions
-                ref="tableActions"
-                v-model:filters="filters"
-                v-model:toggles="toggles"
-                class="mb-0! p-3 border-b border-rui-divider"
-                :action="action"
-                :location-labels="locationLabels"
-                :fields="fields"
-                :export-params="requestPayload"
-                :selection="selectionMode.state.value"
-                :ignore-status="ignoreStatus"
-                :rule-creation-blocker="ruleCreationBlocker"
-                @update:action="onActionChanged($event)"
-                @update:location-labels="onLocationLabelsChanged($event)"
-                @selection:action="handleSelectionAction($event)"
-              />
-
-              <HistoryEventsContextStrip
-                ref="contextStrip"
-                v-model:overlay-mode="overlayMode"
-                :group-identifiers="groupIdentifiers"
-                :duplicate-handling-status="duplicateHandlingStatus"
-                @refresh="actions.fetch.dataAndLocations()"
-              />
-
-              <HistoryEventsVirtualTable
-                v-model:sort="sort"
-                v-model:pagination="pagination"
-                :table-height-offset="tableHeightOffset"
-                :processing="processing || refreshing"
-                :source="tableSource"
-                :highlight="tableHighlight"
-                :has-active-filters="hasActiveFilters"
-                :empty-message="emptyMessage"
-                :duplicate-handling-status="duplicateHandlingStatus"
-                @clear-filters="clearFilters()"
-                @show:dialog="dialogContainer?.show($event)"
-                @refresh="handleRedecode($event)"
-                @refresh:block-event="actions.redecode.blocks($event)"
-                @refetch="refetch()"
-                @set-page="setPage($event)"
-                @update-event-ids="handleUpdateEventIds($event)"
-              />
-            </div>
-          </section>
+      <section
+        class="min-w-0"
+        :class="{ 'flex flex-1 flex-col': fillsHeight }"
+        data-testid="history-events-container"
+      >
+        <div
+          v-if="!mainPage"
+          class="flex items-center gap-x-1 mb-3 min-h-8"
+        >
+          <slot name="title">
+            <RefreshButton
+              v-if="!section"
+              :disabled="refreshing"
+              :tooltip="t('transactions.refresh_tooltip')"
+              @refresh="actions.refresh.all(true)"
+            />
+            <h3 class="text-base font-semibold text-rui-text m-0">
+              {{ usedTitle }}
+            </h3>
+          </slot>
         </div>
 
-        <HistoryEventsDialogContainer
-          ref="dialogContainer"
-          v-model:accounting-rule-to-edit="modelAccountingRuleToEdit"
-          :loading="processing"
-          :section-loading="sectionLoading"
-          :event-handlers="actions.dialogHandlers"
-          :selected-event-ids="selectedEventIds"
-          @accounting-rule-refresh="handleAccountingRuleRefresh()"
-          @bridge-matched="handleBridgeChanged()"
-          @movement-matched="handleMovementChanged()"
-        />
+        <div
+          class="border border-rui-divider rounded-rui-card overflow-hidden bg-rui-surface"
+          :class="{ 'flex flex-1 flex-col': fillsHeight }"
+        >
+          <HistoryEventsTableActions
+            ref="tableActions"
+            v-model:filters="filters"
+            v-model:toggles="toggles"
+            class="mb-0! p-3 border-b border-rui-divider"
+            :action="action"
+            :location-labels="locationLabels"
+            :fields="fields"
+            :export-params="requestPayload"
+            :selection="selectionMode.state.value"
+            :ignore-status="ignoreStatus"
+            :rule-creation-blocker="ruleCreationBlocker"
+            @update:action="onActionChanged($event)"
+            @update:location-labels="onLocationLabelsChanged($event)"
+            @selection:action="handleSelectionAction($event)"
+          />
 
-        <EventAssetPriceUpdateDialog
-          v-if="eventPriceUpdatePayload"
-          v-model="eventPriceUpdatePayload"
-        />
-      </div>
+          <HistoryEventsContextStrip
+            ref="contextStrip"
+            v-model:overlay-mode="overlayMode"
+            :group-identifiers="groupIdentifiers"
+            :duplicate-handling-status="duplicateHandlingStatus"
+            @refresh="actions.fetch.dataAndLocations()"
+          />
+
+          <HistoryEventsVirtualTable
+            v-model:sort="sort"
+            v-model:pagination="pagination"
+            :table-height-offset="fillsHeight ? 'fill' : tableHeightOffset"
+            :processing="processing || refreshing"
+            :source="tableSource"
+            :highlight="tableHighlight"
+            :has-active-filters="hasActiveFilters"
+            :empty-message="emptyMessage"
+            :duplicate-handling-status="duplicateHandlingStatus"
+            @clear-filters="clearFilters()"
+            @show:dialog="dialogContainer?.show($event)"
+            @refresh="handleRedecode($event)"
+            @refresh:block-event="actions.redecode.blocks($event)"
+            @refetch="refetch()"
+            @set-page="setPage($event)"
+            @update-event-ids="handleUpdateEventIds($event)"
+          />
+        </div>
+      </section>
     </TablePageLayout>
+
+    <HistoryEventsDialogContainer
+      ref="dialogContainer"
+      v-model:accounting-rule-to-edit="modelAccountingRuleToEdit"
+      :loading="processing"
+      :section-loading="sectionLoading"
+      :event-handlers="actions.dialogHandlers"
+      :selected-event-ids="selectedEventIds"
+      @accounting-rule-refresh="handleAccountingRuleRefresh()"
+      @bridge-matched="handleBridgeChanged()"
+      @movement-matched="handleMovementChanged()"
+    />
+
+    <EventAssetPriceUpdateDialog
+      v-if="eventPriceUpdatePayload"
+      v-model="eventPriceUpdatePayload"
+    />
   </div>
 </template>
