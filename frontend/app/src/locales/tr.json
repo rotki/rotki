@@ -6097,7 +6097,6 @@
       "redecode_with_options": "Seçeneklerle yeniden çözümle"
     },
     "alerts": {
-      "ignored_description": "Eşleştirilecek bir şey kalmadı. Yok saydığınız öğeleri geri yüklemek için açın.",
       "issues": {
         "auto_fix_duplicates": {
           "action": "İncele",
@@ -6132,15 +6131,16 @@
         "unmatched_bridges": {
           "action": "Eşleştir",
           "description": "Diğer zincirdeki karşılığı bulunmayan köprü transferleri.",
+          "review_ignored": "Yok sayılan köprü işlemlerini incele ({count})",
           "title": "Eşleştirilmemiş köprü işlemleri"
         },
         "unmatched_movements": {
           "action": "Eşleştir",
           "description": "Zincir üstü bir işlemle eşleştirilmemiş yatırma ve çekme işlemleri.",
+          "review_ignored": "Yok sayılan varlık hareketlerini incele ({count})",
           "title": "Eşleştirilmemiş varlık hareketleri"
         }
-      },
-      "review_ignored": "Yok sayılanları incele"
+      }
     },
     "dialog": {
       "add_tx": "İşlem hash'i ile işlem ekle",
