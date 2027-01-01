@@ -966,13 +966,16 @@ class DBHandler:
         """
 
         with self.conn.write_ctx() as write_cursor:
-            version, aave_checked, dates_checked, wrapped_checked = self.get_static_caches(
+            (
+                version, aave_checked, dates_checked, wrapped_checked, fees_checked,
+            ) = self.get_static_caches(
                 cursor=write_cursor,
                 names=(
                     DBCacheStatic.COST_BASIS_CALCULATION_VERSION,
                     DBCacheStatic.AAVE_V2_SUPPLY_MIGRATION_TS,
                     DBCacheStatic.LOT_DATES_MIGRATION_TS,
                     DBCacheStatic.WRAPPED_CONVERSIONS_MIGRATION_TS,
+                    DBCacheStatic.SPLIT_TRANSFER_FEES_MIGRATION_TS,
                 ),
             )
             # Before the setting existed all results were per-wallet, even though the
@@ -984,7 +987,7 @@ class DBHandler:
             if write_cursor.rowcount == 0 and version == str(COST_BASIS_CALCULATION_VERSION):
                 # Pre-release version 1 also covered passes without Aave V2 reserve tracking.
                 # Unchanged history never reaches the checkpoint compatibility check.
-                if None not in (aave_checked, dates_checked, wrapped_checked):
+                if None not in (aave_checked, dates_checked, wrapped_checked, fees_checked):
                     return
 
                 needs_rebuild = aave_checked is None and write_cursor.execute(
@@ -1015,6 +1018,19 @@ class DBHandler:
                     value=str(COST_BASIS_CALCULATION_VERSION),
                 )
 
+            if fees_checked is None:
+                # Match signatures can be unchanged for an incorrect UK pool. Include
+                # inferred transfers too, which need not have explicit history links.
+                if not needs_rebuild:
+                    needs_rebuild = write_cursor.execute(
+                        'SELECT 1 FROM event_cost_basis WHERE basis_source=? LIMIT 1',
+                        (BasisSource.TRANSFER_IN.value,),
+                    ).fetchone() is not None
+                self.set_static_cache(
+                    write_cursor=write_cursor,
+                    name=DBCacheStatic.SPLIT_TRANSFER_FEES_MIGRATION_TS,
+                    value=ts_now(),
+                )
             if wrapped_checked is None:
                 # The old rules could reprice principal even with no checkpoint to invalidate.
                 if not needs_rebuild:
@@ -1284,6 +1300,7 @@ class DBHandler:
                 DBCacheStatic.AAVE_V2_SUPPLY_MIGRATION_TS,
                 DBCacheStatic.LOT_DATES_MIGRATION_TS,
                 DBCacheStatic.WRAPPED_CONVERSIONS_MIGRATION_TS,
+                DBCacheStatic.SPLIT_TRANSFER_FEES_MIGRATION_TS,
                 DBCacheStatic.LAST_DELETE_PAST_CALENDAR_EVENTS,
                 DBCacheStatic.LAST_CREATE_REMINDER_CHECK_TS,
                 DBCacheStatic.LAST_GRAPH_DELEGATIONS_CHECK_TS,

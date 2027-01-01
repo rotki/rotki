@@ -400,3 +400,15 @@ def test_unscaled_transfer_preserves_exact_remainder() -> None:
         assert result.consumed[0].lot.amount == amount
         assert result.uncovered_amount == ZERO
         assert lots.amount_remaining('dst') == lots.basis_remaining('dst') == ZERO
+
+
+def test_acb_restore_wide_singleton() -> None:
+    """Restoring a partially consumed singleton must not reprice its remaining cost."""
+    settings = DBSettings(cost_basis_method=CostBasisMethod.ACB)
+    lots = BucketLots[str](settings)
+    lots.obtain('pool', 'first', FVal('21.001'), FVal(1000), Timestamp(1))
+    lots.extract('pool', A_ETH, FVal('21.001') / 21)
+    restored = BucketLots[str](settings)
+    restored.restore_state(*lots.serialize_state())
+    assert restored.amount_remaining('pool') == lots.amount_remaining('pool')
+    assert restored.basis_remaining('pool') == lots.basis_remaining('pool')
