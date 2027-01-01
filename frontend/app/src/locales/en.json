@@ -6413,13 +6413,14 @@
     "description": "These assets had an oracle price before but currently report none. Add a manual price to restore their value, exclude an asset you no longer value, or ignore an unwanted one.",
     "empty": "All prices resolved",
     "exclude": {
-      "confirm_message": "rotki stops looking up its price and leaves it out of your current balances and totals. Its history, past prices and profit and loss reports stay as they are.\nYou can include it again from the note under the dashboard assets.",
+      "confirm_label": "Exclude asset",
+      "confirm_message": "rotki stops checking the price and leaves {symbol} out of current balances and totals. History, past prices and profit and loss reports stay unchanged.\nYou can include {symbol} again below the asset list on your dashboard.",
       "confirm_title": "Exclude {symbol} from current valuation?",
       "error": "Could not exclude the asset: {message}",
       "label": "Exclude from current valuation"
     },
     "ignore": {
-      "confirm_message": "Ignoring hides the asset everywhere, including its history events, and leaves it out of accounting, so profit and loss reports change, also past ones.\nYou can unignore it later in Asset Management.",
+      "confirm_message": "rotki hides {symbol} and its history events and excludes it from accounting. This affects profit and loss reports for all years.\nUndo this in Asset Management.",
       "confirm_title": "Ignore {symbol}?",
       "label": "Ignore asset"
     },

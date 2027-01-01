@@ -32,6 +32,8 @@ const { t } = useI18n({ useScope: 'global' });
 
 const root = useTemplateRef<HTMLElement>('root');
 
+const paragraphs = computed<string[]>(() => question.message.split(/[\r\n]+/).filter(Boolean));
+
 const tone = computed<'warning' | 'error'>(() => question.tone ?? 'warning');
 
 const toneClass = computed<string>(() => get(tone) === 'error'
@@ -51,12 +53,12 @@ onMounted(() => {
     data-testid="inline-confirm"
     :class="layout === 'strip'
       ? ['flex items-center gap-2 rounded-sm px-2 py-1 border', toneClass]
-      : 'flex flex-col gap-3 p-4'"
+      : 'flex flex-col gap-5 p-4'"
     @keydown.esc.stop="emit('cancel')"
   >
     <div
       v-if="layout === 'panel'"
-      class="flex flex-col gap-1"
+      class="flex flex-col gap-2 text-pretty wrap-anywhere"
     >
       <p
         v-if="question.title"
@@ -64,8 +66,12 @@ onMounted(() => {
       >
         {{ question.title }}
       </p>
-      <p class="text-sm text-rui-text-secondary whitespace-pre-line wrap-anywhere">
-        {{ question.message }}
+      <p
+        v-for="(paragraph, index) in paragraphs"
+        :key="index"
+        class="text-sm text-rui-text-secondary"
+      >
+        {{ paragraph }}
       </p>
     </div>
     <span
@@ -76,7 +82,7 @@ onMounted(() => {
     </span>
     <div
       class="flex shrink-0 gap-2"
-      :class="{ 'justify-end': layout === 'panel' }"
+      :class="{ 'flex-wrap justify-end': layout === 'panel' }"
     >
       <RuiButton
         size="sm"
