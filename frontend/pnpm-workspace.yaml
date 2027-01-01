@@ -44,7 +44,7 @@ overrides:
   # GHSA-rfgr-cjwv-66j6, electron-updater and app-builder-lib pin ~7.7.3
   semver@>=7.0.0 <7.8.6: 7.8.6
   tinypool: 2.2.0
-  ws: 8.23.2
+  ws: 8.23.4
 
 patchedDependencies:
   app-builder-lib: patches/app-builder-lib.patch
@@ -158,5 +158,5 @@ catalog:
   vue-i18n: 11.4.28
   vue-router: 5.7.0
   vue-tsc: 3.4.1
-  ws: 8.23.2
+  ws: 8.23.4
   zod: 4.6.7
