@@ -2,6 +2,7 @@ import json
 import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from itertools import product
 from typing import TYPE_CHECKING, Any, Final, Literal
 from unittest.mock import patch
 
@@ -324,34 +325,28 @@ def _assert_breakdowns_reconcile(summary: dict[str, Any]) -> None:
         assert sum(r['num_events'] for r in rows) == totals['num_events'], name
 
 
-@pytest.mark.parametrize(
-    ('direction', 'event_type', 'event_subtype', 'entry_type', 'expected'),
-    [
-        (_D.RECEIVE, _T.STAKING, _S.REWARD, _E.HISTORY_EVENT, _C.STAKING_REWARD),
-        (_D.RECEIVE, _T.RECEIVE, _S.BLOCK_PRODUCTION, _E.ETH_BLOCK_EVENT, _C.STAKING_REWARD),
-        (_D.RECEIVE, _T.STAKING, _S.REWARD, _E.ETH_WITHDRAWAL_EVENT, _C.STAKING_REWARD),
-        (_D.RECEIVE, _T.RECEIVE, _S.AIRDROP, _E.EVM_EVENT, _C.INCOME),
-        (_D.SPEND, _T.SPEND, _S.FEE, _E.EVM_EVENT, _C.FEE),
-        (_D.SPEND, _T.TRADE, _S.FEE, _E.EVM_EVENT, _C.FEE),
-        (_D.SPEND, _T.WITHDRAWAL, _S.FEE, _E.ASSET_MOVEMENT_EVENT, _C.FEE),
-        (_D.SPEND, _T.TRADE, _S.SPEND, _E.EVM_EVENT, _C.DISPOSAL),
-        (_D.SPEND, _T.STAKING, _S.REMOVE_ASSET, _E.ETH_WITHDRAWAL_EVENT, _C.DISPOSAL),
-        (_D.SPEND, _T.SPEND, _S.NONE, _E.EVM_EVENT, _C.DISPOSAL),
-    ],
-)
+@pytest.mark.parametrize(('event_type', 'entry_type', 'receive_category'), [
+    (_T.STAKING, _E.HISTORY_EVENT, _C.STAKING_REWARD),
+    (_T.RECEIVE, _E.ETH_BLOCK_EVENT, _C.STAKING_REWARD),
+    (_T.STAKING, _E.ETH_WITHDRAWAL_EVENT, _C.STAKING_REWARD),
+    (_T.RECEIVE, _E.EVM_EVENT, _C.INCOME),
+    (_T.SPEND, _E.EVM_EVENT, _C.INCOME),
+    (_T.TRADE, _E.EVM_EVENT, _C.INCOME),
+    (_T.WITHDRAWAL, _E.ASSET_MOVEMENT_EVENT, _C.INCOME),
+])
 def test_classify_pnl_event_category(
-        direction: CostBasisDirection,
         event_type: HistoryEventType,
-        event_subtype: HistoryEventSubType,
         entry_type: HistoryBaseEntryType,
-        expected: PnlEventCategory,
+        receive_category: PnlEventCategory,
 ) -> None:
-    assert classify_pnl_event_category(
-        direction=direction,
-        event_type=event_type,
-        event_subtype=event_subtype,
-        entry_type=entry_type,
-    ) == expected
+    """Only spends distinguish fees from disposals. Only receipts can be staking rewards."""
+    for subtype in HistoryEventSubType:
+        assert classify_pnl_event_category(
+            _D.RECEIVE, event_type, subtype, entry_type,
+        ) == receive_category, subtype
+        assert classify_pnl_event_category(
+            _D.SPEND, event_type, subtype, entry_type,
+        ) == (_C.FEE if subtype == _S.FEE else _C.DISPOSAL), subtype
 
 
 @pytest.mark.parametrize(
@@ -387,35 +382,27 @@ def test_get_missing_lot_remainder(
     ) == expected
 
 
-@pytest.mark.parametrize(
-    ('rule', 'proceeds', 'realized_pnl', 'override', 'counts_cost_basis', 'expected'),
-    [
-        (_EXPENSE_ONLY_RULE, '100', '-100', False, None, False),
-        (_EXPENSE_ONLY_RULE, '100', '-40', False, None, False),
-        (_EXPENSE_ONLY_RULE, None, '-100', False, True, False),
-        (_EXPENSE_ONLY_RULE, '100', None, False, True, False),
-        (_NON_TAXABLE_RULE, '5', '-5', False, None, True),
-        (_EXPENSE_ONLY_RULE, '5', '-5', True, None, True),
-        (_EXPENSE_ONLY_RULE, '100', '-100', False, True, True),
-        (_EXPENSE_ONLY_RULE, '100', '-40', False, False, False),
-        (None, '100', '-100', False, None, True),
-    ],
-)
-def test_includes_lot_disposals(
-        rule: BaseEventSettings | None,
-        proceeds: FVal | str | None,
-        realized_pnl: FVal | str | None,
-        override: bool,
-        counts_cost_basis: bool | None,
-        expected: bool,
-) -> None:
-    assert includes_lot_disposals(
-        rule=rule,
-        proceeds=proceeds,
-        realized_pnl=realized_pnl,
-        is_swap_fee_override=override,
-        counts_cost_basis=counts_cost_basis,
-    ) is expected
+def test_includes_lot_disposals() -> None:
+    """Prices are mandatory. A persisted decision wins over rule edits and swap overrides."""
+    flags = (False, True)
+    for settings in (None, *product(flags, flags, flags)):
+        rule = None if settings is None else BaseEventSettings(*settings)
+        expense_only = rule is not None and (
+            rule.taxable and rule.count_entire_amount_spend and not rule.count_cost_basis_pnl
+        )
+        for proceeds, pnl, override, persisted in product(
+                (None, '100'), (None, '-40', '-100'), flags, (None, False, True),
+        ):
+            eligible = (override or not expense_only) if persisted is None else persisted
+            assert includes_lot_disposals(
+                rule=rule,
+                proceeds=proceeds,
+                realized_pnl=pnl,
+                is_swap_fee_override=override,
+                counts_cost_basis=persisted,
+            ) is (proceeds is not None and pnl is not None and eligible), (
+                settings, proceeds, pnl, override, persisted,
+            )
 
 
 def test_summary_aggregation_parity_and_fval_exactness(database: DBHandler) -> None:

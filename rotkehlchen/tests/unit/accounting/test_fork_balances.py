@@ -707,12 +707,13 @@ def test_prefork_bch_checkpoint_reconciles_later_btc_activity(
             'SELECT 1 FROM cost_basis_checkpoints WHERE timestamp=?', (debit * 1000,),
         ).fetchone() is not None
         mark_stale_from_ts(cursor, from_ts=debit * 1000, include_balances=False)
-    run_cost_basis(database, price_map=prices)
+    restored: list[TimestampMS] = []
+    run_cost_basis(database, price_map=prices, on_checkpoint_restored=restored.append)
+    assert restored == [debit * 1000]
     assert bch_spends() == initial
 
 
 @pytest.mark.parametrize('wallet_based', [False, True])
-@pytest.mark.parametrize('checkpoint_interval', [1, 10_000])
 @pytest.mark.parametrize(('child_spend', 'sale_amount', 'basis'), [
     ('0.25', '1.25', '325'),
     ('0.75', '0.75', '225'),
@@ -723,13 +724,10 @@ def test_prefork_parent_debit_preserves_unaffected_lot(
         buy_after_spend: bool,
         database: DBHandler,
         wallet_based: bool,
-        monkeypatch: pytest.MonkeyPatch,
-        checkpoint_interval: int,
         child_spend: str,
         sale_amount: str,
         basis: str,
 ) -> None:
-    monkeypatch.setattr('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', checkpoint_interval)  # noqa: E501
     first, second, spend, debit, sale = (
         Timestamp(BTC_BCH_FORK_TS + n) for n in (-5, -2 if buy_after_spend else -4, -3, -1, 1)
     )

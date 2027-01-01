@@ -43,10 +43,17 @@ from rotkehlchen.tests.utils.cost_basis_report import (
 )
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_evm_address, make_evm_tx_hash
-from rotkehlchen.tests.utils.wrapped import ADAI, AWETH, reserve_events
-from rotkehlchen.types import ChainID, Timestamp, TokenKind
+from rotkehlchen.tests.utils.wrapped import (
+    ADAI,
+    AWETH,
+    reserve_events,
+    run_reserve_credit,
+    run_reserve_principal,
+)
+from rotkehlchen.types import ChainID, Price, Timestamp, TokenKind
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from rotkehlchen.db.dbhandler import DBHandler
@@ -134,27 +141,10 @@ def test_french_reserve_principal(
 ) -> None:
     """An exhausted reserve remains known, even while another wallet has principal."""
     with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', interval):
-        run_cost_basis(database, [
-            *make_swap_events(JANUARY, spend=(A_EUR, '100'), receive=(A_WETH, '1')),
-            *reserve_events(FEBRUARY, supply=True),
-        ])
-        if other_wallet:
-            run_cost_basis(database, [
-                *make_swap_events(
-                    Timestamp(FEBRUARY + 1), spend=(A_EUR, '100'), receive=(A_WETH, '1'),
-                    location_label=TEST_ADDR2,
-                ),
-                *reserve_events(Timestamp(FEBRUARY + 2), supply=True, second_wallet=True),
-            ])
-        if first_return != '0':
-            run_cost_basis(database, reserve_events(
-                Timestamp(MARCH - 1), supply=False, amount=first_return,
-            ))
-
-        _, receipt, sale, _ = run_cost_basis(database, [
-            *reserve_events(MARCH, supply=False, amount=str(FVal('1.2') - FVal(first_return))),
-            *make_swap_events(AUGUST, spend=(A_WETH, '1.2'), receive=(A_EUR, '240')),
-        ], {(A_WETH, MARCH): 125, (AWETH, AUGUST): 200})
+        receipt, sale = run_reserve_principal(
+            database, A_EUR, purchase=JANUARY, supply=FEBRUARY, redemption=MARCH, sale_time=AUGUST,
+            first_return=first_return, other_wallet=other_wallet,
+        )
     entries = query_events_cost_basis(database, [receipt, sale])['entries']
     income = query_realized_pnl(database, HistoryEventFilterQuery.make(
         identifiers=[receipt],
@@ -420,29 +410,11 @@ def test_french_token_credit(
         credit: str,
 ) -> None:
     """A claim credited as a reward or bought separately is never earned again."""
-    add_accounting_rule(
-        database, HistoryEventType.RECEIVE, HistoryEventSubType.REWARD, CPT_AAVE_V2,
-    )
-    credited = Timestamp(FEBRUARY - 1 if credit == 'buy_first' else FEBRUARY + 1)
-    events = [
-        *make_swap_events(JANUARY, spend=(A_EUR, '100'), receive=(A_WETH, '1')),
-        *reserve_events(FEBRUARY, supply=True, paired=paired_supply),
-    ]
-    if credit == 'reward':
-        events.append(make_evm_event(
-            credited, HistoryEventType.RECEIVE, '0.2', HistoryEventSubType.REWARD,
-            asset=AWETH, counterparty=CPT_AAVE_V2,
-        ))
-    else:
-        events.extend(make_swap_events(credited, spend=(A_EUR, '25'), receive=(AWETH, '0.2')))
-
-    prices = {(AWETH, credited): 125, (A_WETH, MARCH): 125, (AWETH, AUGUST): 200}
     with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', interval):
-        run_cost_basis(database, events, prices)
-        *_, returned, sale, _ = run_cost_basis(database, [
-            *reserve_events(MARCH, supply=False, amount='1.2', paired=paired_return),
-            *make_swap_events(AUGUST, spend=(A_WETH, '1.2'), receive=(A_EUR, '240')),
-        ], prices)
+        returned, sale = run_reserve_credit(
+            database, A_EUR, purchase=JANUARY, supply=FEBRUARY, redemption=MARCH, sale_time=AUGUST,
+            paired_supply=paired_supply, paired_return=paired_return, credit=credit,
+        )
     income = query_realized_pnl(database, HistoryEventFilterQuery.make(
         identifiers=[returned],
     ), None)
@@ -662,25 +634,24 @@ def test_french_token_resale(database: DBHandler, interval: int) -> None:
     assert query_pnl_report_open_issue_ids(database, HistoryEventFilterQuery.make()) == set()
 
 
+def _curve_sale_price(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> Price:
+    """Only the retained USDC needs pricing when selling DAI."""
+    assert (from_asset, to_asset, timestamp) == (A_USDC, A_EUR, AUGUST)
+    return Price(FVal('1.5'))
+
+
 @pytest.mark.usefixtures('french_redemption_rules')
 @pytest.mark.parametrize('override', [
     None, 'burn', 'first', 'second', 'protocol', 'first_plain', 'second_plain', 'protocol_plain',
 ])
-@pytest.mark.parametrize('priced', [True, False])
 @pytest.mark.parametrize('interval', [1, 10000])
 def test_french_curve_payouts(
         database: DBHandler,
-        priced: bool,
         interval: int,
         override: str | None,
 ) -> None:
     """The published Curve burn has no treatment. Neither payout is a new contribution."""
     tx = make_evm_tx_hash()
-    prices = {
-        (A_USDC, AUGUST): '1.5',
-        (A_DAI, MARCH): '1' if priced else None,
-        (A_USDC, MARCH): '1' if priced else None,
-    }
     with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', interval):
         _, _, burn, first, second = run_cost_basis(database, [
             *make_swap_events(JANUARY, spend=(A_EUR, '200'), receive=(A3CRV, '100')),
@@ -692,7 +663,7 @@ def test_french_curve_payouts(
                 MARCH, HistoryEventType.WITHDRAWAL, '100', HistoryEventSubType.REDEEM_WRAPPED,
                 asset=asset, tx_ref=tx, sequence_index=i, counterparty=CPT_CURVE,
             ) for i, asset in enumerate((A_DAI, A_USDC), start=1)),
-        ], prices)
+        ], _curve_sale_price)
         if override is not None:
             outgoing = override == 'burn'
             add_accounting_rule(
@@ -710,16 +681,16 @@ def test_french_curve_payouts(
                     ],
                 ],
             )
-            run_cost_basis(database, price_map=prices)
+            run_cost_basis(database, price_map=_curve_sale_price)
         sale, _, last, _ = run_cost_basis(database, [
             *make_swap_events(AUGUST, spend=(A_DAI, '100'), receive=(A_EUR, '150')),
             *make_swap_events(NEXT_YEAR, spend=(A_USDC, '100'), receive=(A_EUR, '150')),
-        ], prices)
+        ], _curve_sale_price)
         ids = [first, second, sale, last]
         rows = query_events_cost_basis(database, ids)['entries']
         with database.user_write() as cursor:
             mark_stale_from_ts(cursor, 0)
-        run_cost_basis(database, price_map=prices)
+        run_cost_basis(database, price_map=_curve_sale_price)
         assert query_events_cost_basis(database, ids)['entries'] == rows
     assert rows[str(last)][0]['realized_pnl'] == '50'
     sold = rows[str(sale)][0]
@@ -793,18 +764,28 @@ def test_french_token_exchange(
     assert query_pnl_report_open_issue_ids(database, HistoryEventFilterQuery.make()) == set()
 
 
-@pytest.mark.parametrize(('protocol', 'shares'), [
-    (CPT_AAVE_V2, '1'), (CPT_AAVE_V3, '1'), (CPT_SPARK, '1'),
-    (CPT_COMPOUND, '50'), (CPT_COMPOUND_V3, '1'), (CPT_MORPHO, '0.95'),
+def _unexpected_quote(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> Price:
+    pytest.fail(f'Unexpected principal quote for {from_asset} in {to_asset} at {timestamp}')
+
+
+@pytest.mark.parametrize(('protocol', 'shares', 'override', 'pricing'), [
+    (protocol, shares, override, pricing)
+    for protocol, shares in (
+        (CPT_AAVE_V2, '1'), (CPT_AAVE_V3, '1'), (CPT_SPARK, '1'),
+        (CPT_COMPOUND, '50'), (CPT_COMPOUND_V3, '1'), (CPT_MORPHO, '0.95'),
+    )
+    for override in ('none', 'defaults', 'deposit', 'withdrawal', 'cash_only')
+    for pricing in (
+        ('available', 'missing') if protocol == CPT_AAVE_V2 and override != 'defaults'
+        else ('forbidden',)
+    )
 ])
-@pytest.mark.parametrize('override', ['none', 'defaults', 'deposit', 'withdrawal', 'cash_only'])
-@pytest.mark.parametrize('quoted', [True, False])
 def test_french_lending_principal(
         database: DBHandler,
         protocol: str,
         shares: str,
         override: str,
-        quoted: bool,
+        pricing: str,
 ) -> None:
     """A non-taxable rule without a treatment cannot make receipt tokens new capital."""
     cash = A_USDC if protocol == CPT_COMPOUND_V3 else A_DAI
@@ -852,10 +833,16 @@ def test_french_lending_principal(
             database, leg.event_type, leg.event_subtype, protocol,
             taxable=False, count_cost_basis_pnl=False,
         )
-    prices: dict[tuple[Asset, Timestamp], int | FVal] = {
-        (token, FEBRUARY): FVal(125) / mint.amount, (cash, FEBRUARY): 125,
-        (token, MARCH): FVal(150) / burn.amount, (cash, MARCH): 150,
-    } if quoted else {}
+    prices: dict[tuple[Asset, Timestamp], FVal] | Callable[[Asset, Asset, Timestamp], Price]
+    if pricing == 'available':
+        prices = {
+            (token, FEBRUARY): FVal(125) / mint.amount, (cash, FEBRUARY): FVal(125),
+            (token, MARCH): FVal(150) / burn.amount, (cash, MARCH): FVal(150),
+        }
+    elif pricing == 'missing':
+        prices = {}
+    else:
+        prices = _unexpected_quote
     with patch('rotkehlchen.tasks.cost_basis.COST_BASIS_CHECKPOINT_INTERVAL', 1):
         run_cost_basis(database, [
             *make_swap_events(JANUARY, spend=(A_EUR, '100'), receive=(cash, '1')),

@@ -97,6 +97,7 @@ dev = [
     "freezegun==1.5.5",
     "pytest-benchmark==5.3.1",
     "websocket-client==1.9.2",  # websocket clients of the API in tests
+    "z3-solver==5.5.0",
 ]
 
 lint = [

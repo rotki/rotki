@@ -54,8 +54,9 @@ from rotkehlchen.tasks.bridges import (
     match_bridge_transactions,
 )
 from rotkehlchen.tests.fixtures import MockedWsMessage
+from rotkehlchen.tests.utils.cost_basis_report import make_evm_event
 from rotkehlchen.tests.utils.factories import make_evm_address, make_evm_tx_hash
-from rotkehlchen.types import SupportedBlockchain, Timestamp, TimestampMS
+from rotkehlchen.types import ChainID, SupportedBlockchain, Timestamp, TimestampMS
 from rotkehlchen.utils.misc import ts_sec_to_ms
 
 if TYPE_CHECKING:
@@ -78,6 +79,35 @@ def _event_id(database: DBHandler, event: HistoryBaseEntry) -> int:
             'SELECT identifier FROM history_events WHERE group_identifier=? AND sequence_index=?',
             (event.group_identifier, event.sequence_index),
         ).fetchone()[0]
+
+
+@pytest.mark.parametrize('function_scope_initialize_mock_rotki_notifier', [True])
+@pytest.mark.parametrize('identified', [False, True])
+def test_malformed_bridge_id_blocks_heuristic_match(database: DBHandler, identified: bool) -> None:
+    """Otherwise compatible bridge legs cannot auto-match with a malformed transfer ID."""
+    deposit = make_evm_event(
+        Timestamp(1700000000), HistoryEventType.DEPOSIT, '1', HistoryEventSubType.BRIDGE,
+        counterparty=CPT_ACROSS,
+    )
+    receipt = make_evm_event(
+        Timestamp(1700000045), HistoryEventType.WITHDRAWAL, '1', HistoryEventSubType.BRIDGE,
+        counterparty=CPT_ACROSS, location=LOCATION_BASE,
+    )
+    if identified:
+        receipt.extra_data = {'bridge': {'transfer_id': '108927'}}
+    deposit.extra_data = {'bridge': {'to_chain': ChainID.BASE.serialize(), 'transfer_id': 123}}
+    history = DBHistoryEvents(database)
+    with database.user_write() as cursor:
+        deposit.identifier = history.add_history_event(cursor, deposit)
+        receipt.identifier = history.add_history_event(cursor, receipt)
+    match_bridge_transactions(database)
+    assert _get_bridge_links(database) == set()
+
+    deposit.extra_data = {'bridge': {'to_chain': ChainID.BASE.serialize()}}
+    with database.user_write() as cursor:
+        history.edit_history_event(cursor, deposit, mapping_state=None)
+    match_bridge_transactions(database)
+    assert _get_bridge_links(database) == {(deposit.identifier, receipt.identifier)}
 
 
 @pytest.mark.parametrize('function_scope_initialize_mock_rotki_notifier', [True])

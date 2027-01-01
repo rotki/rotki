@@ -6,6 +6,7 @@ import pytest
 
 from rotkehlchen.accounting.cost_basis import matched_transfers
 from rotkehlchen.accounting.cost_basis.france import FrancePortfolio
+from rotkehlchen.accounting.cost_basis.french_bridges import bridge_route_matches_events
 from rotkehlchen.accounting.cost_basis.lots import BucketLots
 from rotkehlchen.accounting.cost_basis.matched_transfers import asset_movement_transit_bucket
 from rotkehlchen.accounting.cost_basis.pnl import query_events_cost_basis, query_realized_pnl
@@ -29,7 +30,11 @@ from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.swap import create_swap_events
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import LOCATION_BASE, LOCATION_KRAKEN
-from rotkehlchen.tasks.bridges import match_bridge_transactions, update_bridge_matched_event
+from rotkehlchen.tasks.bridges import (
+    get_event_bridge_data,
+    match_bridge_transactions,
+    update_bridge_matched_event,
+)
 from rotkehlchen.tasks.events import TIMESTAMP_TOLERANCE, update_asset_movement_matched_event
 from rotkehlchen.tasks.historical_balances import Bucket, _detect_unmatched_bridge_issues
 from rotkehlchen.tests.utils.cost_basis_report import (
@@ -97,14 +102,12 @@ def test_french_matched_withdrawal_fee(database: DBHandler, with_fee: bool) -> N
     assert realized['total_realized_pnl'] == ('49' if with_fee else '50')
 
 
-@pytest.mark.parametrize('keep_checkpoint', [False, True])
 @pytest.mark.parametrize('cross_asset', [False, True])
 @pytest.mark.parametrize(('receipt_first', 'sale_time'), [
     (False, SELL), (True, SELL), (True, Timestamp(SEND - 1)),
 ])
 def test_french_exact_bridge(
         database: DBHandler,
-        keep_checkpoint: bool,
         cross_asset: bool,
         receipt_first: bool,
         sale_time: Timestamp,
@@ -135,16 +138,25 @@ def test_french_exact_bridge(
         *make_swap_events(BUY, spend=(A_EUR, '100'), receive=(source, sent)),
         first,
     ])
-    if not keep_checkpoint:
-        with database.user_write() as cursor:
-            cursor.execute('DELETE FROM cost_basis_checkpoints')
+    # Matching the second leg invalidates the previously standalone first leg.
+    old_checkpoint = first.timestamp + 1
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT 1 FROM cost_basis_checkpoints WHERE timestamp=?', (old_checkpoint,),
+        ).fetchone() is not None
+    restored: list[TimestampMS] = []
     second.identifier, sale, _ = run_cost_basis(database, [
         second,
         *make_swap_events(
             sale_time, spend=(target, received), receive=(A_EUR, '150'),
             location=LOCATION_BASE, location_label=TEST_ADDR2,
         ),
-    ], prices)
+    ], prices, on_checkpoint_restored=restored.append)
+    assert restored == []
+    with database.conn.read_ctx() as cursor:
+        assert cursor.execute(
+            'SELECT 1 FROM cost_basis_checkpoints WHERE timestamp=?', (old_checkpoint,),
+        ).fetchone() is None
     with patch('rotkehlchen.tasks.historical_balances.ts_now', return_value=SELL):
         _detect_unmatched_bridge_issues(database)
     row = query_events_cost_basis(database, [sale])['entries'][str(sale)][0]
@@ -970,26 +982,21 @@ def test_french_overlapping_bridge_receipts(
     assert report['total_realized_pnl'] == '100'
 
 
-@pytest.mark.parametrize('function_scope_initialize_mock_rotki_notifier', [True])
-@pytest.mark.parametrize('method', list(CostBasisMethod))
-@pytest.mark.parametrize('wrong_chain', [True, False])
-def test_invalid_bridge_id_preserves_route(
-        database: DBHandler,
-        method: CostBasisMethod,
-        wrong_chain: bool,
-) -> None:
-    """The scanner must still respect the destination chain if the transfer ID is malformed."""
-    run_cost_basis(database, method=method)
+@pytest.mark.parametrize(('destination', 'matches'), [
+    (ChainID.BASE, True), (ChainID.ARBITRUM_ONE, False),
+])
+def test_invalid_bridge_id_preserves_route(destination: ChainID, matches: bool) -> None:
+    """Losing an invalid transfer ID must not erase a conflicting chain on an existing link."""
     deposit, receipt = _reverse_cctp()
-    receipt.timestamp = TimestampMS(ARRIVE * 1000)
     assert deposit.extra_data is not None
-    deposit.extra_data['bridge']['transfer_id'] = 123
-    if wrong_chain:
-        deposit.extra_data['bridge']['to_chain'] = ChainID.ARBITRUM_ONE.serialize()
-    _insert_bridge(database, deposit, receipt, linked=False)
-    match_bridge_transactions(database)
-    with database.conn.read_ctx() as cursor:
-        assert cursor.execute('SELECT 1 FROM history_event_links').fetchone() is None
+    route = deposit.extra_data['bridge']
+    route.update(transfer_id=123, to_chain=destination.serialize())
+    expected = {
+        'from_chain': ChainID.ETHEREUM.serialize(), 'to_chain': destination.serialize(),
+        'to_address': TEST_ADDR2,
+    }
+    assert get_event_bridge_data(deposit) == expected
+    assert bridge_route_matches_events(deposit, receipt) is matches
 
 
 def test_french_underfunded_conversion(database: DBHandler) -> None:
