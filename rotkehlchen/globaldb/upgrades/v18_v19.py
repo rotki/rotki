@@ -35,7 +35,7 @@ def migrate_to_v19(
         connection: DBConnection,
         progress_handler: DBUpgradeProgressHandler,
 ) -> None:
-    """Add Birdeye and ECB as historical price sources, indexes for asset lookups, historical price
+    """Migrate Uniswap prices to Onchain. Add Birdeye, ECB, asset lookup indexes, historical price
     misses caching table, table for the metadata of NFTs, and key exchange asset mappings and
     binance pairs by connector identifier instead of a location character. Mark unwrapped
     Origin tokens as rebasing and classify lending reserves for reconciliation.
@@ -49,6 +49,16 @@ def migrate_to_v19(
             'INSERT OR IGNORE INTO price_history_source_types(type, seq) VALUES (?, ?)',
             [('L', 12), ('M', 13), ('N', 14)],
         )
+
+    @progress_step('Migrating Uniswap V2 and V3 prices to Onchain')
+    def _migrate_uniswap_prices(write_cursor: DBCursor) -> None:
+        # Keep existing Onchain prices, then prefer V3 over V2 as in the old historical order.
+        write_cursor.executemany(
+            "UPDATE OR IGNORE price_history SET source_type='N' WHERE source_type=?",
+            [('H',), ('G',)],
+        )
+        write_cursor.execute("DELETE FROM price_history WHERE source_type IN ('G', 'H')")
+        write_cursor.execute("DELETE FROM price_history_source_types WHERE type IN ('G', 'H')")
 
     @progress_step('Adding the ERC1155 token kind')
     def _add_erc1155_token_kind(write_cursor: DBCursor) -> None:

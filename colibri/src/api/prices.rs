@@ -150,19 +150,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_get_oracle_prices_includes_and_filters_ecb() {
+    async fn test_get_oracle_prices_includes_and_filters_ecb_and_onchain() {
         let (state, _tmp_dirs) = create_test_state().await;
         {
             let conn = state.globaldb.conn.lock().await;
             conn.execute(
                 "INSERT INTO price_history(from_asset, to_asset, source_type, timestamp, price)
-                 VALUES ('EUR', 'USD', 'M', 4102444800, '1.2'), ('ETH', 'USD', 'B', 4102444801, '120')",
+                 VALUES ('EUR', 'USD', 'M', 4102444800, '1.2'), ('ETH', 'USD', 'N', 4102444801, '120')",
                 [],
             )
             .unwrap();
         }
 
-        for source in [None, Some("ecb")] {
+        for source in [None, Some("ecb"), Some("onchain"), Some("N")] {
             let (status, body) = call_oracle_prices(
                 state.clone(),
                 OraclePricesQuery {
@@ -179,13 +179,15 @@ mod tests {
 
             assert_eq!(status, StatusCode::OK);
             let entries = body["result"]["entries"].as_array().unwrap();
-            if source.is_none() {
-                assert_eq!(entries.len(), 2);
-                assert_eq!(entries[0]["source_type"], "coingecko");
-            } else {
-                assert_eq!(entries.len(), 1);
+            let sources: Vec<_> = entries
+                .iter()
+                .map(|row| row["source_type"].as_str().unwrap())
+                .collect();
+            match source {
+                None => assert_eq!(sources, ["onchain", "ecb"]),
+                Some("ecb") => assert_eq!(sources, ["ecb"]),
+                _ => assert_eq!(sources, ["onchain"]),
             }
-            assert_eq!(entries.last().unwrap()["source_type"], "ecb");
         }
     }
 
@@ -370,6 +372,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_oracle_prices_rejects_invalid_source_type() {
+        for legacy in ["uniswapv2", "uniswapv3", "uniswap2", "uniswap3", "G", "H"] {
+            assert!(normalize_source_type_for_db(Some(legacy.to_string())).is_err());
+        }
         let (state, _tmp_dirs) = create_test_state().await;
         let (status, body) = call_oracle_prices(
             state,

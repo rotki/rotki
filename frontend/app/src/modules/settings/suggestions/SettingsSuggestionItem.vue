@@ -27,8 +27,6 @@ const knownLabels: Record<string, string> = {
   gnosis: 'Gnosis',
   onchain: 'Onchain prices',
   polygon_pos: 'Polygon PoS',
-  uniswapv2: 'Uniswap v2',
-  uniswapv3: 'Uniswap v3',
 };
 
 const isArray = computed<boolean>(() => Array.isArray(suggestion.currentValue));

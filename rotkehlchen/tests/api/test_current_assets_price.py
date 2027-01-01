@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 
 @pytest.mark.parametrize('mocked_current_prices_with_oracles', [{
     ('BTC', 'USD'): (FVal('33183.98'), CurrentPriceOracle.BLOCKCHAIN),
+    ('ETH', 'USD'): (FVal('2023.42'), CurrentPriceOracle.ONCHAIN),
     ('GBP', 'USD'): (FVal('1.367'), CurrentPriceOracle.FIAT),
 }])
 @pytest.mark.parametrize('ignore_mocked_prices_for', [['USD']])
@@ -41,7 +42,7 @@ def test_get_current_assets_price_in_usd(rotkehlchen_api_server: APIServer) -> N
             'latestassetspriceresource',
         ),
         json={
-            'assets': ['BTC', 'USD', 'GBP'],
+            'assets': ['BTC', 'USD', 'GBP', 'ETH'],
             'target_asset': 'USD',
             'async_query': async_query,
         },
@@ -54,10 +55,19 @@ def test_get_current_assets_price_in_usd(rotkehlchen_api_server: APIServer) -> N
 
     assert len(result) == 3
     assert result['assets']['BTC'] == ['33183.98', CurrentPriceOracle.BLOCKCHAIN.value]
+    assert result['assets']['ETH'] == ['2023.42', CurrentPriceOracle.ONCHAIN.value]
     assert result['assets']['GBP'] == ['1.367', CurrentPriceOracle.FIAT.value]
     assert result['assets']['USD'] == ['1', CurrentPriceOracle.MANUALCURRENT.value]
     assert result['target_asset'] == 'USD'
     assert result['oracles'] == {str(oracle): oracle.value for oracle in CurrentPriceOracle}
+    assert (onchain_price := GlobalDBHandler.get_historical_price(
+        from_asset=A_ETH,
+        to_asset=A_USD,
+        timestamp=ts_now(),
+        max_seconds_distance=60,
+        sources=(HistoricalPriceOracle.ONCHAIN,),
+    )) is not None
+    assert onchain_price.price == FVal('2023.42')
 
 
 @pytest.mark.parametrize('mocked_current_prices_with_oracles', [{

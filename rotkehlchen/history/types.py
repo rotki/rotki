@@ -27,8 +27,6 @@ class HistoricalPriceOracle(DBCharEnumMixIn, OracleSource):
     XRATESCOM = 4
     MANUAL_CURRENT = 5
     DEFILLAMA = 6
-    UNISWAPV2 = 7
-    UNISWAPV3 = 8
     ALCHEMY = 9
     MORALIS = 10
     COINBASE = 11
@@ -40,8 +38,6 @@ class HistoricalPriceOracle(DBCharEnumMixIn, OracleSource):
 NOT_EXPOSED_SOURCES = (
     HistoricalPriceOracle.XRATESCOM,
     HistoricalPriceOracle.ECB,
-    HistoricalPriceOracle.UNISWAPV2,
-    HistoricalPriceOracle.UNISWAPV3,
 )
 
 DEFAULT_HISTORICAL_PRICE_ORACLES_ORDER = (

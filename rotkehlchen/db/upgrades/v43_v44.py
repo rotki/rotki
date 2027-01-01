@@ -10,7 +10,6 @@ from rotkehlchen.db.constants import (
     HistoryMappingState,
 )
 from rotkehlchen.db.upgrades.utils import fix_address_book_duplications
-from rotkehlchen.history.types import HistoricalPriceOracle
 from rotkehlchen.logging import RotkehlchenLogsAdapter, enter_exit_debug_log
 from rotkehlchen.utils.progress import perform_userdb_upgrade_steps, progress_step
 
@@ -158,10 +157,7 @@ def upgrade_v43_to_v44(db: DBHandler, progress_handler: DBUpgradeProgressHandler
             log.error(f'Failed to parse {price_oracles[0]} as JSON due to {e}')
             return
 
-        oracles.extend([
-            HistoricalPriceOracle.UNISWAPV3.serialize(),
-            HistoricalPriceOracle.UNISWAPV2.serialize(),
-        ])
+        oracles.extend(['uniswapv3', 'uniswapv2'])
 
         cursor.execute(
             'INSERT OR REPLACE INTO settings(name, value) VALUES(?, ?)',

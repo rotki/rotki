@@ -7,6 +7,16 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+Onchain prices
+---------------
+
+Use ``onchain`` in current and historical oracle settings and historical price requests.
+It replaces ``uniswapv2`` and ``uniswapv3`` at the first configured position of either
+oracle. Current price clients should read IDs from the response's ``oracles`` mapping.
+Colibri accepts ``onchain`` or ``N`` as the source filter. The global database migrates
+cached prices to ``N``. For the same asset pair and timestamp, it keeps an existing
+onchain price first, then a V3 price, then a V2 price.
+
 NFT metadata retries
 --------------------
 

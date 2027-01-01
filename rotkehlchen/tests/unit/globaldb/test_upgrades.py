@@ -16,7 +16,7 @@ from rotkehlchen.chain.ethereum.utils import should_update_protocol_cache
 from rotkehlchen.chain.evm.decoding.aave.constants import CPT_AAVE, CPT_AAVE_V2, CPT_AAVE_V3
 from rotkehlchen.chain.evm.decoding.compound.v3.constants import CPT_COMPOUND_V3
 from rotkehlchen.chain.evm.decoding.spark.constants import CPT_SPARK
-from rotkehlchen.constants.assets import A_PAX, A_SOL, A_STETH, A_USD, A_USDT
+from rotkehlchen.constants.assets import A_ETH, A_PAX, A_SOL, A_STETH, A_USD, A_USDT
 from rotkehlchen.constants.misc import GLOBALDB_NAME, GLOBALDIR_NAME
 from rotkehlchen.constants.prices import (
     BITCOIN_GENESIS_BLOCK_TS,
@@ -1964,6 +1964,12 @@ def test_upgrade_v18_v19(
         assert write_cursor.execute(
             "SELECT COUNT(*) FROM price_history_source_types WHERE type IN ('L', 'M', 'N')",
         ).fetchone()[0] == 0
+        write_cursor.executemany(
+            'INSERT INTO price_history(from_asset, to_asset, source_type, timestamp, price) '
+            "VALUES ('ETH', 'USD', ?, ?, ?)",
+            [('G', 1700000000, '10.1234567890123456789'), ('H', 1700000001, '20'),
+             ('G', 1700000002, '30'), ('H', 1700000002, '31'), ('A', 1700000002, '32')],
+        )
         assert not table_exists(write_cursor, 'historical_price_misses')
         assert not table_exists(write_cursor, 'nft_metadata')
         assert write_cursor.execute(
@@ -2067,6 +2073,25 @@ def test_upgrade_v18_v19(
         assert cursor.execute(
             "SELECT seq FROM price_history_source_types WHERE type IN ('L', 'M', 'N') ORDER BY seq",  # noqa: E501
         ).fetchall() == [(12,), (13,), (14,)]
+        assert cursor.execute(
+            "SELECT type FROM price_history_source_types WHERE type IN ('G', 'H')",
+        ).fetchone() is None
+        assert cursor.execute(
+            "SELECT timestamp, source_type, price FROM price_history WHERE from_asset='ETH' "
+            "AND to_asset='USD' AND timestamp BETWEEN 1700000000 AND 1700000002 "
+            "ORDER BY timestamp, source_type",
+        ).fetchall() == [
+            (1700000000, 'N', '10.1234567890123456789'), (1700000001, 'N', '20'),
+            (1700000002, 'A', '32'), (1700000002, 'N', '31'),
+        ]
+        assert (price := globaldb.get_historical_price(
+            from_asset=A_ETH,
+            to_asset=A_USD,
+            timestamp=Timestamp(1700000002),
+            max_seconds_distance=0,
+            sources=(HistoricalPriceOracle.ONCHAIN,),
+        )) is not None
+        assert price.price == 31
         assert cursor.execute(
             "SELECT seq FROM token_kinds WHERE token_kind='F'",
         ).fetchone() == (6,)

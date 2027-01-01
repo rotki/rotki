@@ -241,10 +241,9 @@ pub enum PriceOracle {
     Xratescom = 4,
     ManualCurrent = 5,
     Defillama = 6,
-    UniswapV2 = 7,
-    UniswapV3 = 8,
     Alchemy = 9,
     Ecb = 13,
+    Onchain = 14,
 }
 
 impl SerializableDBEnum for PriceOracle {
@@ -262,10 +261,9 @@ impl PriceOracle {
             PriceOracle::Xratescom => "fiat".to_string(),
             PriceOracle::ManualCurrent => "manualcurrent".to_string(),
             PriceOracle::Defillama => "defillama".to_string(),
-            PriceOracle::UniswapV2 => "uniswapv2".to_string(),
-            PriceOracle::UniswapV3 => "uniswapv3".to_string(),
             PriceOracle::Alchemy => "alchemy".to_string(),
             PriceOracle::Ecb => "ecb".to_string(),
+            PriceOracle::Onchain => "onchain".to_string(),
         }
     }
 
@@ -282,10 +280,9 @@ impl PriceOracle {
             "fiat" | "xratescom" => Ok(PriceOracle::Xratescom),
             "manualcurrent" | "manual_current" => Ok(PriceOracle::ManualCurrent),
             "defillama" => Ok(PriceOracle::Defillama),
-            "uniswap2" | "uniswapv2" => Ok(PriceOracle::UniswapV2),
-            "uniswap3" | "uniswapv3" => Ok(PriceOracle::UniswapV3),
             "alchemy" => Ok(PriceOracle::Alchemy),
             "ecb" => Ok(PriceOracle::Ecb),
+            "onchain" => Ok(PriceOracle::Onchain),
             "blockchain" => {
                 Err("source_type blockchain is not stored in price_history".to_string())
             }
@@ -317,10 +314,9 @@ impl PriceOracle {
             4 => Ok(PriceOracle::Xratescom),
             5 => Ok(PriceOracle::ManualCurrent),
             6 => Ok(PriceOracle::Defillama),
-            7 => Ok(PriceOracle::UniswapV2),
-            8 => Ok(PriceOracle::UniswapV3),
             9 => Ok(PriceOracle::Alchemy),
             13 => Ok(PriceOracle::Ecb),
+            14 => Ok(PriceOracle::Onchain),
             _ => Err(format!(
                 "Failed to deserialize PriceOracle DB value {value}"
             )),
