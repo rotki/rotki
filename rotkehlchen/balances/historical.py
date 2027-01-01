@@ -31,6 +31,7 @@ from rotkehlchen.errors.misc import InputError, NotFoundError, RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.globaldb.utils import get_spam_asset_ids
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
 from rotkehlchen.history.events.structures.base import (
     HistoryBaseEntry,
@@ -46,7 +47,6 @@ from rotkehlchen.locations.chains import (
 from rotkehlchen.locations.types import LocationIdentifier
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.types import (
-    SPAM_PROTOCOL,
     EventMetricKey,
     EVMTxHash,
     Timestamp,
@@ -118,13 +118,7 @@ def _netvalue_token_ids(exclude_spam: bool) -> tuple[set[str], set[str]]:
                 LIABILITY_PROTOCOLS,
             ) if is_liability_token(protocol, symbol)
         }
-        spam = {
-            row[0] for row in cursor.execute(
-                'SELECT identifier FROM evm_tokens WHERE protocol=? '
-                'UNION ALL SELECT identifier FROM solana_tokens WHERE protocol=?',
-                (SPAM_PROTOCOL, SPAM_PROTOCOL),
-            )
-        } if exclude_spam else set()
+        spam = get_spam_asset_ids(cursor) if exclude_spam else set()
     return liabilities, spam
 
 

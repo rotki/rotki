@@ -51,6 +51,15 @@ def globaldb_get_setting_value(cursor: DBCursor, name: str, default_value: int) 
     return int(result[0][0])
 
 
+def get_spam_asset_ids(cursor: DBCursor) -> set[str]:
+    """Read the explicit spam classifications for both supported token families."""
+    return {row[0] for row in cursor.execute(
+        'SELECT identifier FROM evm_tokens WHERE protocol=? '
+        'UNION ALL SELECT identifier FROM solana_tokens WHERE protocol=?',
+        (SPAM_PROTOCOL, SPAM_PROTOCOL),
+    )}
+
+
 def set_token_spam_protocol(
         write_cursor: DBCursor,
         token: EvmToken | SolanaToken,

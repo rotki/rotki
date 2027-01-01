@@ -6,6 +6,7 @@ import pytest
 from rotkehlchen.accounting.structures.balance import Balance, BalanceSheet
 from rotkehlchen.api.websockets.typedefs import WSMessageType
 from rotkehlchen.assets.asset import Asset, EvmToken
+from rotkehlchen.assets.utils import get_or_create_evm_token
 from rotkehlchen.concurrency import TaskCancelledError
 from rotkehlchen.constants import DEFAULT_BALANCE_LABEL
 from rotkehlchen.constants.assets import A_ETH
@@ -15,6 +16,8 @@ from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import CachedSettings
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
 from rotkehlchen.fval import FVal
+from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.globaldb.utils import set_token_spam_protocol
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
 from rotkehlchen.history.data_issues.detectors.current_balance import (
     DEFAULT_DETECTION_TIME_BUDGET,
@@ -37,6 +40,7 @@ from rotkehlchen.tests.utils.factories import make_evm_address, make_evm_tx_hash
 from rotkehlchen.types import (
     CHAINS_WITH_TRANSACTIONS_TYPE,
     SUPPORTED_EVM_CHAINS_TYPE,
+    ChainID,
     EventMetricKey,
     SupportedBlockchain,
     Timestamp,
@@ -199,6 +203,34 @@ def _get_pending(database: DBHandler) -> int | None:
         )
 
     return None if pending is None else int(pending)
+
+
+@pytest.mark.parametrize('during_run', [False, True])
+def test_spam_excluded_from_balance_mismatches(database: DBHandler, during_run: bool) -> None:
+    token = get_or_create_evm_token(
+        userdb=database, chain_id=ChainID.ETHEREUM, evm_address=make_evm_address(),
+        name='Example', symbol='TEST', decimals=18,
+    )
+    _add_balance(database, TEST_ADDR1, '5', asset=token)
+    _cache_balance(database, TEST_ADDR1, '3', asset=token)
+    detector = CurrentBalanceMismatchDetector(database)
+    compare = detector._compare
+
+    def ignore_before_comparison(**kwargs: Any) -> bool:
+        with database.user_write() as cursor:
+            database.add_to_ignored_assets(cursor, token)
+        return compare(**kwargs)
+
+    if during_run:
+        with patch.object(detector, '_compare', side_effect=ignore_before_comparison) as spy:
+            assert detector.run() == 0
+            spy.assert_called_once()
+    else:
+        with GlobalDBHandler().conn.write_ctx() as cursor:
+            set_token_spam_protocol(write_cursor=cursor, token=token, is_spam=True)
+        assert detector.run() == 0
+
+    assert _get_issues(database) == []
 
 
 def test_divergence_outside_tolerance_writes_an_issue(database: DBHandler) -> None:

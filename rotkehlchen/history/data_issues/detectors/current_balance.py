@@ -199,6 +199,7 @@ class CurrentBalanceMismatchDetector:
         A full run (no from_ts) that runs out of its time budget records where it stopped, and
         the next full run starts from there, so every address is eventually compared.
         """
+        self.database.sync_spam_assets()
         with self.database.conn.read_ctx() as cursor:
             ignored_assets = self.database.get_ignored_asset_ids(cursor)
             resume_after = self.database.get_static_cache(
@@ -394,8 +395,9 @@ class CurrentBalanceMismatchDetector:
         stopped_assets = wallet_bucket_assets(asset, self.treat_eth2_as_eth)
         if (
             write_cursor.execute(
-                'SELECT 1 FROM blockchain_accounts WHERE blockchain = ? AND account = ?',
-                (blockchain.value, address),
+                'SELECT 1 FROM blockchain_accounts WHERE blockchain = ? AND account = ? '
+                "AND NOT EXISTS (SELECT 1 FROM multisettings WHERE name='ignored_asset' AND value=?)",  # noqa: E501
+                (blockchain.value, address, asset),
             ).fetchone() is None or
             are_queries_disabled(blockchain, address) or
             write_cursor.execute(

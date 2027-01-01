@@ -374,31 +374,31 @@ def make_auto_remediation_attempt(
     return attempt
 
 
-class CostBasisMethodChanged(StaleHistoryError):
-    """The pass no longer owns the active set of cost basis decisions."""
+class AccountingInputsChanged(StaleHistoryError):
+    """The profile, cost basis decisions or ignored events changed during accounting."""
 
 
 class DataIssuesManager:
     """Read and write data quality issues for the issues inbox."""
 
-    def __init__(self, database: DBHandler, *, track_cost_basis: bool = False) -> None:
+    def __init__(self, database: DBHandler, *, track_accounting: bool = False) -> None:
         self.db = database
-        self._decision_revision: int | None = None
-        if track_cost_basis:
-            # Capture before reading settings. A pooled reader cannot see an uncommitted
-            # switch, so wait for an in-flight writer if a switch has already started.
-            self._decision_revision = database.cost_basis_decision_revision
-            if self._decision_revision != 0 and database.conn.transaction_lock.locked():
+        self._accounting_revision: int | None = None
+        if track_accounting:
+            # A pooled reader cannot see uncommitted changes. Wait for a writer that may
+            # have already advanced the revision before reading the accounting inputs.
+            self._accounting_revision = database.accounting_revision
+            if self._accounting_revision != 0 and database.conn.transaction_lock.locked():
                 with database.conn.write_ctx():
-                    self._decision_revision = database.cost_basis_decision_revision
+                    self._accounting_revision = database.accounting_revision
 
-    def check_cost_basis_method(self) -> None:
-        """Check under the write lock that the pass still owns the active decisions."""
+    def check_accounting_revision(self) -> None:
+        """Reject writes from a stale accounting pass under the profile write lock."""
         if (
-            self._decision_revision is not None and
-            self._decision_revision != self.db.cost_basis_decision_revision
+            self._accounting_revision is not None and
+            self._accounting_revision != self.db.accounting_revision
         ):
-            raise CostBasisMethodChanged
+            raise AccountingInputsChanged
 
     def write_issue(
             self,
@@ -454,7 +454,7 @@ class DataIssuesManager:
         created_at = ts_now()
         event_identifier = cast('int | None', payload.get('event_identifier'))
         with self.db.user_write() as write_cursor:
-            self.check_cost_basis_method()
+            self.check_accounting_revision()
             try:
                 write_cursor.execute(
                     DATA_ISSUE_INSERT_QUERY,
@@ -678,7 +678,7 @@ class DataIssuesManager:
 
         resolved_at = _resolved_at_for(IssueState.RESOLVED)
         with self.db.user_write() as write_cursor:
-            self.check_cost_basis_method()
+            self.check_accounting_revision()
             ids_to_resolve = [
                 issue_id
                 for (

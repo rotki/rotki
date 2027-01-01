@@ -20,7 +20,7 @@ from rotkehlchen.accounting.structures.balance import (
     BalanceType,
     ClaimEntry,
 )
-from rotkehlchen.api.websockets.typedefs import UserMessageEntry
+from rotkehlchen.api.websockets.typedefs import UserMessageEntry, WSMessageType
 from rotkehlchen.assets.asset import Asset, EvmToken, Nft
 from rotkehlchen.assets.resolver import AssetResolver
 from rotkehlchen.assets.types import AssetFlag, AssetType
@@ -162,6 +162,7 @@ from rotkehlchen.exchanges.kraken import KrakenAccountType
 from rotkehlchen.exchanges.regions import EXCHANGE_REGIONS, REGION_KEY, ExchangeRegion
 from rotkehlchen.fval import FVal
 from rotkehlchen.globaldb.handler import GlobalDBHandler
+from rotkehlchen.globaldb.utils import get_spam_asset_ids
 from rotkehlchen.history.data_issues.bucket_state import (
     delete_balance_checks,
     get_evm_location_code,
@@ -200,7 +201,6 @@ from rotkehlchen.types import (
     ADDRESSBOOK_BLOCKCHAIN_GROUP_PREFIX,
     EVM_CHAIN_IDS_WITH_TRANSACTIONS,
     EVM_CHAINS_WITH_TRANSACTIONS,
-    SPAM_PROTOCOL,
     SUPPORTED_BITCOIN_CHAINS,
     SUPPORTED_BITCOIN_CHAINS_TYPE,
     SUPPORTED_EVM_CHAINS,
@@ -249,6 +249,7 @@ if TYPE_CHECKING:
     from rotkehlchen.accounting.types import EventAccountingRuleStatus
     from rotkehlchen.chain.substrate.types import SubstrateAddress
     from rotkehlchen.db.filtering import UserNotesFilterQuery
+    from rotkehlchen.globaldb.handler import GlobalDBState
     from rotkehlchen.history.price import Price
     from rotkehlchen.user_messages import MessagesAggregator
 
@@ -336,7 +337,7 @@ class DBHandler:
             'treat_eth2_as_eth': (str_to_bool, DEFAULT_TREAT_ETH2_AS_ETH),
             'negative_balance_dust_threshold': (FVal, DEFAULT_NEGATIVE_BALANCE_DUST_THRESHOLD),
         }
-        self.cost_basis_decision_revision = 0
+        self.accounting_revision = 0
         self.conn: DBConnection = None  # type: ignore
         # Lock to make sure that 2 callers of get_or_create_evm_token do not go in at the same time
         self.get_or_create_token_lock = Semaphore()
@@ -356,6 +357,7 @@ class DBHandler:
         # resurrected by that query's stale result. Same pattern as
         # CacheableMixIn.cache_flush_generation.
         self._ignored_assets_flush_generation = 0
+        self._spam_sync_state: tuple[GlobalDBState, int] | None = None
         # Memoizes the unfiltered history_events (group) counts queried on every history
         # page load, keyed by group_by. Each value carries the write connection's
         # total_changes counter at query time: any DB write since then makes the entry
@@ -836,7 +838,11 @@ class DBHandler:
             raise AssertionError(
                 f'Permission error when reopening the DB. {e!s}. Should never happen here',
             ) from e
+        self.invalidate_ignored_assets_cache()
         self._run_actions_after_first_connection()
+        with self.conn.write_ctx(commit_ts=False) as cursor:
+            self.accounting_revision += 1
+            self.sync_globaldb_assets(cursor)
         self.invalidate_outdated_historical_balances()
         self.invalidate_outdated_cost_basis()
         # all went okay, remove the original temp backup
@@ -1131,7 +1137,7 @@ class DBHandler:
         ):
             from rotkehlchen.history.data_issues.manager import switch_cost_basis_decisions
 
-            self.cost_basis_decision_revision += 1
+            self.accounting_revision += 1
             switch_cost_basis_decisions(write_cursor)
         if any(
             getattr(previous_settings, name) != getattr(new_settings, name)
@@ -2409,39 +2415,11 @@ class DBHandler:
             mark_stale_from_ts(write_cursor, from_ts=min(starts))
 
     def add_to_ignored_assets(self, write_cursor: DBCursor, asset: Asset) -> int:
-        """Add a new asset to the set of ignored assets. If the asset was already marked as
-        ignored then we don't do anything. Also ignore history events with this asset and delete
-        any persisted data issues for it, returning the number of deleted data issues.
-        """
-        write_cursor.execute(
-            'INSERT OR IGNORE INTO multisettings(name, value) VALUES(?, ?)',
-            ('ignored_asset', asset.identifier),
-        )
-        self._invalidate_fork_holdings(write_cursor, [asset.identifier])
-        changed_groups = {
-            row[0] for row in write_cursor.execute(
-                'UPDATE history_events SET ignored=? WHERE asset=? AND ignored!=? '
-                'RETURNING group_identifier',
-                (1, asset.identifier, 1),
-            )
-        }
-        if len(changed_groups) > 0:
-            self._mark_accounting_stale_for_groups(
-                write_cursor=write_cursor,
-                group_identifiers=list(changed_groups),
-            )
-        self.invalidate_ignored_assets_cache()
-        from rotkehlchen.history.data_issues.manager import DataIssuesManager
-        return DataIssuesManager(self).delete_issues_for_assets(
-            assets=[asset.identifier],
-            write_cursor=write_cursor,
-        )
+        """Ignore an asset and return the number of deleted data issues."""
+        return self.ignore_multiple_assets(write_cursor, [asset.identifier])
 
     def ignore_multiple_assets(self, write_cursor: DBCursor, assets: list[str]) -> int:
-        """Add the provided identifiers to the list of ignored assets. If any asset was already
-        marked as ignored then we don't do anything. Also ignore history events with these assets
-        and delete any persisted data issues for them, returning the number of deleted data issues.
-        """
+        """Ignore assets, repair existing event flags and return the number of deleted issues."""
         self._invalidate_fork_holdings(write_cursor, assets)
         changed_groups: set[str] = set()
         for chunk, placeholders in get_query_chunks(data=assets):
@@ -2456,6 +2434,7 @@ class DBHandler:
                 chunk,
             ))
         if len(changed_groups) > 0:
+            self.accounting_revision += 1
             self._mark_accounting_stale_for_groups(
                 write_cursor=write_cursor,
                 group_identifiers=list(changed_groups),
@@ -2482,6 +2461,7 @@ class DBHandler:
             )
         }
         if len(changed_groups) > 0:
+            self.accounting_revision += 1
             self._mark_accounting_stale_for_groups(
                 write_cursor=write_cursor,
                 include_balances=True,
@@ -4699,25 +4679,46 @@ class DBHandler:
             )
 
     def sync_globaldb_assets(self, write_cursor: DBCursor) -> None:
-        """Makes sure that:
-        - all the GlobalDB asset identifiers are mirrored in the user DB
-        - all the assets set to have the SPAM_PROTOCOL in the global DB
-        are set to be part of the user's ignored list
-        """
+        """Mirror all global identifiers and repair spam exclusions at login and restore."""
         with GlobalDBHandler().conn.read_ctx() as cursor:
-            # after successful update add all asset ids
-            cursor.execute('SELECT identifier from assets;')
             self.add_asset_identifiers(
                 write_cursor=write_cursor,
-                asset_identifiers=[x[0] for x in cursor],
-            )  # could do an attach DB here instead of two different cursor queries but probably would be overkill # noqa: E501
-            globaldb_spam = cursor.execute(
-                'SELECT identifier FROM evm_tokens WHERE protocol=?',
-                (SPAM_PROTOCOL,),
-            ).fetchall()
-            self.ignore_multiple_assets(
-                write_cursor=write_cursor,
-                assets=[identifier[0] for identifier in globaldb_spam],
+                asset_identifiers=[
+                    row[0] for row in cursor.execute('SELECT identifier FROM assets')
+                ],
+            )
+            spam = get_spam_asset_ids(cursor)
+        self.ignore_multiple_assets(write_cursor, list(spam))
+
+    def sync_spam_assets(self) -> None:
+        """Reconcile global spam changes before accounting snapshots the profile's exclusions."""
+        globaldb = GlobalDBHandler()
+        generation = self._ignored_assets_flush_generation
+        state = globaldb.get_change_state() if self._may_cache_ignored_assets(generation) else None
+        if state is not None and self._spam_sync_state == (state, generation):
+            return
+
+        with self.conn.read_ctx() as cursor:
+            ignored = self.get_ignored_asset_ids(cursor)
+        with globaldb.conn.read_ctx() as cursor:
+            spam = get_spam_asset_ids(cursor)
+        if spam <= ignored:
+            if (
+                state is not None and state == globaldb.get_change_state() and
+                self._may_cache_ignored_assets(generation)
+            ):
+                self._spam_sync_state = (state, generation)
+            return
+
+        # A concurrent unmark may have completed while waiting for the profile writer.
+        with self.user_write() as write_cursor, globaldb.conn.read_ctx() as cursor:
+            missing = list(get_spam_asset_ids(cursor) - self.get_ignored_asset_ids(write_cursor))
+            if len(missing) == 0:
+                return
+            deleted = self.ignore_multiple_assets(write_cursor, missing)
+        if deleted > 0:
+            self.msg_aggregator.add_message(
+                message_type=WSMessageType.DATA_ISSUES_REMOVED, data={'assets': missing},
             )
 
     def delete_asset_identifier(self, write_cursor: DBCursor, asset_id: str) -> None:
