@@ -654,15 +654,19 @@ def test_upgrade_v6_v7(globaldb: GlobalDBHandler, messages_aggregator):
 @pytest.mark.parametrize('db_settings', [{'main_currency': None}])
 def test_upgrade_v7_v8(globaldb: GlobalDBHandler, messages_aggregator, database):
     """Test the global DB upgrade from v7 to v8"""
+    spam_id = 'eip155:1/erc20:0xA0b73E1Ff0B80914AB6fe0444E65848C4C34450b'
+    with database.conn.read_ctx() as cursor:
+        assert spam_id in database.get_ignored_asset_ids(cursor)
+
     # Check the state before upgrading
     with globaldb.conn.read_ctx() as cursor:
         assert cursor.execute(
             'SELECT protocol from evm_tokens where identifier=?',
-            ('eip155:1/erc20:0xA0b73E1Ff0B80914AB6fe0444E65848C4C34450b',),
+            (spam_id,),
         ).fetchone()[0] == 'spam'
         assert cursor.execute(
             'SELECT COUNT(*) from general_cache where key=? AND value=?',
-            ('SPAM_ASSET_FALSE_POSITIVE', 'eip155:1/erc20:0xA0b73E1Ff0B80914AB6fe0444E65848C4C34450b'),  # noqa: E501
+            ('SPAM_ASSET_FALSE_POSITIVE', spam_id),
         ).fetchone()[0] == 0
         assert cursor.execute(
             'SELECT COUNT(*) FROM contract_data WHERE address=?',
@@ -730,11 +734,11 @@ def test_upgrade_v7_v8(globaldb: GlobalDBHandler, messages_aggregator, database)
     with globaldb.conn.read_ctx() as cursor:
         assert cursor.execute(
             'SELECT protocol from evm_tokens where identifier=?',
-            ('eip155:1/erc20:0xA0b73E1Ff0B80914AB6fe0444E65848C4C34450b',),
+            (spam_id,),
         ).fetchone()[0] is None
         assert cursor.execute(
             'SELECT COUNT(*) from general_cache where key=? AND value=?',
-            ('SPAM_ASSET_FALSE_POSITIVE', 'eip155:1/erc20:0xA0b73E1Ff0B80914AB6fe0444E65848C4C34450b'),  # noqa: E501
+            ('SPAM_ASSET_FALSE_POSITIVE', spam_id),
         ).fetchone()[0] == 1
 
         # check that asset_collections have unique entries now with correctly mapped ids
