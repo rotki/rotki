@@ -772,7 +772,7 @@ class EvmTransactions(ABC):  # noqa: B024
                     ) is False
                 ]
 
-        self.get_chain_specific_multiaddress_data(addresses)
+            self.get_chain_specific_multiaddress_data(addresses, query_end=query_end)
         if len(failed_addresses) != 0:  # the indexer errors were logged, not passed on
             raise IncompleteTransactionsQuery(
                 f'Could not query all {self.evm_inquirer.chain_name} transactions of '
@@ -2637,6 +2637,7 @@ class EvmTransactions(ABC):  # noqa: B024
     def get_chain_specific_multiaddress_data(
             self,
             addresses: Sequence[ChecksumEvmAddress],  # pylint: disable=unused-argument
+            query_end: QueryEnd | None = None,  # pylint: disable=unused-argument
     ) -> None:
         """Can be implemented by each chain subclass to add chain-specific data queries
         for all tracked addresses at once"""

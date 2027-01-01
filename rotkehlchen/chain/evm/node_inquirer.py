@@ -297,6 +297,7 @@ def _missing_properties(
 
 
 WEB3_LOGQUERY_BLOCK_RANGE = 250000
+INDEXER_LOGQUERY_BLOCK_RANGE: Final = 300_000
 MAX_NODE_LOG_QUERY_CALLS = 500  # max queries for a node that can query logs from up to 1000/10_000 blocks  # noqa: E501
 
 
@@ -2026,6 +2027,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             log_iteration_cb: LogIterationCallback | None = None,
             log_iteration_cb_arguments: GnosisWithdrawalsQueryParameters | None = None,
             initial_block_range: int | None = None,
+            query_full_indexer_range: bool = False,
     ) -> list[dict[str, Any]]:
         if call_order is None:  # Default call order for logs
             call_order = [self.indexers_node]
@@ -2049,6 +2051,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             log_iteration_cb=log_iteration_cb,
             log_iteration_cb_arguments=log_iteration_cb_arguments,
             initial_block_range=initial_block_range,
+            query_full_indexer_range=query_full_indexer_range,
         )
 
     def _get_logs(
@@ -2063,6 +2066,7 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             log_iteration_cb: LogIterationCallback | None = None,
             log_iteration_cb_arguments: GnosisWithdrawalsQueryParameters | None = None,
             initial_block_range: int | None = None,
+            query_full_indexer_range: bool = False,
     ) -> list[dict[str, Any]]:
         """Queries logs of an evm contract
         May raise:
@@ -2093,6 +2097,10 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
 
         log.debug(f'Ready to query logs for {filter_args} at {contract_address} ({self.chain_id}) from {start_block} to {to_block}')  # noqa: E501
         if web3 is not None:
+            # The bridge checkpoints every completed range. An owned node can lag behind
+            # the indexer that resolved the sync end and return empty logs above its tip.
+            if log_iteration_cb_arguments is not None and to_block != 'latest':
+                to_block = min(to_block, web3.eth.block_number)
             events = _query_web3_get_logs(
                 web3=web3,
                 filter_args=filter_args,
@@ -2112,10 +2120,13 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
             until_block = (
                 self._get_latest_block_number(web3=None) if to_block == 'latest' else to_block
             )
-            blocks_step = 300000
+            blocks_step = (
+                until_block - start_block
+                if query_full_indexer_range else INDEXER_LOGQUERY_BLOCK_RANGE
+            )
             while start_block <= until_block:
                 checkpoint()  # cancellation checkpoint: this loop can make hundreds of queries
-                while True:  # loop to continuously reduce block range if need b
+                while True:
                     end_block = min(start_block + blocks_step, until_block)
                     try:
                         new_events = self._try_indexers(func=lambda indexer, start=start_block, end=end_block: indexer.get_logs(  # type: ignore[misc]  # noqa: E501
@@ -2127,34 +2138,43 @@ class EvmNodeInquirer(EVMRPCMixin, LockableQueryMixIn):
                             existing_events=events,
                         ))
                     except RemoteError as e:
-                        if 'Please select a smaller result dataset' in str(e):
-
-                            blocks_step //= 2
+                        if isinstance(e, RequestTooLargeError) or (
+                            'Please select a smaller result dataset' in str(e)
+                        ):
+                            blocks_step = (end_block - start_block) // 2
                             if blocks_step < 100:
-                                raise  # stop trying
-                            # else try with the smaller step
-                            continue
+                                raise
+                        elif (
+                            end_block - start_block > INDEXER_LOGQUERY_BLOCK_RANGE and
+                            e.cause in (FailureCause.NETWORK, FailureCause.REMOTE_REJECTED)
+                        ):
+                            # Some providers return a generic timeout or rejection for wide ranges.
+                            blocks_step = INDEXER_LOGQUERY_BLOCK_RANGE
+                        else:
+                            raise
+                    else:
+                        break
 
-                        # else some other error
-                        raise
-
-                    break  # we must have a result
-
+                # A full page may stop mid-block. Retry that block and checkpoint only
+                # through the preceding one, even if the next request fails.
+                next_block = (
+                    new_events[-1]['blockNumber'] if len(new_events) == 1000 else end_block + 1
+                )
+                if next_block <= start_block:
+                    raise RemoteError(
+                        f'Log page for {contract_address} on {self.chain_name} did not advance '
+                        f'past block {start_block}',
+                        cause=FailureCause.BAD_DATA,
+                    )
                 if log_iteration_cb is not None:
                     log_iteration_cb(
-                        last_block_queried=end_block,
+                        last_block_queried=next_block - 1,
                         filters=argument_filters,
                         new_events=new_events,
                         cb_arguments=log_iteration_cb_arguments,
                     )
 
-                # etherscan will only return 1000 events in one go. If more than 1000
-                # are returned such as when no filter args are provided then continue
-                # the query from the last block
-                if len(new_events) == 1000:
-                    start_block = new_events[-1]['blockNumber']
-                else:
-                    start_block = end_block + 1
+                start_block = next_block
                 events.extend(new_events)
 
         return events

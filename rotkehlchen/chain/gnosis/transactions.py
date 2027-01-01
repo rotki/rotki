@@ -1,9 +1,11 @@
 import logging
 from contextlib import suppress
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any, Final
 
 from rotkehlchen.assets.asset import DeserializationError, RotkehlchenLogsAdapter
+from rotkehlchen.chain.evm.node_inquirer import DEGRADED_INDEXERS
 from rotkehlchen.chain.evm.transactions import EvmTransactions
 from rotkehlchen.errors.misc import AlreadyExists, RemoteError
 from rotkehlchen.types import ChecksumEvmAddress, Timestamp, deserialize_evm_tx_hash
@@ -13,10 +15,11 @@ from .constants import BRIDGE_QUERIED_ADDRESS_PREFIX
 from .modules.xdai_bridge.constants import BLOCKREWARDS_ADDRESS
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from eth_typing.abi import ABI
 
+    from rotkehlchen.chain.evm.node_inquirer import QueryEnd
     from rotkehlchen.db.dbhandler import DBHandler
 
     from .node_inquirer import GnosisInquirer
@@ -24,7 +27,7 @@ if TYPE_CHECKING:
 ADDED_RECEIVER_ABI: Final[ABI] = [{'anonymous': False, 'inputs': [{'indexed': False, 'name': 'amount', 'type': 'uint256'}, {'indexed': True, 'name': 'receiver', 'type': 'address'}, {'indexed': True, 'name': 'bridge', 'type': 'address'}], 'name': 'AddedReceiver', 'type': 'event'}]  # noqa: E501
 DEPLOYED_BLOCK: Final = 9053325
 DEPLOYED_TS: Final = Timestamp(1539027985)
-NO_BLOCK_PROCESSED_VALUE = -1
+BRIDGE_CHECKPOINT_INTERVAL: Final = 10
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
@@ -32,11 +35,11 @@ log = RotkehlchenLogsAdapter(logger)
 
 @dataclass
 class GnosisWithdrawalsQueryParameters:
-    last_block_processed: int
     expected_topics: set[str]
     gnosis_transactions: GnosisTransactions
-    addresses: list[ChecksumEvmAddress]
-    from_ts: Timestamp
+    save_progress: Callable[[int], None]
+    windows: int = 0
+    pending_block: int | None = None
 
 
 def _process_withdrawals_events_cb(
@@ -45,11 +48,7 @@ def _process_withdrawals_events_cb(
         new_events: list[dict[str, Any]],
         cb_arguments: GnosisWithdrawalsQueryParameters,
 ) -> None:
-    """Callback that processes new events.
-    This function also keeps track of the last block number processed using
-    the attribute last_block_processed of cb_arguments. It is later used
-    in case of error to save the queried range.
-    """
+    """Advance the checkpoint only after all matching transactions have been stored."""
     for event in new_events:
         if event['topics'][1] in cb_arguments.expected_topics:
             with suppress(AlreadyExists):
@@ -58,28 +57,13 @@ def _process_withdrawals_events_cb(
                     associated_address=bytes32hexstr_to_address(event['topics'][1]),
                     must_exist=True,
                 )
-    try:
-        block = cb_arguments.gnosis_transactions.evm_inquirer.get_block_by_number(
-            num=last_block_queried,
-        )
-        last_queried_ts = block['timestamp']
-    except (KeyError, RemoteError) as e:
-        msg = f'Missing key {e}' if isinstance(e, KeyError) else str(e)
-        log.error(f'Failed to query block timestamp for gnosis bridge for {cb_arguments.addresses} due to {msg}')   # noqa: E501
-        return
-
-    db = cb_arguments.gnosis_transactions.database
-    with db.user_write() as write_cursor:
-        for address in cb_arguments.addresses:
-            db.update_used_query_range(
-                write_cursor=write_cursor,
-                name=f'{BRIDGE_QUERIED_ADDRESS_PREFIX}{address}',
-                start_ts=cb_arguments.from_ts,
-                end_ts=last_queried_ts,
-            )
-
-    log.debug(f'Saved gnosis logs range from {cb_arguments.from_ts} to {last_queried_ts}')
-    cb_arguments.last_block_processed = last_block_queried
+    # Keep a recovery point even if the provider later stops serving block timestamps.
+    if cb_arguments.windows % BRIDGE_CHECKPOINT_INTERVAL == 0:
+        cb_arguments.save_progress(last_block_queried)
+        cb_arguments.pending_block = None
+    else:
+        cb_arguments.pending_block = last_block_queried
+    cb_arguments.windows += 1
 
 
 class GnosisTransactions(EvmTransactions):
@@ -94,48 +78,38 @@ class GnosisTransactions(EvmTransactions):
     def get_chain_specific_multiaddress_data(
             self,
             addresses: Sequence[ChecksumEvmAddress],
+            query_end: QueryEnd | None = None,
     ) -> None:
         """Get Gnosis XDAI withdrawals in gnosis chain by querying log events"""
         if len(addresses) == 0:
             return  # do nothing for no addresses
 
-        # get the range to query. If a new address not tracked previously is added we query the
-        # whole range. If all the accounts were queried before we query the largest range possible
-        # [min(last ts queried), now]. Ranges in the db are always of the form
-        # [DEPLOYED_TS, last_ts_queried].
-        from_ts, min_last_query_ts = DEPLOYED_TS, None
+        # A new receiver needs the full history. Otherwise resume at the earliest checkpoint.
         with self.database.conn.read_ctx() as cursor:
             question_marks = ','.join('?' * len(addresses))
-            addresses_bindings = [f'{BRIDGE_QUERIED_ADDRESS_PREFIX}{address}' for address in addresses]  # noqa: E501
-            if cursor.execute(
-                f'SELECT COUNT(*) FROM used_query_ranges WHERE name IN ({question_marks})',
-                addresses_bindings,
-            ).fetchone()[0] != len(addresses):
-                min_last_query_ts = DEPLOYED_TS
-            else:
-                cursor.execute(
-                    f'SELECT MIN(end_ts) FROM used_query_ranges WHERE name IN ({question_marks})',
-                    addresses_bindings,
-                )
-                if (result := cursor.fetchone()) is not None:
-                    min_last_query_ts = result[0]
-
-        if min_last_query_ts is not None:
-            from_ts = min_last_query_ts
+            count, earliest = cursor.execute(
+                f'SELECT COUNT(*), MIN(end_ts) FROM used_query_ranges '
+                f'WHERE name IN ({question_marks})',
+                [f'{BRIDGE_QUERIED_ADDRESS_PREFIX}{address}' for address in addresses],
+            ).fetchone()
+        from_ts = DEPLOYED_TS if count != len(addresses) else Timestamp(earliest)
+        if query_end is not None and from_ts >= query_end.timestamp:
+            return
 
         if from_ts <= DEPLOYED_TS:
             from_block = DEPLOYED_BLOCK
         else:
             from_block = self.evm_inquirer.get_blocknumber_by_time(from_ts)
 
-        callback_modifiable_params = GnosisWithdrawalsQueryParameters(
-            last_block_processed=NO_BLOCK_PROCESSED_VALUE,
+        progress = GnosisWithdrawalsQueryParameters(
+            save_progress=partial(self._save_bridge_progress, addresses, from_ts, query_end),
             expected_topics={'0x000000000000000000000000' + x.lower()[2:] for x in addresses},
             gnosis_transactions=self,
-            addresses=list(addresses),
-            from_ts=from_ts,
         )
 
+        token = DEGRADED_INDEXERS.set(
+            DEGRADED_INDEXERS.get() | (query_end.failed if query_end is not None else frozenset()),
+        )
         try:
             self.evm_inquirer.get_logs(
                 contract_address=BLOCKREWARDS_ADDRESS,
@@ -144,10 +118,47 @@ class GnosisTransactions(EvmTransactions):
                 # For multiple addresses unfortunately have to query all and filter later
                 argument_filters={'receiver': addresses[0]} if len(addresses) == 1 else {},
                 from_block=from_block,
-                to_block='latest',
-                call_order=None,  # Intentionally None here to use Etherscan and Owned nodes only
+                to_block=query_end.block if query_end is not None else 'latest',
+                # Receiver-filtered withdrawals are sparse even over the full chain history.
+                query_full_indexer_range=len(addresses) == 1,
                 log_iteration_cb=_process_withdrawals_events_cb,
-                log_iteration_cb_arguments=callback_modifiable_params,
+                log_iteration_cb_arguments=progress,
             )
         except (RemoteError, DeserializationError) as e:
-            log.error(f'Failed to query gnosis logs in full range from {from_ts} to now for {addresses} due to {e}. Skipping for now')  # noqa: E501
+            log.error(f'Failed to query Gnosis bridge logs from {from_ts} for {addresses}: {e}')
+        finally:
+            DEGRADED_INDEXERS.reset(token)
+            if progress.pending_block is not None:
+                progress.save_progress(progress.pending_block)
+
+    def _save_bridge_progress(
+            self,
+            addresses: Sequence[ChecksumEvmAddress],
+            from_ts: Timestamp,
+            query_end: QueryEnd | None,
+            last_block: int,
+    ) -> None:
+        """The requested cutoff can be ahead of the actual timestamp of its resolved block."""
+        try:
+            end_ts = self.evm_inquirer.get_block_timestamp(
+                block_number=last_block,
+                full_transactions=False,
+            )
+        except (KeyError, RemoteError, DeserializationError) as e:
+            log.error(f'Failed to query Gnosis bridge block {last_block} for {addresses}: {e}')
+            return
+
+        if query_end is not None:
+            end_ts = min(end_ts, query_end.timestamp)
+        if end_ts < from_ts:
+            return
+
+        with self.database.user_write() as write_cursor:
+            write_cursor.executemany(
+                'INSERT INTO used_query_ranges(name, start_ts, end_ts) VALUES (?, ?, ?) '
+                'ON CONFLICT(name) DO UPDATE SET '
+                'start_ts=excluded.start_ts, end_ts=excluded.end_ts '
+                'WHERE excluded.end_ts > used_query_ranges.end_ts',
+                [(f'{BRIDGE_QUERIED_ADDRESS_PREFIX}{address}', from_ts, end_ts)
+                 for address in addresses],
+            )
