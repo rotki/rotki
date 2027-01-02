@@ -21,6 +21,11 @@ The EVM transfer decoder skips ``new_token_detected`` for new ERC20 tokens unles
 
 The v53 to v54 upgrade records a per-account, per-chain ``nft_notification_cutoff`` in ``evm_accounts_details``. The EVM decoder skips ``new_token_detected`` messages for NFT transfers and approvals before this cutoff. Gnosis POAP and Circles Hub tokens are always silent.
 
+Accounting issue impact
+-----------------------
+
+The new premium endpoint ``POST /api/1/data_issues/diagnostics/impact`` and MCP tool ``rank_accounting_issues`` group active issues by balance bucket and rank them by downstream impact.
+
 Manual EVM transaction imports
 ------------------------------
 

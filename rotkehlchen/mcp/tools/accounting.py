@@ -86,6 +86,20 @@ async def list_data_issues(
     )
 
 
+@register_tool(name='rank_accounting_issues')
+async def rank_accounting_issues(
+        states: list[str] | None = None,
+        limit: int = 10,
+) -> dict[str, Any]:
+    """Rank active issue buckets by later balance effects, related basis issues and volume.
+
+    Defaults to all active states. Limit 1-100 applies after grouping. Counts can overlap
+    across buckets. Null impact means the stored stop could not be located. Related issues
+    are leads only. Check processing freshness and explain the representative issue.
+    """
+    return await asyncio.to_thread(accounting.rank_accounting_issues, states, limit)
+
+
 @register_tool(name='get_realized_pnl')
 async def get_realized_pnl(
         from_timestamp: int | None = None,

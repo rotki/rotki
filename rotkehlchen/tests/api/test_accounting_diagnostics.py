@@ -116,6 +116,21 @@ def test_diagnosis_endpoints(rotkehlchen_api_server: APIServer) -> None:
     assert transfer_match['movement_event']['event_identifier'] == deposit_id
 
 
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+def test_accounting_impact_filters(rotkehlchen_api_server: APIServer) -> None:
+    url = api_url_for(rotkehlchen_api_server, 'accountingimpactresource')
+    invalid_filters: list[dict[str, object]] = [
+        {'states': []}, {'states': ['dismissed']}, {'limit': 0}, {'limit': 101},
+    ]
+    for invalid in invalid_filters:
+        assert requests.post(url, json=invalid).status_code == HTTPStatus.BAD_REQUEST
+    result = assert_proper_sync_response_with_result(requests.post(
+        url, json={'states': ['auto_remediating', 'unresolved']},
+    ))
+    assert result['entries'] == []
+    assert result['issues_found'] == result['buckets_found'] == 0
+
+
 def test_remediation_plan_endpoints(rotkehlchen_api_server: APIServer) -> None:
     database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
     with database.user_write() as write_cursor:

@@ -36,6 +36,7 @@ from rotkehlchen.api.session_token import (
 from rotkehlchen.api.v1.parser import ignore_kwarg_parser, resource_parser
 from rotkehlchen.api.v1.resources import (
     AccountingHealthResource,
+    AccountingImpactResource,
     AccountingLinkablePropertiesResource,
     AccountingRulesConflictsResource,
     AccountingRulesExportResource,
@@ -472,6 +473,7 @@ URLS_V1: URLS = [
     ('/data_issues/<int:issue_id>/explanation', DataIssueExplanationResource),
     ('/data_issues/diagnostics/health', AccountingHealthResource),
     ('/data_issues/diagnostics/issues', DataIssuesDiagnosisResource),
+    ('/data_issues/diagnostics/impact', AccountingImpactResource),
     ('/data_issues/diagnostics/bucket_trace', BucketTraceResource),
     ('/data_issues/diagnostics/transaction', TransactionDiagnosisResource),
     ('/data_issues/diagnostics/bridge_match', BridgeMatchDiagnosisResource),

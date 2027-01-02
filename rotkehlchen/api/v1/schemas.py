@@ -5263,6 +5263,15 @@ class DataIssueManualResolveSchema(Schema):
         return data
 
 
+class AccountingImpactSchema(Schema):
+    states = fields.List(
+        StrEnumField(enum_class=IssueState, validate=validate.OneOf(OPEN_ISSUE_STATES)),
+        load_default=None,
+        validate=validate.Length(min=1, max=len(OPEN_ISSUE_STATES)),
+    )
+    limit = fields.Integer(load_default=10, strict=True, validate=validate.Range(min=1, max=100))
+
+
 class BucketTraceSchema(Schema):
     location = LocationField(required=True)
     location_label = EmptyAsNoneStringField(load_default=None)
