@@ -830,11 +830,12 @@ class DataIssuesManager:
         ):
             return query
 
+        # History events reference assets.identifier. A prefix range on its primary key
+        # avoids scanning every open price issue for each summary count.
         wrappers = [
             asset for (asset,) in cursor.execute(
-                'SELECT DISTINCT asset FROM data_issues WHERE kind=? AND state IN (?, ?, ?) '
-                'AND asset GLOB ?',
-                (IssueKind.MISSING_PRICE, *OPEN_ISSUE_STATES, f'{GNOSIS_ERC20_PREFIX}*'),
+                'SELECT identifier FROM assets WHERE identifier GLOB ?',
+                (f'{GNOSIS_ERC20_PREFIX}*',),
             ) if is_circles_wrapper(asset)
         ]
         if not wrappers:
