@@ -12,6 +12,11 @@ Historical balance interval checks
 
 The new premium endpoint ``POST /api/1/balances/historical/onchain/interval`` and MCP tool ``reconcile_balance_interval`` compare archive changes with a single local replay across bounded checkpoints.
 
+Circles price issues
+---------------------
+
+``GET /api/1/data_issues`` now omits non-terminal ``missing_price`` issues for Circles ERC-20 wrappers on Gnosis. Asset, event, all-state and PnL report queries still return matching issues. Diagnostics and accounting health counts include them too. The stored issues, pricing and PnL calculation are unchanged.
+
 Incomplete EVM transaction syncs
 ---------------------------------
 

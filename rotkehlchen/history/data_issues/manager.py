@@ -1,14 +1,24 @@
 import json
 import logging
 from contextlib import nullcontext
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final, cast
 
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.assets.asset import Asset
+from rotkehlchen.chain.gnosis.circles import GNOSIS_ERC20_PREFIX, is_circles_wrapper
 from rotkehlchen.constants.assets import A_BTC, A_ETH, A_ETH2
 from rotkehlchen.db.cache import mark_stale_from_ts
-from rotkehlchen.db.filtering import DataIssuesFilterQuery
+from rotkehlchen.db.filtering import (
+    DataIssuesFilterQuery,
+    DBEqualsFilter,
+    DBIgnoreValuesFilter,
+    DBJsonIntSetFilter,
+    DBMultiStringFilter,
+    DBNestedFilter,
+    DBNotEqualFilter,
+)
 from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.asset import UnknownAsset
 from rotkehlchen.errors.misc import InputError, NotFoundError, StaleHistoryError
@@ -17,6 +27,7 @@ from rotkehlchen.history.data_issues.constants import (
     ALLOWED_STATE_TRANSITIONS,
     COST_BASIS_ISSUE_KINDS,
     ISSUE_KIND_SEVERITY,
+    OPEN_ISSUE_STATES,
     IssueKind,
     IssueSeverity,
     IssueState,
@@ -801,6 +812,40 @@ class DataIssuesManager:
 
         with self.db.user_write() as cursor:
             return _delete(cursor)
+
+    @staticmethod
+    def inbox_query(cursor: DBCursor, query: DataIssuesFilterQuery) -> DataIssuesFilterQuery:
+        """Quiet recurring Circles price gaps in the inbox without resolving them.
+
+        An open price gap can make a later sale provisional. Report, asset and event
+        lookups must still expose the underlying issue and its manual price action.
+        The all-states total keeps the inbox filters available even if only these gaps remain.
+        """
+        if not query.allows_kind(IssueKind.MISSING_PRICE) or any(
+            isinstance(fil, DBJsonIntSetFilter) or
+            (isinstance(fil, DBEqualsFilter) and fil.column in ('asset', 'state')) or
+            (isinstance(fil, DBMultiStringFilter) and fil.column == 'state' and
+             set(fil.values) == set(IssueState))
+            for fil in query.filters
+        ):
+            return query
+
+        # History events reference assets.identifier. A prefix range on its primary key
+        # avoids scanning every open price issue for each summary count.
+        wrappers = [
+            asset for (asset,) in cursor.execute(
+                'SELECT identifier FROM assets WHERE identifier GLOB ?',
+                (f'{GNOSIS_ERC20_PREFIX}*',),
+            ) if is_circles_wrapper(asset)
+        ]
+        if not wrappers:
+            return query
+
+        return replace(query, filters=[*query.filters, DBNestedFilter(and_op=False, filters=[
+            DBNotEqualFilter(column='kind', value=IssueKind.MISSING_PRICE),
+            DBIgnoreValuesFilter(column='state', values=OPEN_ISSUE_STATES),
+            DBIgnoreValuesFilter(column='asset', values=wrappers),
+        ])])
 
     def list_issues(
             self,

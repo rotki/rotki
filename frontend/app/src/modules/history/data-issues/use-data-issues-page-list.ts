@@ -109,6 +109,7 @@ export function useDataIssuesPageList(mainPage: MaybeRefOrGetter<boolean>): UseD
     isWaitingForProcessing,
     processingStatus,
     processNow,
+    profileOpen,
     refreshHealth,
   } = useDataIssuesHealth();
   const fields = useDataIssueFields();
@@ -215,7 +216,7 @@ export function useDataIssuesPageList(mainPage: MaybeRefOrGetter<boolean>): UseD
       loading,
       matches: available ? page.found : undefined,
       pricesOnly: isSingleKind(kind, IssueKind.MISSING_PRICE),
-      profileOpen: get(loadedOnce) && !get(summaryFailed) ? get(counts)[IssueState.OPEN] : undefined,
+      profileOpen: get(loadedOnce) && !get(summaryFailed) ? get(profileOpen) : undefined,
       rangeLabel: get(pnlScopeRangeLabel),
       scope,
       unpricedEvents: available ? page.numUnpricedEvents : undefined,

@@ -62,6 +62,28 @@ describe('useDataIssuesHealth', () => {
     expect(get(result.hasCompletedFirstPass)).toBe(false);
   });
 
+  it('should withhold all clear for issues outside the inbox and count only open rows for the profile', async () => {
+    getAccountingHealth.mockResolvedValueOnce(ok(healthSnapshot({
+      issues: {
+        counts: [{ count: 1, state: 'open' }, { count: 2, state: 'open' }, { count: 4, state: 'unresolved' }],
+        openTotal: 7,
+      },
+    })));
+    const { result } = withSetup(() => useDataIssuesHealth());
+
+    await result.refreshHealth();
+
+    expect(get(result.isHealthCurrent)).toBe(false);
+    expect(get(result.isWaitingForProcessing)).toBe(false);
+    expect(get(result.profileOpen)).toBe(3);
+
+    getAccountingHealth.mockResolvedValueOnce(ok(healthSnapshot({ issues: { counts: [], openTotal: 0 } })));
+    await result.refreshHealth();
+
+    expect(get(result.isHealthCurrent)).toBe(true);
+    expect(get(result.profileOpen)).toBe(0);
+  });
+
   it('should report waiting for processing before the first pass completes', async () => {
     getAccountingHealth.mockResolvedValueOnce(ok(healthSnapshot({
       processing: {

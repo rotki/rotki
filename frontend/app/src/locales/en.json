@@ -3470,7 +3470,7 @@
       "all_clear_title": "No data issues detected",
       "clear_filters": "Clear filters",
       "filtered": "No issues match these filters.",
-      "none": "No open issues.",
+      "none": "No open issues in this view.",
       "waiting_processing_title": "Waiting for history processing"
     },
     "filter": {

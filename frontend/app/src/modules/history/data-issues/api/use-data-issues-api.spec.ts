@@ -199,6 +199,7 @@ describe('useDataIssuesApi request shape', () => {
       message: '',
       result: {
         feature_enabled: true,
+        issues: { counts: [{ count: 2, kind: 'missing_price', state: 'open' }], open_total: 2 },
         pending_decoding: { total: 41, transactions_by_chain_id: { 1: 41 } },
         processing: {
           active: true,
@@ -221,6 +222,7 @@ describe('useDataIssuesApi request shape', () => {
     assert(result.ok);
     expect(result.value).toStrictEqual({
       featureEnabled: true,
+      issues: { counts: [{ count: 2, state: 'open' }], openTotal: 2 },
       pendingDecoding: { total: 41 },
       processing: {
         active: true,
