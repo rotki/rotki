@@ -245,6 +245,8 @@ async def reconcile_eth_staking(
     Both boundaries are inclusive. Use session block references in strict mode and numbers
     otherwise. Includes untracked validators. A withdrawal missing in the window could have
     a different local timestamp outside it. Check adjacent blocks before recommending sync.
+    In strict mode previous_block and next_block provide block_ref values for the adjacent
+    blocks, even when the scan has no entries. Use them to expand the range up to 32 blocks.
     reward_checks lists fee-recipient or local reward groups to investigate with
     compare_onchain_balance_changes. It does not verify MEV payments or execution fees.
     """
