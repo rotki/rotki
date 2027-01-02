@@ -6,13 +6,17 @@ from typing import TYPE_CHECKING, Any, Final, NamedTuple
 from web3.exceptions import BlockNotFound
 
 from rotkehlchen.concurrency import checkpoint
+from rotkehlchen.constants.assets import A_ETH
+from rotkehlchen.db.utils import get_query_chunks
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import InputError, RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.diagnostics import get_processing_state
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
+from rotkehlchen.history.events.structures.eth2 import EthBlockEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType
+from rotkehlchen.locations.constants import LOCATION_ETHEREUM
 from rotkehlchen.serialization.deserialize import deserialize_evm_address
 from rotkehlchen.types import TimestampMS
 from rotkehlchen.utils.misc import from_gwei
@@ -20,6 +24,7 @@ from rotkehlchen.utils.misc import from_gwei
 if TYPE_CHECKING:
     from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirer
     from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.types import ChecksumEvmAddress
 
 MAX_STAKING_BLOCKS: Final = 32
@@ -99,6 +104,43 @@ def _read_blocks(
     return times, withdrawals, fee_recipients
 
 
+def _local_rewards(
+        cursor: DBCursor,
+        address: ChecksumEvmAddress,
+        from_block: int,
+        to_block: int,
+) -> dict[int, list[int]]:
+    """Proposals can use custom groups. Actual MEV payments retain the default
+    group even when resetting block production removes the proposal and relay report.
+    """
+    groups = {
+        EthBlockEvent.form_group_identifier(number): number
+        for number in range(from_block, to_block + 1)
+    }
+    rewards: dict[int, list[int]] = defaultdict(list)
+    for number, group, identifier, recipient in cursor.execute(
+        'SELECT s.is_exit_or_blocknumber, h.group_identifier, h.identifier, h.location_label '
+        'FROM history_events h JOIN eth_staking_events_info s ON s.identifier=h.identifier '
+        'WHERE h.entry_type=? AND s.is_exit_or_blocknumber BETWEEN ? AND ?',
+        (HistoryBaseEntryType.ETH_BLOCK_EVENT.serialize_for_db(), from_block, to_block),
+    ):
+        groups[group] = number
+        if recipient == address:
+            rewards[number].append(identifier)
+
+    for chunk, placeholders in get_query_chunks(list(groups)):
+        for group, identifier in cursor.execute(
+            'SELECT group_identifier, identifier FROM history_events WHERE entry_type=? '
+            'AND location=? AND location_label=? AND asset=? AND subtype=? '
+            f'AND group_identifier IN ({placeholders})',
+            (HistoryBaseEntryType.EVM_EVENT.serialize_for_db(), LOCATION_ETHEREUM, address,
+             A_ETH.identifier, HistoryEventSubType.MEV_REWARD.serialize(), *chunk),
+        ):
+            rewards[groups[group]].append(identifier)
+
+    return {number: sorted(identifiers) for number, identifiers in rewards.items()}
+
+
 def reconcile_eth_staking(
         database: DBHandler,
         node: EvmNodeInquirer,
@@ -114,22 +156,7 @@ def reconcile_eth_staking(
     local: dict[int, list[tuple[int, int, FVal]]] = defaultdict(list)
     with database.conn.read_snapshot_ctx() as cursor:
         processing = get_processing_state(cursor, database)
-        # Group names can be customized. Use the recorded proposal block to find
-        # both the block events and any MEV payments grouped with them.
-        local_rewards: dict[int, list[int]] = defaultdict(list)
-        for number, identifier in cursor.execute(
-            """SELECT DISTINCT s.is_exit_or_blocknumber, r.identifier FROM history_events h
-            JOIN eth_staking_events_info s ON s.identifier=h.identifier
-            JOIN history_events r ON r.group_identifier=h.group_identifier
-            WHERE h.entry_type=? AND s.is_exit_or_blocknumber BETWEEN ? AND ?
-            AND r.location_label=? AND (r.identifier=h.identifier OR
-                (r.entry_type=? AND r.subtype=?))
-            ORDER BY s.is_exit_or_blocknumber, r.identifier""",
-            (HistoryBaseEntryType.ETH_BLOCK_EVENT.serialize_for_db(), from_block, to_block,
-             address, HistoryBaseEntryType.EVM_EVENT.serialize_for_db(),
-             HistoryEventSubType.MEV_REWARD.serialize()),
-        ):
-            local_rewards[number].append(identifier)
+        local_rewards = _local_rewards(cursor, address, from_block, to_block)
         tracked = {idx for idx, in cursor.execute(
             'SELECT validator_index FROM eth2_validators WHERE validator_index IS NOT NULL',
         )}
