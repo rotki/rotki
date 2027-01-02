@@ -16658,6 +16658,11 @@ Data Issues
     Lists issues from the data issues inbox. By default only non-terminal states are returned
     (``open``, ``auto_remediating`` and ``unresolved``).
 
+    The inbox omits open missing prices for Circles ERC-20 wrappers on Gnosis before
+    counting and pagination. Filter by ``asset`` or ``event_identifiers`` to include them.
+    Requesting all five states also includes these issues. Report queries still include
+    any that affect the report.
+
     With ``pnl_report_scope=true`` and ``kind=missing_price``, the issues linked to the most
     PnL events come first, before pagination. Ties and all other queries use the latest
     ``ts_start`` first, then descending issue ID. The links describe the current calculation.

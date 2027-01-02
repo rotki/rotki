@@ -7,6 +7,11 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+Circles price issues
+---------------------
+
+``GET /api/1/data_issues``, its diagnostics list and the accounting health counts now omit non-terminal ``missing_price`` issues for Circles ERC-20 wrappers on Gnosis. Asset, event, all-state and PnL report queries still return matching issues. The stored issues, pricing and PnL calculation are unchanged.
+
 Incomplete EVM transaction syncs
 ---------------------------------
 
