@@ -17536,8 +17536,9 @@ link two legs of a bridge transfer or restore missing Ethereum withdrawals.
     ``stop_persisted``, ``stop_moved``, ``new_stop``, ``no_stop`` or ``not_reevaluated``.
 
     For applied withdrawal plans, ``verification.withdrawals_match`` reports whether the
-    inserted rows still match the approved withdrawal details. Missing or changed rows
-    yield ``not_repaired`` even if processing has cleared a stop.
+    inserted rows still match the approved details and count toward the tracked wallet.
+    Missing or changed rows, ignored ETH or an untracked recipient yield ``not_repaired``
+    even if processing has cleared a stop.
 
     :statuscode 200: The plan with its verification.
     :statuscode 401: No user is currently logged in.

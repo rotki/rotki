@@ -32,7 +32,7 @@ from rotkehlchen.tests.utils.api import (
 )
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
-from rotkehlchen.types import Eth2PubKey, Timestamp, TimestampMS
+from rotkehlchen.types import Eth2PubKey, SupportedBlockchain, Timestamp, TimestampMS
 from rotkehlchen.utils.misc import ts_now
 
 if TYPE_CHECKING:
@@ -242,6 +242,58 @@ def test_withdrawal_plan(
     verification = assert_proper_sync_response_with_result(requests.get(verification_url))
     assert verification['verification']['withdrawals_match'] is False
     assert verification['verification']['verdict'] == 'not_repaired'
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ADDR1]])
+@pytest.mark.parametrize('ethereum_manager_connect_at_start', [()])
+@pytest.mark.parametrize('prior_exit', [True, False])
+def test_withdrawal_plan_scope_changes(
+        rotkehlchen_api_server: APIServer,
+        monkeypatch: pytest.MonkeyPatch,
+        prior_exit: bool,
+) -> None:
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    database = rotki.data.db
+    chains = rotki.chains_aggregator
+    monkeypatch.setattr(chains.ethereum.node_inquirer, 'get_block_by_number', lambda num, **_: {
+        'number': num, 'hash': f'0x{num:064x}', 'timestamp': 1700000000,
+        'withdrawals': [{
+            'address': TEST_ADDR1, 'validatorIndex': 1, 'index': 42, 'amount': 10**9,
+        }],
+    })
+    with database.user_write() as cursor:
+        DBEth2(database).add_or_update_validators(cursor, [ValidatorDetails(
+            validator_index=1,
+            public_key=Eth2PubKey('0x' + f'{1:096x}'),
+            validator_type=ValidatorType.DISTRIBUTING,
+            withdrawal_address=TEST_ADDR1,
+            activation_timestamp=Timestamp(1600000000),
+        )])
+
+    plan_id = plans.preview_missing_withdrawals(database, chains, TEST_ADDR1, 18000000)['plan_id']
+    if prior_exit:
+        # A manually entered exit need not be reflected in the validator record.
+        with database.user_write() as cursor:
+            DBHistoryEvents(database).add_history_event(cursor, EthWithdrawalEvent(
+                validator_index=1,
+                timestamp=TimestampMS(1699800000000),
+                amount=FVal(32),
+                withdrawal_address=TEST_ADDR1,
+                is_exit=True,
+            ))
+        with pytest.raises(plans.RemediationError, match='exit'):
+            plans.apply_plan(database, chains, plan_id, 'mcp_elicitation', ts_now())
+        assert plans.get_plan(database, plan_id)['state'] == 'stale'
+        return
+
+    result = plans.apply_plan(database, chains, plan_id, 'mcp_elicitation', ts_now())
+    assert result['verification']['verdict'] == 'repaired'
+    with database.user_write() as cursor:
+        database.remove_single_blockchain_accounts(
+            cursor, SupportedBlockchain.ETHEREUM, [TEST_ADDR1],
+        )
+        assert cursor.execute('SELECT COUNT(*) FROM eth_staking_events_info').fetchone()[0] == 1
+    assert plans.verify_plan(database, plan_id)['verification']['verdict'] == 'not_repaired'
 
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])

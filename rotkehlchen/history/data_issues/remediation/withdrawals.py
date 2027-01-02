@@ -72,9 +72,27 @@ def check_withdrawals(
     ).fetchone():
         raise InputError('Ignored ETH withdrawals cannot repair historical balances')
 
+    timestamp = events[0].timestamp
+    start = timestamp - timestamp % DAY_IN_MILLISECONDS
+    placeholders = ','.join('?' * len(events))
+    if cursor.execute(
+        'SELECT 1 FROM history_events h JOIN eth_staking_events_info s '
+        'ON s.identifier=h.identifier WHERE h.entry_type=? '
+        f'AND s.validator_index IN ({placeholders}) AND h.timestamp<? '
+        'AND (h.timestamp>=? OR s.is_exit_or_blocknumber=1) LIMIT 1',
+        (HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT.serialize_for_db(),
+         *(event.validator_index for event in events), start + DAY_IN_MILLISECONDS, start),
+    ).fetchone():
+        raise InputError('A validator has a prior exit or a withdrawal on the same day')
+    if cursor.execute(
+        f'SELECT 1 FROM history_events WHERE group_identifier IN ({placeholders}) LIMIT 1',
+        tuple(event.group_identifier for event in events),
+    ).fetchone():
+        raise InputError('A withdrawal group already exists for this validator and day')
+
     accumulating = False
+    ts = ts_ms_to_sec(timestamp)
     for event in events:
-        ts = ts_ms_to_sec(event.timestamp)
         row = cursor.execute(
             'SELECT ownership_proportion, validator_type FROM eth2_validators '
             'WHERE validator_index=? '
@@ -88,18 +106,6 @@ def check_withdrawals(
                              'with a matching recipient can be added')
 
         accumulating |= row[1] == ValidatorType.ACCUMULATING.value
-        start = event.timestamp - event.timestamp % DAY_IN_MILLISECONDS
-        if cursor.execute(
-            'SELECT 1 FROM history_events h JOIN eth_staking_events_info s '
-            'ON s.identifier=h.identifier WHERE h.entry_type=? AND s.validator_index=? '
-            'AND h.timestamp>=? AND h.timestamp<? LIMIT 1',
-            (HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT.serialize_for_db(),
-             event.validator_index, start, start + DAY_IN_MILLISECONDS),
-        ).fetchone() or cursor.execute(
-            'SELECT 1 FROM history_events WHERE group_identifier=? LIMIT 1',
-            (event.group_identifier,),
-        ).fetchone():
-            raise InputError('A withdrawal or group already exists for this validator and day')
 
     return accumulating
 
@@ -130,10 +136,12 @@ def withdrawals_match(
         'JOIN eth_staking_events_info s ON s.identifier=h.identifier '
         'WHERE h.entry_type=? AND h.location=? AND h.asset=? AND h.type=? AND h.subtype=? '
         'AND h.sequence_index=0 AND h.ignored=0 '
+        'AND h.location_label IN (SELECT account FROM blockchain_accounts WHERE blockchain=?) '
         f'AND h.identifier IN ({",".join("?" * len(identifiers))})',
         (HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT.serialize_for_db(), LOCATION_ETHEREUM,
          A_ETH.identifier, HistoryEventType.STAKING.serialize(),
-         HistoryEventSubType.REMOVE_ASSET.serialize(), *identifiers),
+         HistoryEventSubType.REMOVE_ASSET.serialize(), SupportedBlockchain.ETHEREUM.value,
+         *identifiers),
     )}
     return all(saved.get(identifier) == [
         row['group_identifier'], row['timestamp_ms'], row['address'], row['amount'],
