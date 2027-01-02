@@ -1,11 +1,11 @@
 import { groupBy } from 'es-toolkit';
-import { isErr, map as mapResult, type Result } from 'plainfp/result';
+import { err, isErr, map as mapResult, type Result } from 'plainfp/result';
 import { hasTag } from 'plainfp/tagged';
 import { useI18n } from 'vue-i18n';
 import { msg } from '@/message-key';
 import { logger } from '@/modules/core/common/logging/logging';
 import { useSupportedChains } from '@/modules/core/common/use-supported-chains';
-import { combineOutcomes, type TaskError } from '@/modules/core/tasks/task-result';
+import { Cancelled, combineOutcomes, type TaskError } from '@/modules/core/tasks/task-result';
 import { useHistoryEventsApi } from '@/modules/history/api/events/use-history-events-api';
 import { type BlockchainAddress, type ChainAddress, type TransactionChainType, TransactionChainTypeNeedDecoding, type TransactionRequestPayload } from '@/modules/history/events/event-payloads';
 import { accountSyncActivity, accountSyncActivityId, chainSyncActivity, chainSyncActivityId } from '@/modules/history/events/tx/sync.activity';
@@ -17,6 +17,8 @@ import { useNativeTask } from '@/modules/task-center/use-native-task';
 
 interface TransactionSyncParams {
   accounts: ChainAddress[];
+  /** A delayed retry may be invalidated while waiting for a chain or account slot. */
+  canSync?: (id: ActivityId) => boolean;
   type: TransactionChainType;
   /** Activities the chain's decode waits for besides its accounts, such as the undecoded count. */
   decodeAfter?: readonly ActivityId[];
@@ -46,7 +48,7 @@ interface ChainSubtree {
 interface UseTransactionSyncReturn {
   syncAndReDecodeEvents: (chain: string, params: TransactionSyncParams, parent?: ActivityId) => Promise<Result<void, TaskError>>;
   syncTransactionTask: (account: ChainAddress, parent?: ActivityId, toTimestamp?: number) => Promise<Result<void, TaskError>>;
-  syncTransactionsByChains: (accounts: ChainAddress[], parent?: ActivityId, decodeAfter?: readonly ActivityId[]) => Promise<Result<void, TaskError>[]>;
+  syncTransactionsByChains: (accounts: ChainAddress[], parent?: ActivityId, decodeAfter?: readonly ActivityId[], canSync?: TransactionSyncParams['canSync']) => Promise<Result<void, TaskError>[]>;
 }
 
 export function useTransactionSync(): UseTransactionSyncReturn {
@@ -80,6 +82,7 @@ export function useTransactionSync(): UseTransactionSyncReturn {
     parent?: ActivityId,
     toTimestamp?: number,
     type = getTransactionTypeFromChain(account.chain),
+    canSync?: TransactionSyncParams['canSync'],
   ): Promise<Result<void, TaskError>> => {
     const { address, chain } = account;
 
@@ -93,18 +96,19 @@ export function useTransactionSync(): UseTransactionSyncReturn {
     };
 
     const chainName = getChainName(chain);
+    const id = accountSyncActivity.id(account);
     const outcome = await submitTask({
-      id: accountSyncActivity.id(account),
+      id,
       kind: accountSyncActivity.kind,
       lane: accountSyncActivity.laneOf?.({ ...account, type }),
       parent,
       rerunnable: true,
-      run: async ({ runTask }): Promise<Result<void, TaskError>> => mapResult(
-        await runTask<boolean>(
-          async () => fetchTransactionsTask(defaults),
-        ),
-        () => {},
-      ),
+      run: async ({ rerun, runTask }): Promise<Result<void, TaskError>> => {
+        if (!rerun && canSync && !canSync(id))
+          return err(Cancelled({ message: 'Transaction retry no longer applies' }));
+
+        return mapResult(await runTask<boolean>(async () => fetchTransactionsTask(defaults)), () => {});
+      },
       subtitle: activityLabelFor(msg.$t('task_center.activity.tx_sync.address'), { address, chain: chainName }),
       title: t('task_center.group.tx_sync'),
     });
@@ -167,7 +171,7 @@ export function useTransactionSync(): UseTransactionSyncReturn {
       title: t('task_center.group.tx_sync'),
     });
 
-    const accountWork = accounts.map(async account => syncTransactionTask(account, chainId, toTimestamp, type));
+    const accountWork = accounts.map(async account => syncTransactionTask(account, chainId, toTimestamp, type, params.canSync));
 
     const decodeWork = TransactionChainTypeNeedDecoding.includes(type)
       ? [decodeTransactionsTask(chain, false, {
@@ -191,7 +195,12 @@ export function useTransactionSync(): UseTransactionSyncReturn {
    * one shared end, so the backend resolves its block once instead of once per request, each at a
    * slightly different time.
    */
-  const syncTransactionsByChains = async (accounts: ChainAddress[], parent?: ActivityId, decodeAfter: readonly ActivityId[] = []): Promise<Result<void, TaskError>[]> => {
+  const syncTransactionsByChains = async (
+    accounts: ChainAddress[],
+    parent?: ActivityId,
+    decodeAfter: readonly ActivityId[] = [],
+    canSync?: TransactionSyncParams['canSync'],
+  ): Promise<Result<void, TaskError>[]> => {
     logger.debug(`refreshing transactions for ${accounts.length} addresses`);
 
     const toTimestamp = Math.floor(Date.now() / 1000) - SYNC_END_LAG_SECONDS;
@@ -199,6 +208,7 @@ export function useTransactionSync(): UseTransactionSyncReturn {
     return Promise.all(Object.entries(groupBy(accounts, item => item.chain))
       .map(async ([chain, chainAccounts]) => syncAndReDecodeEvents(chain, {
         accounts: chainAccounts,
+        canSync,
         decodeAfter,
         toTimestamp,
         type: getTransactionTypeFromChain(chain),

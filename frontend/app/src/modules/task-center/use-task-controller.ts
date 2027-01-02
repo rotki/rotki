@@ -1,8 +1,9 @@
-import type { Result } from 'plainfp/result';
 import type { ControlError } from './core/orchestrator/errors';
 import type { Activity, ActivityKind, GroupId } from './core/types';
 import type { TaskError } from '@/modules/core/tasks/task-result';
 import { get } from '@vueuse/shared';
+import { ok, type Result } from 'plainfp/result';
+import { useTransactionRetries } from '@/modules/history/events/tx/use-transaction-retries';
 import { useTaskCenter } from './use-task-center';
 import { useTaskOrchestrator } from './use-task-orchestrator';
 
@@ -26,6 +27,7 @@ interface UseTaskControllerReturn {
  */
 export function useTaskController(): UseTaskControllerReturn {
   const orchestrator = useTaskOrchestrator();
+  const { retryNow } = useTransactionRetries();
   const { model } = useTaskCenter();
 
   async function cancel(activity: Activity): Promise<CommandResult> {
@@ -33,7 +35,7 @@ export function useTaskController(): UseTaskControllerReturn {
   }
 
   function rerun(activity: Activity): CommandResult {
-    return orchestrator.rerun(activity.id);
+    return retryNow(activity.id) ? ok(undefined) : orchestrator.rerun(activity.id);
   }
 
   async function cancelMatching(predicate: (activity: Activity) => boolean): Promise<void> {

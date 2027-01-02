@@ -1,7 +1,6 @@
-import type { ChainAddress } from '@/modules/history/events/event-payloads';
 import { startPromise } from '@shared/utils';
-import { get } from '@vueuse/shared';
-import { computed, onScopeDispose, onWatcherCleanup, watch, watchEffect } from 'vue';
+import { get, set } from '@vueuse/shared';
+import { computed, onScopeDispose, onWatcherCleanup, shallowRef, watch, watchEffect } from 'vue';
 import { useAccountLoadState } from '@/modules/accounts/use-account-load-state';
 import { decodeActivity } from '@/modules/history/events/tx/decode.activity';
 import { accountSyncActivity, historySyncActivity } from '@/modules/history/events/tx/sync.activity';
@@ -14,24 +13,26 @@ import { type ActivityId, ActivityStatus } from '@/modules/task-center/core/type
 import { useTaskOrchestrator } from '@/modules/task-center/use-task-orchestrator';
 
 /** Owned by the session monitor. Waiting occupies no scheduler slots and survives page changes. */
-export function useTransactionRetryScheduler(): void {
+export function useTransactionRetryScheduler(): { start: () => void; stop: () => void } {
+  const running = shallowRef<boolean>(false);
   const { activities, statusOf, useIsActive, useIsActivePrefix } = useTaskOrchestrator();
   const { ready } = useAccountLoadState();
   const { getEvmAccounts } = useHistoryTransactionAccounts();
   const { retryTransactions } = useRefreshTransactions();
   const { cancel, clear, pending } = useTransactionRetries();
   const refreshing = useIsActive(historySyncActivity.kind);
+  const syncing = useIsActive(accountSyncActivity.kind);
   const decoding = useIsActive(decodeActivity.kind);
   const purging = useIsActivePrefix(purgeActivity.kind, Purgeable.TRANSACTIONS);
 
   const enabled = computed<Set<ActivityId>>(() => new Set(getEvmAccounts().map(account => accountSyncActivity.id(account))));
 
   /** A later purge deliberately removed the history this retry would fetch. */
-  function purgedSince({ account, settledAt }: TransactionRetry): boolean {
+  function purgedSince({ account, startedAt }: TransactionRetry, includeActive = false): boolean {
     return ['', account.chain].some((value) => {
       const parts = purgeActivity.partsOf({ purgeable: Purgeable.TRANSACTIONS, value });
-      const { lastCompletedAt } = statusOf(purgeActivity.kind, ...parts);
-      return lastCompletedAt !== undefined && lastCompletedAt >= settledAt;
+      const { active, lastCompletedAt } = statusOf(purgeActivity.kind, ...parts);
+      return (includeActive && active) || (lastCompletedAt !== undefined && lastCompletedAt >= startedAt);
     });
   }
 
@@ -53,8 +54,10 @@ export function useTransactionRetryScheduler(): void {
       cancel(id);
   });
 
+  const busy = computed<boolean>(() => get(refreshing) || get(syncing) || get(decoding) || get(purging));
+
   const next = computed<TransactionRetry | undefined>(() => {
-    if (pending.size === 0 || get(refreshing) || get(decoding) || get(purging) || !get(ready))
+    if (!get(running) || pending.size === 0 || get(busy) || !get(ready))
       return undefined;
 
     let first: TransactionRetry | undefined;
@@ -67,15 +70,24 @@ export function useTransactionRetryScheduler(): void {
 
   function retryDue(first: TransactionRetry): void {
     const through = Math.max(first.due, Date.now());
-    const accounts: ChainAddress[] = [];
+    const batch = new Map<ActivityId, TransactionRetry>();
     for (const [id, retry] of pending) {
       if (retry.due <= through && retry.attempt === first.attempt) {
         cancel(id);
-        accounts.push(retry.account);
+        batch.set(id, retry);
       }
     }
-    if (accounts.length > 0)
-      startPromise(retryTransactions(accounts, first.attempt));
+    if (batch.size === 0)
+      return;
+
+    startPromise(retryTransactions({
+      accounts: Array.from(batch.values(), retry => retry.account),
+      attempt: first.attempt,
+      canSync: (id) => {
+        const retry = batch.get(id);
+        return !!retry && get(running) && get(enabled).has(id) && !purgedSince(retry, true);
+      },
+    }));
   }
 
   watch(next, (retry) => {
@@ -87,4 +99,9 @@ export function useTransactionRetryScheduler(): void {
   }, { immediate: true });
 
   onScopeDispose(clear);
+
+  return {
+    start: () => set(running, true),
+    stop: () => set(running, false),
+  };
 }

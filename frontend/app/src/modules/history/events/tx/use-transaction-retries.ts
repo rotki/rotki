@@ -14,12 +14,15 @@ export interface TransactionRetry {
   readonly attempt: number;
   readonly due: number;
   readonly settledAt: number;
+  /** A purge during the request also invalidates a failure reported later. */
+  readonly startedAt: number;
 }
 
 interface TransactionRetries {
   pending: ReadonlyMap<ActivityId, TransactionRetry>;
   cancel: (id: ActivityId) => void;
   schedule: (accounts: ChainAddress[], attempt: number) => void;
+  retryNow: (id: ActivityId) => boolean;
   clear: () => void;
 }
 
@@ -40,15 +43,32 @@ export const useTransactionRetries = createSharedComposable((): TransactionRetri
       const activity = byId.get(id);
       if (activity?.status === ActivityStatus.FAILED && activity.settledAt !== undefined
         && (activity.failureCause === FailureCause.NETWORK || activity.failureCause === FailureCause.RATE_LIMITED)) {
-        pending.set(id, { account, attempt, due, settledAt: activity.settledAt });
+        pending.set(id, {
+          account,
+          attempt,
+          due,
+          settledAt: activity.settledAt,
+          startedAt: activity.startedAt ?? activity.settledAt,
+        });
       }
     }
+  }
+
+  /** Bring the deadline forward so the dock and timer share batching, eligibility and decoding. */
+  function retryNow(id: ActivityId): boolean {
+    const retry = pending.get(id);
+    if (!retry)
+      return false;
+
+    pending.set(id, { ...retry, due: Date.now() });
+    return true;
   }
 
   return {
     cancel: id => pending.delete(id),
     clear: () => pending.clear(),
     pending,
+    retryNow,
     schedule,
   };
 });
