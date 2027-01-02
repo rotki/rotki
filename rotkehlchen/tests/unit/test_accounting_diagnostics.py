@@ -57,7 +57,7 @@ from rotkehlchen.history.data_issues.transaction_diagnostics import (
 )
 from rotkehlchen.history.data_issues.types import UnmatchedExchangeTransferIssuePayload
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
-from rotkehlchen.history.events.structures.base import HistoryEvent
+from rotkehlchen.history.events.structures.base import HistoryBaseEntryType, HistoryEvent
 from rotkehlchen.history.events.structures.eth2 import EthBlockEvent, EthWithdrawalEvent
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
@@ -1759,3 +1759,28 @@ def test_staking_reward_evidence(database: DBHandler) -> None:
         {'block_number': 12, 'fee_recipient': None, 'event_identifiers': [],
          'status': 'unverified'},
     ]
+
+
+def test_staking_mev_after_block_reset(database: DBHandler) -> None:
+    """Resetting proposals leaves the actual payment in its original block group."""
+    _, payment = _add(database, [
+        EthBlockEvent(
+            validator_index=7, timestamp=TimestampMS(120000), amount=FVal(1),
+            fee_recipient=TEST_ADDR2, fee_recipient_tracked=True, block_number=10,
+            is_mev_reward=False,
+        ),
+        _event(
+            120000, HistoryEventType.STAKING, '2', event_subtype=HistoryEventSubType.MEV_REWARD,
+            sequence_index=2, group_identifier=EthBlockEvent.form_group_identifier(10),
+        ),
+    ])
+    DBHistoryEvents(database).reset_eth_staking_data(HistoryBaseEntryType.ETH_BLOCK_EVENT)
+    node = MagicMock()
+    node.get_block_by_number.return_value = {
+        'number': 10, 'timestamp': 120, 'withdrawals': [], 'miner': TEST_ADDR2,
+        'hash': '0x' + 'ab' * 32,
+    }
+    assert reconcile_eth_staking(database, node, TEST_ADDR1, 10, 10)['reward_checks'] == [{
+        'block_number': 10, 'fee_recipient': False, 'event_identifiers': [payment],
+        'status': 'unverified',
+    }]
