@@ -17432,6 +17432,7 @@ link two legs of a bridge transfer or restore missing Ethereum withdrawals.
     For ``sync_missing_withdrawals``, the preview reads one execution block. All withdrawals
     for the recipient (at most 16) must be absent that UTC day and belong to fully owned,
     tracked validators with matching recipients and no known exit at the block timestamp.
+    ETH must not be ignored, since ignored assets are excluded from historical balances.
     Refresh validator data and check other dates for incorrect timestamps before approving.
     Apply reads the block again, rechecks eligibility and inserts the batch atomically.
     It does not update validator records, replace events or advance sync cursors.

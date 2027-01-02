@@ -29,6 +29,8 @@ from enum import StrEnum
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Final, cast
 
+from sqlcipher3 import dbapi2 as sqlcipher
+
 from rotkehlchen.concurrency import TaskCancelledError, checkpoint
 from rotkehlchen.constants import ZERO
 from rotkehlchen.db.constants import HistoryEventLinkType, HistoryMappingState
@@ -52,12 +54,12 @@ from rotkehlchen.history.data_issues.remediation.withdrawals import (
     check_withdrawals,
     withdrawal_details,
     withdrawal_events,
+    withdrawals_match,
 )
 from rotkehlchen.history.data_issues.transaction_diagnostics import (
     get_bridge_match_scope,
     is_bridge_match_anchor,
 )
-from rotkehlchen.history.events.structures.eth2 import EthWithdrawalEvent
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import EventDirection
 from rotkehlchen.locations.chains import EVM_LOCATIONS, location_to_chain_id
@@ -86,6 +88,7 @@ if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.fval import FVal
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
+    from rotkehlchen.history.events.structures.eth2 import EthWithdrawalEvent
     from rotkehlchen.types import ChecksumEvmAddress
 
 logger = logging.getLogger(__name__)
@@ -807,6 +810,8 @@ def apply_plan(
             _apply_redecode(database, chains_aggregator, plan, outcomes)
         elif plan['kind'] == PlanKind.SYNC_MISSING_WITHDRAWALS:
             outcomes.append(_apply_withdrawals(database, plan, withdrawals))
+            if _applied(outcomes) and (eth2 := chains_aggregator.get_module('eth2')) is not None:
+                eth2.performance_cache.clear()
         else:
             _apply_bridge_link(database, plan, outcomes)
         if (from_ts := _earliest_applied_ts(outcomes)) is not None:
@@ -927,7 +932,7 @@ def _apply_withdrawals(
     try:
         with database.user_write() as cursor:
             item = plan['plan']['items'][0]
-            check_withdrawals(database, cursor, item['address'], events)
+            accumulating = check_withdrawals(database, cursor, item['address'], events)
             if plan['expires_at_ts_s'] < ts_now() or _withdrawal_item(
                 item['address'], item['block_number'], events,
             ) != item:
@@ -936,7 +941,17 @@ def _apply_withdrawals(
                 if (identifier := events_db.add_history_event(cursor, event)) is None:
                     raise InputError('A withdrawal already exists')
                 identifiers.append(identifier)
-    except (InputError, DeserializationError):
+            if not withdrawals_match(cursor, identifiers, item['withdrawals']):
+                raise InputError('Incomplete withdrawal batch')
+            if accumulating:
+                # The weekly PnL reader resumes after the newest cached week across all
+                # selected validators. A later row for any one of them can skip the repair.
+                cursor.execute(
+                    'DELETE FROM eth_validators_data_cache WHERE timestamp>=?',
+                    (events[0].timestamp,),
+                )
+    except (InputError, DeserializationError, sqlcipher.DatabaseError) as e:  # pylint: disable=no-member
+        log.error('Could not insert withdrawals', plan_id=plan['plan_id'], error=str(e))
         return {'outcome': 'failed', 'reason': 'Could not add all withdrawals safely'}
 
     return {
@@ -986,7 +1001,16 @@ def verify_plan(database: DBHandler, plan_id: str) -> dict[str, Any]:
     is ``not_reevaluated``, whatever the issues say. May raise NotFoundError.
     """
     plan = get_plan(database, plan_id)
-    with database.conn.read_ctx() as cursor:
+    if plan['state'] not in (PlanState.APPLIED, PlanState.PARTIALLY_APPLIED):
+        return plan | {'verification': {'verdict': 'not_applied'}}
+
+    with database.conn.read_snapshot_ctx() as cursor:
+        matches = None
+        if plan['kind'] == PlanKind.SYNC_MISSING_WITHDRAWALS:
+            matches = withdrawals_match(
+                cursor, plan['result']['items'][0]['event_identifiers'],
+                plan['plan']['items'][0]['withdrawals'],
+            )
         stops = get_bucket_stops(cursor)
         processing_state = get_processing_state(cursor=cursor, database=database)
         issue_states: dict[int, str] = {}
@@ -1007,9 +1031,6 @@ def verify_plan(database: DBHandler, plan_id: str) -> dict[str, Any]:
         ) if row[0] not in ids and make_bucket_key(*row[1:5]) in {
             _bucket_key(bucket) for bucket in plan['plan']['affected_buckets']
         }}
-
-    if plan['state'] not in (PlanState.APPLIED, PlanState.PARTIALLY_APPLIED):
-        return plan | {'verification': {'verdict': 'not_applied'}}
 
     baseline_stops = {
         _bucket_key(entry['bucket']): entry for entry in plan['plan']['baseline']['stops']
@@ -1083,13 +1104,8 @@ def verify_plan(database: DBHandler, plan_id: str) -> dict[str, Any]:
         'interpretation': 'The verdict comes from the bucket processing stops, not from issue '
                           'states: a dismissed or resolved issue does not mean repaired data',
     }
-    if plan['kind'] == PlanKind.SYNC_MISSING_WITHDRAWALS:
-        identifiers = plan['result']['items'][0]['event_identifiers']
-        saved = _load_events(database, identifiers)
-        verification['withdrawals_match'] = matches = [
-            withdrawal_details(event) for identifier in identifiers
-            if isinstance(event := saved.get(identifier), EthWithdrawalEvent)
-        ] == plan['plan']['items'][0]['withdrawals']
+    if matches is not None:
+        verification['withdrawals_match'] = matches
         if not matches:
             verification['verdict'] = verdict = 'not_repaired'
     if verdict != next((  # a caller polling for re-evaluation doesn't repeat the entry

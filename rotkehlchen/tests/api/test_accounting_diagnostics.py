@@ -4,7 +4,11 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import requests
 
-from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorDetails, ValidatorType
+from rotkehlchen.chain.ethereum.modules.eth2.structures import (
+    PerformanceStatusFilter,
+    ValidatorDetails,
+    ValidatorType,
+)
 from rotkehlchen.constants.assets import A_ETH
 from rotkehlchen.db.eth2 import DBEth2
 from rotkehlchen.db.history_events import DBHistoryEvents
@@ -57,6 +61,7 @@ def test_accounting_health_processing_task(
 
 @pytest.mark.parametrize('ethereum_accounts', [[TEST_ADDR1]])
 @pytest.mark.parametrize('ethereum_manager_connect_at_start', [()])
+@pytest.mark.parametrize('ethereum_modules', [['eth2']])
 def test_withdrawal_plan(
         rotkehlchen_api_server: APIServer,
         monkeypatch: pytest.MonkeyPatch,
@@ -86,7 +91,9 @@ def test_withdrawal_plan(
         DBEth2(database).add_or_update_validators(cursor, [ValidatorDetails(
             validator_index=index,
             public_key=Eth2PubKey('0x' + f'{index:096x}'),
-            validator_type=ValidatorType.DISTRIBUTING,
+            validator_type=(
+                ValidatorType.ACCUMULATING if index == 1 else ValidatorType.DISTRIBUTING
+            ),
             withdrawal_address=TEST_ADDR1,
             activation_timestamp=Timestamp(1),
             ownership_proportion=FVal('0.5' if index == 3 else '1'),
@@ -119,6 +126,18 @@ def test_withdrawal_plan(
             return cursor.execute('SELECT COUNT(*) FROM eth_staking_events_info').fetchone()[0]
 
     approval = {'approval_method': 'mcp_elicitation', 'approved_at': ts_now()}
+    _, apply_url = preview()
+    with database.user_write() as cursor:
+        database.add_to_ignored_assets(cursor, A_ETH)
+    for url, body in ((plans_url, payload), (apply_url, approval)):
+        assert_error_response(
+            requests.post(url, json=body),
+            contained_in_msg='Ignored ETH',
+            status_code=HTTPStatus.CONFLICT,
+            result_exists=True,
+        )
+    with database.user_write() as cursor:
+        database.remove_from_ignored_assets(cursor, A_ETH)
     _, apply_url = preview()
     assert requests.post(apply_url, json={}).status_code == HTTPStatus.BAD_REQUEST
     with monkeypatch.context() as patch:
@@ -166,8 +185,33 @@ def test_withdrawal_plan(
         assert result['state'] == 'failed'
         assert count() == 0
 
+    for failure in ("ABORT, 'staking write failed'", 'IGNORE'):
+        _, apply_url = preview()
+        with database.user_write() as cursor:
+            cursor.execute(
+                'CREATE TRIGGER fail_second BEFORE INSERT ON eth_staking_events_info '
+                f'WHEN NEW.validator_index=2 BEGIN SELECT RAISE({failure}); END',
+            )
+        result = assert_proper_sync_response_with_result(requests.post(apply_url, json=approval))
+        assert result['state'] == 'failed'
+        assert count() == 0
+        with database.user_write() as cursor:
+            cursor.execute('DROP TRIGGER fail_second')
+            assert cursor.execute('SELECT COUNT(*) FROM history_events').fetchone()[0] == 0
+
     plan_id, apply_url = preview()
     _, competing_url = preview()
+    eth2 = rotki.chains_aggregator.get_module('eth2')
+    assert eth2 is not None
+    eth2.performance_cache.add(
+        (Timestamp(0), Timestamp(700000)), ((None, None, PerformanceStatusFilter.ALL), {}),
+    )
+    with database.user_write() as cursor:
+        cursor.execute(
+            'INSERT INTO eth_validators_data_cache '
+            '(validator_index, timestamp, balance, withdrawals_pnl, exit_pnl) '
+            "VALUES (1, 604799999, '32', '0', '0')",
+        )
     result = assert_proper_sync_response_with_result(requests.post(apply_url, json=approval))
     assert result['state'] == 'applied'
     assert result['verification']['withdrawals_match'] is True
@@ -177,13 +221,27 @@ def test_withdrawal_plan(
     assert requests.post(plans_url, json=payload).status_code == HTTPStatus.CONFLICT
     assert count() == 2
 
+    assert not eth2.performance_cache.snapshot_keys()
+    _, pnl, _ = DBEth2(database).process_validators_balances_and_pnl(
+        from_ts=Timestamp(0), to_ts=Timestamp(700000), validator_indices={1},
+    )
+    assert pnl[1] == 1
     identifiers = result['result']['items'][0]['event_identifiers']
-    assert DBHistoryEvents(database).delete_history_events_by_identifier(identifiers[:1]) is None
-    verification = assert_proper_sync_response_with_result(requests.get(api_url_for(
+    verification_url = api_url_for(
         rotkehlchen_api_server, 'remediationplanverificationresource', plan_id=plan_id,
-    )))['verification']
-    assert verification['withdrawals_match'] is False
-    assert verification['verdict'] == 'not_repaired'
+    )
+    with database.user_write() as cursor:
+        cursor.execute(
+            "UPDATE history_events SET group_identifier='custom' WHERE identifier=?",
+            (identifiers[0],),
+        )
+    verification = assert_proper_sync_response_with_result(requests.get(verification_url))
+    assert verification['verification']['withdrawals_match'] is False
+    assert verification['verification']['verdict'] == 'not_repaired'
+    assert DBHistoryEvents(database).delete_history_events_by_identifier(identifiers[:1]) is None
+    verification = assert_proper_sync_response_with_result(requests.get(verification_url))
+    assert verification['verification']['withdrawals_match'] is False
+    assert verification['verification']['verdict'] == 'not_repaired'
 
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])
