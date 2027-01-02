@@ -260,6 +260,7 @@ describe('useRefreshTransactions', () => {
         expect.arrayContaining([...mockEvmAccounts, ...mockBitcoinAccounts]),
         HISTORY_SYNC_ID,
         ANY_DECODE_DEPS,
+        undefined,
       );
     });
 
@@ -300,7 +301,7 @@ describe('useRefreshTransactions', () => {
         userInitiated: true, // Ensure it bypasses any "already refreshed" logic
       });
 
-      expect(mockTransactionSync.syncTransactionsByChains).toHaveBeenCalledWith(specificAccounts, HISTORY_SYNC_ID, ANY_DECODE_DEPS);
+      expect(mockTransactionSync.syncTransactionsByChains).toHaveBeenCalledWith(specificAccounts, HISTORY_SYNC_ID, ANY_DECODE_DEPS, undefined);
     });
 
     it('should not query exchanges when only accounts are specified', async () => {
@@ -430,7 +431,7 @@ describe('useRefreshTransactions', () => {
 
       // Twice: the first refresh over every account, then the drain over the late arrival alone.
       expect(mockTransactionSync.syncTransactionsByChains).toHaveBeenCalledTimes(2);
-      expect(mockTransactionSync.syncTransactionsByChains).toHaveBeenLastCalledWith([addedMidRefresh], HISTORY_SYNC_ID, ANY_DECODE_DEPS);
+      expect(mockTransactionSync.syncTransactionsByChains).toHaveBeenLastCalledWith([addedMidRefresh], HISTORY_SYNC_ID, ANY_DECODE_DEPS, undefined);
 
       vi.useRealTimers();
     });
@@ -623,6 +624,7 @@ describe('useRefreshTransactions', () => {
         expect.arrayContaining(mockEvmAccounts),
         HISTORY_SYNC_ID,
         ANY_DECODE_DEPS,
+        undefined,
       );
       expect(historySyncStatus().everCompleted).toBe(true);
     });
@@ -661,6 +663,7 @@ describe('useRefreshTransactions', () => {
         ]),
         HISTORY_SYNC_ID,
         ANY_DECODE_DEPS,
+        undefined,
       );
     });
 
@@ -675,6 +678,7 @@ describe('useRefreshTransactions', () => {
         ]),
         HISTORY_SYNC_ID,
         ANY_DECODE_DEPS,
+        undefined,
       );
     });
 
@@ -933,6 +937,7 @@ describe('useRefreshTransactions', () => {
         expect.arrayContaining(mockEvmAccounts),
         HISTORY_SYNC_ID,
         ANY_DECODE_DEPS,
+        undefined,
       );
     });
   });
@@ -953,7 +958,7 @@ describe('useRefreshTransactions', () => {
       await vi.waitFor(() => expect(mockTransactionSync.syncTransactionsByChains).toHaveBeenCalled());
 
       expect(mockUndecodedTransactionsStatus.fetchUndecodedTransactionsBreakdown).toHaveBeenCalledWith(HISTORY_SYNC_ID);
-      expect(mockTransactionSync.syncTransactionsByChains).toHaveBeenCalledWith(expect.anything(), HISTORY_SYNC_ID, [UNDECODED_BREAKDOWN_ID]);
+      expect(mockTransactionSync.syncTransactionsByChains).toHaveBeenCalledWith(expect.anything(), HISTORY_SYNC_ID, [UNDECODED_BREAKDOWN_ID], undefined);
       finishCount();
       await refreshing;
     });
@@ -963,7 +968,7 @@ describe('useRefreshTransactions', () => {
 
       await refreshTransactions({ payload: { accounts: mockBitcoinAccounts } });
 
-      expect(mockTransactionSync.syncTransactionsByChains).toHaveBeenCalledWith(mockBitcoinAccounts, HISTORY_SYNC_ID, []);
+      expect(mockTransactionSync.syncTransactionsByChains).toHaveBeenCalledWith(mockBitcoinAccounts, HISTORY_SYNC_ID, [], undefined);
     });
 
     it('should queue fetchUndecodedTransactionsBreakdown after operations complete', async () => {

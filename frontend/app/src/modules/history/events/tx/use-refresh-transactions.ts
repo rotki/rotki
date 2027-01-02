@@ -19,9 +19,17 @@ import { useDecodingStatusStore } from '@/modules/history/use-decoding-status-st
 import { useSchedulerState } from '@/modules/session/use-scheduler-state';
 import { type ActivityId, useNativeTask } from '@/modules/task-center/use-native-task';
 
+interface RetryBatch {
+  accounts: RefreshTargets['accounts'];
+  attempt: number;
+  canSync: (id: ActivityId) => boolean;
+}
+
+type RefreshPlan = RefreshTargets & { retry?: RetryBatch };
+
 interface UseRefreshTransactionsReturn {
   refreshTransactions: (params?: RefreshTransactionsParams) => Promise<void>;
-  retryTransactions: (accounts: RefreshTargets['accounts'], attempt: number) => Promise<void>;
+  retryTransactions: (retry: RetryBatch) => Promise<void>;
 }
 
 /**
@@ -100,7 +108,7 @@ export function useRefreshTransactions(): UseRefreshTransactionsReturn {
    * carries the umbrella's verdict.
    */
   function planOperations(
-    targets: RefreshTargets,
+    targets: RefreshPlan,
     children: ReturnType<typeof historySyncFlow.children>,
     umbrella: ActivityId,
     decodeAfter: readonly ActivityId[],
@@ -110,7 +118,7 @@ export function useRefreshTransactions(): UseRefreshTransactionsReturn {
 
     return [
       ...(targets.accounts.length > 0
-        ? [{ accounts: true, work: syncTransactionsByChains(targets.accounts, umbrella, decodeAfter) }]
+        ? [{ accounts: true, work: syncTransactionsByChains(targets.accounts, umbrella, decodeAfter, targets.retry?.canSync) }]
         : []),
       ...(exchanges.length > 0 ? [{ accounts: false, work: queryAllExchangeEvents(exchanges, umbrella) }] : []),
       ...(banks.length > 0 ? [{ accounts: false, work: queryAllBankEvents(banks, umbrella) }] : []),
@@ -143,7 +151,7 @@ export function useRefreshTransactions(): UseRefreshTransactionsReturn {
    * re-syncs history forever. The entry answers one question, "has the account history loaded".
    */
   async function executeOperations(
-    targets: RefreshTargets,
+    targets: RefreshPlan,
     disableEvmEvents: boolean,
     queries: OnlineHistoryEventsQueryType[] | undefined,
     umbrella: ActivityId,
@@ -268,31 +276,35 @@ export function useRefreshTransactions(): UseRefreshTransactionsReturn {
       drainPending(params);
   }
 
-  /** Recovery has an exact scope, independent of freshness and accounts added since the failure. */
-  async function retryTransactions(accounts: RefreshTargets['accounts'], attempt: number): Promise<void> {
+  /**
+   * A recovery shares the refresh lock but runs as a container. Its success cannot restore
+   * global freshness after a purge of history outside the retry batch.
+   */
+  async function retryTransactions(retry: RetryBatch): Promise<void> {
     await submitRefresh({
-      accounts,
+      accounts: retry.accounts,
       banks: [],
-      decodableAccounts: accounts,
+      decodableAccounts: retry.accounts,
       exchanges: [],
       fullRefresh: false,
       queryBanks: false,
       queryExchanges: false,
+      retry,
       shouldShowSyncProgress: false,
       usedBanks: [],
       usedExchanges: [],
-    }, RefreshWave.CONTINUATION, {}, attempt);
+    }, RefreshWave.CONTINUATION, {});
   }
 
   async function submitRefresh(
-    targets: RefreshTargets,
+    targets: RefreshPlan,
     wave: RefreshWave,
     { userInitiated = false, disableEvmEvents = false, payload }: RefreshTransactionsParams,
-    attempt = 0,
   ): Promise<void> {
     const umbrellaId = historySyncActivity.id();
 
     await submitTask({
+      container: !!targets.retry,
       id: umbrellaId,
       kind: historySyncActivity.kind,
       lane: HISTORY_SYNC_LANE,
@@ -305,7 +317,7 @@ export function useRefreshTransactions(): UseRefreshTransactionsReturn {
         try {
           const outcome = await executeOperations(targets, disableEvmEvents, payload?.queries, umbrellaId);
           if (!cancelled())
-            schedule(targets.accounts, attempt + 1);
+            schedule(targets.accounts, (targets.retry?.attempt ?? 0) + 1);
           return outcome;
         }
         catch (error) {

@@ -11,6 +11,7 @@ import { type ChainAddress, TransactionChainType } from '@/modules/history/event
 import { Purgeable } from '@/modules/session/purge';
 import { purgeActivity } from '@/modules/session/session.activity';
 import { ActivityStatus } from '@/modules/task-center/core/types';
+import { useTaskController } from '@/modules/task-center/use-task-controller';
 import { useTaskOrchestrator } from '@/modules/task-center/use-task-orchestrator';
 import { accountSyncActivity, historySyncActivity } from './sync.activity';
 import { useRefreshTransactions } from './use-refresh-transactions';
@@ -66,15 +67,37 @@ const opId = accountSyncActivity.id(op);
 
 type RetryContext = ReturnType<typeof useRefreshTransactions> & ReturnType<typeof useTransactionRetries> & {
   orchestrator: ReturnType<typeof useTaskOrchestrator>;
+  scheduler: ReturnType<typeof useTransactionRetryScheduler>;
+  rerun: ReturnType<typeof useTaskController>['rerun'];
 };
+
+function holdRequest(): { promise: Promise<{ taskId: number }>; release: () => void } {
+  let release!: () => void;
+  const promise = new Promise<{ taskId: number }>((resolve) => {
+    release = (): void => resolve({ taskId: 3 });
+  });
+  return { promise, release };
+}
+
+function purge(orchestrator: RetryContext['orchestrator'], value: string): void {
+  orchestrator.submit({
+    id: purgeActivity.id({ purgeable: Purgeable.TRANSACTIONS, value }),
+    kind: purgeActivity.kind,
+    run: async () => ok(undefined),
+    title: 'Purge transactions',
+  });
+}
 
 function setup(): ReturnType<typeof withSetup<RetryContext>> {
   return withSetup(() => {
-    useTransactionRetryScheduler();
+    const scheduler = useTransactionRetryScheduler();
+    scheduler.start();
     return {
       ...useRefreshTransactions(),
       ...useTransactionRetries(),
       orchestrator: useTaskOrchestrator(),
+      rerun: useTaskController().rerun,
+      scheduler,
     };
   });
 }
@@ -202,12 +225,7 @@ describe('transaction sync retries', () => {
     await refreshTransactions({ payload: { accounts: get(accounts) } });
     await vi.advanceTimersByTimeAsync(1);
     expect(pending.size).toBe(2);
-    orchestrator.submit({
-      id: purgeActivity.id({ purgeable: Purgeable.TRANSACTIONS, value: eth.chain }),
-      kind: purgeActivity.kind,
-      run: async () => ok(undefined),
-      title: 'Purge transactions',
-    });
+    purge(orchestrator, eth.chain);
     failures.clear();
     vi.clearAllMocks();
     await vi.advanceTimersByTimeAsync(11 * 60_000);
@@ -215,6 +233,121 @@ describe('transaction sync retries', () => {
       accounts: [{ address: op.address, blockchain: op.chain }],
     }));
     expect(pending.size).toBe(0);
+  });
+
+  it('should pause retries with monitoring and resume overdue work on restart', async () => {
+    const { result: { pending, refreshTransactions, scheduler } } = setup();
+    await refreshTransactions({ payload: { accounts: get(accounts) } });
+    await vi.advanceTimersByTimeAsync(1);
+    scheduler.stop();
+    failures.clear();
+    await vi.advanceTimersByTimeAsync(11 * 60_000);
+    expect(fetchTransactionsTask).toHaveBeenCalledTimes(2);
+    expect(pending.size).toBe(2);
+
+    scheduler.start();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetchTransactionsTask).toHaveBeenCalledTimes(4);
+    expect(pending.size).toBe(0);
+  });
+
+  it('should defer a sibling retry until a manual account rerun settles', async () => {
+    const other = { address: '0x8626f6940E2eb28930eFb4CeF49B2d1F2C9C1199', chain: 'eth' };
+    failures.set(accountSyncActivity.id(other), FailureCause.NETWORK);
+    set(accounts, [eth, other]);
+    const { result: { orchestrator, refreshTransactions } } = setup();
+    await refreshTransactions({ payload: { accounts: get(accounts) } });
+    await vi.advanceTimersByTimeAsync(599_999);
+
+    const gate = holdRequest();
+    fetchTransactionsTask.mockReturnValueOnce(gate.promise);
+    expect(orchestrator.rerun(ethId).ok).toBe(true);
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(orchestrator.snapshot().find(item => item.id === ethId)?.status).toBe(ActivityStatus.RUNNING);
+    expect(fetchTransactionsTask).toHaveBeenCalledTimes(3);
+
+    gate.release();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(fetchTransactionsTask).toHaveBeenCalledTimes(4);
+    expect(orchestrator.snapshot().find(item => item.id === ethId)?.status).toBe(ActivityStatus.COMPLETE);
+  });
+
+  it('should preserve the next full load after a purge when another chain recovers', async () => {
+    failures.delete(ethId);
+    const { result: { orchestrator, refreshTransactions } } = setup();
+    await refreshTransactions({ payload: { accounts: get(accounts) } });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(orchestrator.statusOf(historySyncActivity.kind).everCompleted).toBe(true);
+    purge(orchestrator, eth.chain);
+    failures.clear();
+    await vi.advanceTimersByTimeAsync(11 * 60_000);
+    expect(fetchTransactionsTask).toHaveBeenCalledTimes(3);
+    vi.clearAllMocks();
+    await refreshTransactions();
+    expect(fetchTransactionsTask).toHaveBeenCalledWith(expect.objectContaining({
+      accounts: [{ address: eth.address, blockchain: eth.chain }],
+    }));
+  });
+
+  it('should skip a chain purged while queued behind two other chains', async () => {
+    const base = { ...eth, chain: 'base' };
+    const baseId = accountSyncActivity.id(base);
+    failures.set(baseId, FailureCause.NETWORK);
+    set(accounts, [eth, op, base]);
+    const { result: { orchestrator, refreshTransactions } } = setup();
+    await refreshTransactions({ payload: { accounts: get(accounts) } });
+    failures.clear();
+    vi.clearAllMocks();
+    const gate = holdRequest();
+    fetchTransactionsTask.mockReturnValue(gate.promise);
+    await vi.advanceTimersByTimeAsync(11 * 60_000);
+    expect(fetchTransactionsTask).toHaveBeenCalledTimes(2);
+    expect(orchestrator.snapshot().find(item => item.id === baseId)?.status).toBe(ActivityStatus.PENDING);
+    purge(orchestrator, base.chain);
+    await vi.advanceTimersByTimeAsync(1);
+    gate.release();
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    expect(fetchTransactionsTask).toHaveBeenCalledTimes(2);
+    expect(decodeTransactions).toHaveBeenCalledTimes(2);
+    expect(orchestrator.snapshot().find(item => item.id === baseId)?.status).toBe(ActivityStatus.CANCELLED);
+  });
+
+  it('should not reschedule an in-flight retry that failed after its chain was purged', async () => {
+    set(accounts, [eth]);
+    const { result: { orchestrator, pending, refreshTransactions } } = setup();
+    await refreshTransactions({ payload: { accounts: [eth] } });
+    const gate = holdRequest();
+    fetchTransactionsTask.mockImplementationOnce(async () => {
+      await gate.promise;
+      throw new IncompleteQueryError('Sync incomplete', { failureCause: FailureCause.NETWORK, status: 503 });
+    });
+    await vi.advanceTimersByTimeAsync(11 * 60_000);
+    expect(fetchTransactionsTask).toHaveBeenCalledTimes(2);
+    purge(orchestrator, eth.chain);
+    await vi.advanceTimersByTimeAsync(10);
+    gate.release();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(pending.size).toBe(0);
+    await vi.advanceTimersByTimeAsync(31 * 60_000);
+    expect(fetchTransactionsTask).toHaveBeenCalledTimes(2);
+  });
+
+  it('should retry immediately through the dock with a fresh end and a single decode', async () => {
+    const { result: { orchestrator, refreshTransactions, rerun, pending } } = setup();
+    await refreshTransactions({ payload: { accounts: get(accounts) } });
+    const end = fetchTransactionsTask.mock.calls[0][0].toTimestamp;
+    assert(end);
+    await vi.advanceTimersByTimeAsync(60_000);
+    const failed = orchestrator.snapshot().find(item => item.id === ethId);
+    assert(failed);
+    failures.clear();
+    vi.clearAllMocks();
+    expect(rerun(failed).ok).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetchTransactionsTask).toHaveBeenCalledOnce();
+    expect(fetchTransactionsTask.mock.calls[0][0].toTimestamp).toBeGreaterThan(end);
+    expect(decodeTransactions).toHaveBeenCalledExactlyOnceWith('eth', false);
+    expect([...pending.keys()]).toEqual([opId]);
   });
 
   it('should retire a manual rerun and an explicitly cancelled retry', async () => {

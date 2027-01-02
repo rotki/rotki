@@ -35,13 +35,13 @@ export function useSessionMonitor(): SessionMonitor {
   const balanceScheduler = useBalanceRefreshScheduler();
   const evmStatusScheduler = useEvmStatusScheduler();
   const passwordCheckScheduler = usePasswordCheckScheduler();
+  const retryScheduler = useTransactionRetryScheduler();
 
   useMonitorWatchers();
-  useTransactionRetryScheduler();
   useBalanceInvestigationRecovery(connected);
   useTokenDetectionOrchestrator();
 
-  const schedulers = [taskScheduler, periodicScheduler, balanceScheduler, evmStatusScheduler, passwordCheckScheduler];
+  const schedulers = [taskScheduler, periodicScheduler, balanceScheduler, evmStatusScheduler, passwordCheckScheduler, retryScheduler];
 
   const connectWebSocket = async (restarting: boolean): Promise<void> => {
     try {
@@ -60,6 +60,7 @@ export function useSessionMonitor(): SessionMonitor {
     balanceScheduler.start();
     evmStatusScheduler.start();
     passwordCheckScheduler.start();
+    retryScheduler.start();
   };
 
   const stop = (): void => {
