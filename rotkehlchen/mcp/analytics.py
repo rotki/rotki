@@ -103,6 +103,7 @@ PII_COLUMN_NAMES: Final = frozenset({
     'event_identifier',
     'location_label',
     'tx_hash',
+    'validator_index',
 })
 # In ``strict`` mode, user-authored labels and names are treated as identifiers too.
 STRICT_IDENTIFIER_COLUMN_NAMES: Final = PII_COLUMN_NAMES | frozenset({'label', 'name', 'tag'})
@@ -209,6 +210,11 @@ def _hash_identifier(value: Any) -> str | None:
     return hashed
 
 
+def validator_reference(value: int | str) -> str:
+    """Share one opaque validator identity across analytics and diagnosis tools."""
+    return str(_hash_identifier(f'validator:{value}'))
+
+
 def resolve_hashed_value(hashed: str) -> str | None:
     """The identifier a hash handed out in this process stands for, None if unknown."""
     return _hashed_values.get(hashed)
@@ -218,6 +224,11 @@ def _scrub_identifiers(value: str) -> str:
     """Replace any identifier embedded in otherwise-safe text with the same hash the column
     level hashing would produce, so the text stays cross-referenceable with hashed columns.
     """
+    value = re.sub(
+        r'(?i)\b(validator )(-?\d+)\b',
+        lambda match: match[1] + validator_reference(match[2]),
+        value,
+    )
     return SENSITIVE_IDENTIFIER_RE.sub(lambda match: str(_hash_identifier(match.group())), value)
 
 
@@ -278,8 +289,8 @@ def _sanitize_row(row: dict[str, Any], privacy_mode: PrivacyMode) -> dict[str, A
 
     Fail-closed: a column is emitted verbatim only if it is explicitly allowlisted (or we
     are in ``raw`` mode). Every other string is hashed rather than passed through, so a
-    field we have never seen before defaults to hidden. Numbers/bools are the analytic
-    payload and are kept (they carry no identifier on their own).
+    field we have never seen before defaults to hidden. Numeric identifiers such as validator
+    indices need explicit classification because numbers otherwise pass through.
     """
     if privacy_mode == 'raw':
         return row
@@ -289,12 +300,15 @@ def _sanitize_row(row: dict[str, Any], privacy_mode: PrivacyMode) -> dict[str, A
     )
     sanitized: dict[str, Any] = {}
     for column, value in row.items():
-        if (
-            privacy_mode == 'strict' and
-            _base_column_name(column.removesuffix('_float')) in STRICT_CHAIN_FIELDS
-        ):
+        base = _base_column_name(column.removesuffix('_float'))
+        if privacy_mode == 'strict' and base in STRICT_CHAIN_FIELDS:
             continue
-        base = _base_column_name(column)
+        if base == 'validator_index':
+            if not column.endswith('_float'):
+                sanitized[f'{column}_hash'] = None if value is None else validator_reference(value)
+            continue
+        if column.endswith('_float'):
+            base = _base_column_name(column)
         if base in TEXT_COLUMN_NAMES:
             has_value = value not in (None, '')
             sanitized[f'has_{column}'] = has_value

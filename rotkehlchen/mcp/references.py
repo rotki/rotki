@@ -32,6 +32,7 @@ from rotkehlchen.mcp.analytics import (
     _scrub_identifiers,
     on_session_change,
     resolve_hashed_value,
+    validator_reference,
 )
 from rotkehlchen.mcp.constants import STRICT_CHAIN_FIELDS
 
@@ -193,8 +194,12 @@ def sanitize(
     ``issue_ui_route`` that opens it in rotki, in every privacy mode. In raw mode everything
     naming a transaction also gets the ``ui_route`` that opens it in rotki.
     """
-    if key == 'validator_index' and privacy_mode != 'raw' and isinstance(value, int):
-        return _registry.reference(f'validator:{value}')
+    if (
+        privacy_mode != 'raw' and key is not None and
+        (key == 'validator_index' or key.endswith('_validator_index')) and
+        isinstance(value, int | str)
+    ):
+        return validator_reference(value)
     if isinstance(value, dict):
         location = value.get('location', location)
         is_ignore_action = value.get('action') in ('ignore_action', 'ignore_group')
