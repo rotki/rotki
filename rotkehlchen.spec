@@ -130,6 +130,7 @@ a = Entrypoint(
     hiddenimports=hiddenimports,
     datas=[
         *((str(path), 'rotkehlchen/data') for path in Path('rotkehlchen/data').glob('balancer-*.bin')),
+        ('rotkehlchen/data/circles-wrappers.bin', 'rotkehlchen/data'),
         ('rotkehlchen/data/eth_abi.json', 'rotkehlchen/data'),
         ('rotkehlchen/data/eth_contracts.json', 'rotkehlchen/data'),
         ('rotkehlchen/data/locations.json', 'rotkehlchen/data'),
