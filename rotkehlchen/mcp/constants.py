@@ -54,7 +54,10 @@ comparison can share the decoder's mistake. Treat local explanations as hypothes
 - Invalid amounts, incomplete swaps or rebasing: inspect all transaction legs and applicable rules.
   Do not assume a receipt discrepancy is a decoding error.
 
-Investigate without changes unless the user requests repair. For re-decoding or bridge linking,
-use preview_remediation, show the diff and risks, and require the user's approval through
-apply_remediation. Preserve customizations. Check verify_remediation before claiming success.
+Investigate without changes unless the user requests repair. For missing staking withdrawals,
+use reconcile_eth_staking first. Confirm validator exit data is current and check other days
+for misdated withdrawals. Only missing non-exit withdrawals can be added.
+For every repair, use preview_remediation, show the diff and risks, and require the user's
+approval through apply_remediation. Preserve customizations. Check verify_remediation before
+claiming success.
 Dismissing an issue does not fix the underlying history."""

@@ -385,6 +385,7 @@ async def verify_remediation(plan_id: str) -> dict[str, Any]:
     ``not_reevaluated`` (no processing pass has covered the change yet: call again later) or
     ``not_applied``. It is read from the buckets' processing stops, never from issue states
     or job completion: a resolved or dismissed issue does not mean repaired data.
+    For withdrawals, a missing or changed event also yields ``not_repaired``.
     """
     return await asyncio.to_thread(accounting.verify_remediation_plan, plan_id=plan_id)
 

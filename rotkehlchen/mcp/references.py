@@ -255,6 +255,6 @@ def sanitize(
         return value
     if key in ACCOUNT_KEYS:
         return _sanitize_account(value, privacy_mode)
-    if key in TRANSACTION_KEYS:
+    if key in TRANSACTION_KEYS or key in ('saved_digest', 'decoded_digest', 'evidence_revision'):
         return _registry.reference(value)
     return _scrub_identifiers(value)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 import threading
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from rotkehlchen.locations.chains import EVM_CHAIN_ID_TO_LOCATION
@@ -631,9 +632,11 @@ def describe_plan_for_approval(plan: dict[str, Any]) -> str:
             ))
         elif plan['kind'] == 'sync_missing_withdrawals':
             count = len(item['withdrawals'])
+            amounts = ', '.join(f'{row["amount"]} ETH' for row in item['withdrawals'])
+            day = datetime.fromtimestamp(item['timestamp_ms'] // 1000, tz=UTC).date()
             lines.append(
                 f'- Adds {count} Ethereum staking withdrawal{"s" if count != 1 else ""} '
-                'from one block. Confirm validator exit data is current and check for '
+                f'on {day} UTC ({amounts}). Confirm validator exit data is current and check for '
                 'withdrawals recorded on other days before approving.',
             )
         elif (diff := item.get('event_diff')) is not None:

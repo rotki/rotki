@@ -684,9 +684,13 @@ def test_withdrawal_preview_privacy(monkeypatch: pytest.MonkeyPatch) -> None:
         }
         return BackendOutcome(
             ok=True, status_code=HTTPStatus.OK, message='',
-            result={'kind': kind, 'plan': {'items': [{
+            result={'kind': kind, 'evidence_revision': 'a0' * 32, 'plan': {'items': [{
                 'status': 'ready', 'location': 'ethereum', 'block_number': 42,
-                'withdrawals': [{'validator_index': 7, 'address': TEST_ADDR1}],
+                'timestamp_ms': 1700000000000, 'saved_digest': 'b0' * 32,
+                'withdrawals': [{
+                    'validator_index': 7, 'address': TEST_ADDR1, 'amount': '0.125',
+                    'group_identifier': 'EW_7_19675',
+                }],
             }]}},
         )
 
@@ -699,8 +703,11 @@ def test_withdrawal_preview_privacy(monkeypatch: pytest.MonkeyPatch) -> None:
     item, = plan['plan']['items']
     assert item['block_ref'] == block and 'block_number' not in item
     assert item['withdrawals'][0]['validator_index'].startswith('anon_')
+    assert item['saved_digest'].startswith('anon_')
+    assert plan['evidence_revision'].startswith('anon_')
+    assert 'EW_7_19675' not in str(plan)
     prompt = accounting.describe_plan_for_approval(plan)
-    assert 'Adds 1 Ethereum staking withdrawal' in prompt
+    assert 'Adds 1 Ethereum staking withdrawal on 2023-11-14 UTC (0.125 ETH)' in prompt
     assert block not in prompt and TEST_ADDR1 not in prompt
 
 
