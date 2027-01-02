@@ -25,6 +25,7 @@ from rotkehlchen.api.result import (
 from rotkehlchen.api.v1.common_resources import BaseMethodView
 from rotkehlchen.api.v1.parser import resource_parser
 from rotkehlchen.api.v1.schemas import (
+    AccountingImpactSchema,
     AccountingRuleConflictsPagination,
     AccountingRulesQuerySchema,
     AddLiquidityPoolSchema,
@@ -4211,6 +4212,15 @@ class DataIssueExplanationResource(BaseMethodView):
     @require_loggedin_user()
     def get(self, issue_id: int) -> Response:
         return self.rest_api.explain_data_issue(issue_id=issue_id)
+
+
+class AccountingImpactResource(BaseMethodView):
+    post_schema = AccountingImpactSchema()
+
+    @require_premium_user(active_check=False)
+    @use_kwargs(post_schema, location='json')
+    def post(self, **kwargs: Any) -> Response:
+        return self.rest_api.rank_accounting_issues(**kwargs)
 
 
 class BucketTraceResource(BaseMethodView):

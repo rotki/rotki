@@ -31,6 +31,7 @@ from rotkehlchen.history.data_issues.diagnostics import (
     explain_data_issue,
     get_accounting_health,
     list_data_issues,
+    rank_accounting_issues,
     trace_bucket,
 )
 from rotkehlchen.history.data_issues.manager import DataIssuesManager
@@ -1706,3 +1707,28 @@ def test_accounting_health_reports_active_processing(database: DBHandler) -> Non
     assert during_refresh['processing']['active'] is True
     assert during_refresh['processing']['has_unprocessed_events'] is True
     assert during_refresh['processing']['last_processing_ts_s'] is not None
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ADDR1]])
+def test_accounting_impact(database: DBHandler) -> None:
+    """Apply the limit after ranking, count a same-time effect, and honor inbox state."""
+    assert rank_accounting_issues(database, limit=1)['entries'] == []
+    ids = _add(database, [
+        _event(1000, HistoryEventType.SPEND, '3'),
+        _event(1000, HistoryEventType.SPEND, '2', sequence_index=1),
+        _event(2000, HistoryEventType.RECEIVE, '7'),
+        _event(3000, HistoryEventType.SPEND, '5', location=LOCATION_OPTIMISM),
+    ])
+    process_historical_balances(database=database, msg_aggregator=database.msg_aggregator)
+    ranking = rank_accounting_issues(database, limit=1)
+    assert ranking['buckets_found'] == 2
+    first, = ranking['entries']
+    assert first['bucket'] == WALLET.serialize()
+    assert first['stop_event_identifier'] == ids[0]
+    assert first['affected_later_events'] == 2
+    assert first['affected_later_events'] == trace_bucket(database, WALLET)['summary']['skipped_after_stop']  # noqa: E501
+    assert rank_accounting_issues(database, 1, [IssueState.UNRESOLVED])['entries'] == []
+    DataIssuesManager(database).dismiss(first['issue_id'])
+    other, = rank_accounting_issues(database, limit=2)['entries']
+    assert other['stop_event_identifier'] == ids[3]
+    assert other['affected_later_events'] == 0

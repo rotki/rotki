@@ -205,6 +205,7 @@ from rotkehlchen.history.data_issues.diagnostics import (
     get_accounting_health,
     list_data_issues as list_data_issues_diagnosis,
     make_bucket,
+    rank_accounting_issues,
     trace_bucket,
 )
 from rotkehlchen.history.data_issues.manager import (
@@ -4472,6 +4473,15 @@ class RestAPI:
             return api_response(FailResult(str(e), HTTPStatus.NOT_FOUND, FailureCause.NOT_FOUND))
 
         return api_response(OkResult(result))
+
+    def rank_accounting_issues(
+            self,
+            states: list[IssueState] | None,
+            limit: int,
+    ) -> Response:
+        return api_response(OkResult(rank_accounting_issues(
+            database=self.rotkehlchen.data.db, states=states, limit=limit,
+        )))
 
     def trace_bucket(
             self,

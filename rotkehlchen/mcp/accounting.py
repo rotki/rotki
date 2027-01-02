@@ -211,6 +211,21 @@ def list_data_issues(
     return _call(run)
 
 
+def rank_accounting_issues(
+        states: list[str] | None = None,
+        limit: int = 10,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {'limit': limit}
+    if states is not None:
+        body['states'] = states
+    return _call(lambda _: query_backend(
+        endpoint='data_issues/diagnostics/impact',
+        method='POST',
+        json_data=body,
+        timeout=DIAGNOSIS_TIMEOUT_SECONDS,
+    ))
+
+
 def get_realized_pnl(
         from_timestamp: int | None = None,
         to_timestamp: int | None = None,

@@ -49,7 +49,7 @@ from rotkehlchen.history.data_issues.bucket_state import (
     make_bucket_key,
     wallet_bucket_assets,
 )
-from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
+from rotkehlchen.history.data_issues.constants import OPEN_ISSUE_STATES, IssueKind, IssueState
 from rotkehlchen.history.data_issues.cost_basis_context import (
     get_missing_cost_basis_contexts_for_issues,
 )
@@ -69,7 +69,7 @@ from rotkehlchen.tasks.historical_balances import (
     is_harvest_exit,
     staking_reward,
 )
-from rotkehlchen.types import SPAM_PROTOCOL, EventMetricKey, TimestampMS
+from rotkehlchen.types import SPAM_PROTOCOL, EventMetricKey, Timestamp, TimestampMS
 from rotkehlchen.utils.misc import ts_now
 
 if TYPE_CHECKING:
@@ -1306,3 +1306,118 @@ def explain_data_issue(database: DBHandler, issue_id: int) -> dict[str, Any]:
         [trigger['asset']] if (trigger := explanation.get('trigger_event')) is not None else []
     ))
     return explanation
+
+
+def _count_later_effects(
+        database: DBHandler,
+        cursor: DBCursor,
+        stops: dict[Bucket, BucketStop],
+) -> dict[Bucket, int]:
+    """Visit each event once, counting only effects after the exact stored trigger.
+
+    Missing or filtered triggers have unknown impact. Two buckets can count the same
+    transfer. Use the replay order for effects with the same timestamp.
+    """
+    if not stops:
+        return {}
+
+    events, pods = get_accounting_events(
+        cursor, DBHistoryEvents(database), HistoryEventFilterQuery.make(
+            from_ts=Timestamp(min(stop.event_timestamp for stop in stops.values()) // 1000),
+            exclude_ignored_assets=True,
+            order_by_rules=[
+                ('timestamp', True), ('sequence_index', True), ('history_events_identifier', True),
+            ],
+        ),
+    )
+    _order_trace_events(database, cursor, events)
+    labels = get_single_exchange_labels(cursor=cursor, database=database)
+    merge_eth = CachedSettings().get_entry('treat_eth2_as_eth') is True
+    swapped = GlobalDBHandler().get_asset_replacements()
+    counts: dict[Bucket, int] = {}
+    for event in events:
+        for bucket, _ in Bucket.from_event(
+            event=event,
+            treat_eth2_as_eth=merge_eth,
+            single_exchange_labels=labels,
+            eigenpod_moves=pods.moves,
+            swapped_asset_ids=swapped,
+        ):
+            if bucket in counts:
+                counts[bucket] += 1
+            elif (stop := stops.get(bucket)) is not None and stop.event_identifier == event.identifier:  # noqa: E501
+                counts[bucket] = 0
+
+    return counts
+
+
+def rank_accounting_issues(
+        database: DBHandler,
+        limit: int,
+        states: list[IssueState] | None = None,
+) -> dict[str, Any]:
+    """Rank distinct affected buckets before limiting. Related issues are evidence of
+    overlap, not a claim that repairing the stop will resolve every issue in the bucket.
+    """
+    by_bucket: dict[Bucket, list[DataIssue]] = defaultdict(list)
+    by_group: dict[str, list[int]] = defaultdict(list)
+    with database.conn.read_snapshot_ctx() as cursor:
+        processing = get_processing_state(cursor, database)
+        issues = DataIssuesManager(database).list_issues(
+            DataIssuesFilterQuery.make(states=states or OPEN_ISSUE_STATES), cursor=cursor,
+        )
+        for issue in issues:
+            by_bucket[make_bucket(
+                issue.location, issue.location_label, issue.protocol, issue.asset,
+            )].append(issue)
+            if issue.group_identifier:
+                by_group[issue.group_identifier].append(issue.id)
+        stops = {
+            bucket: stop for key, stop in get_bucket_stops(cursor).items()
+            if (bucket := make_bucket(*key)) in by_bucket
+        }
+        later = _count_later_effects(database, cursor, stops)
+
+    entries: list[dict[str, Any]] = []
+    for bucket, related in by_bucket.items():
+        stop = stops.get(bucket)
+        trigger = next((
+            issue for issue in related if stop is not None and
+            issue.event_identifier == stop.event_identifier and
+            _stop_matches_issue_kind(stop, issue.kind)
+        ), None)
+        first = trigger or min(related, key=lambda x: (x.ts_start, x.id))
+        shared = by_group.get(first.group_identifier or '', [])
+        entries.append({
+            'issue_id': first.id,
+            'kind': first.kind,
+            'state': first.state,
+            'bucket': serialize_bucket(bucket),
+            'group_identifier': first.group_identifier,
+            'blocked': stop is not None,
+            'stop_event_identifier': stop.event_identifier if stop else None,
+            'affected_later_events': later.get(bucket) if stop else 0,
+            'issues_by_kind': dict(Counter(issue.kind for issue in related)),
+            'issues_in_bucket': len(related),
+            'cost_basis_at_or_after_stop': sum(
+                issue.kind == IssueKind.MISSING_COST_BASIS and
+                issue.ts_start >= stop.event_timestamp
+                for issue in related
+            ) if stop else 0,
+            'auto_remediation_attempts': len(first.auto_remediation_attempts),
+            'same_group': [{'issue_id': i} for i in shared if i != first.id][:10],
+            'same_group_count': max(len(shared) - 1, 0),
+        })
+
+    entries.sort(key=lambda row: (
+        -(row['affected_later_events'] or 0),
+        -row['cost_basis_at_or_after_stop'],
+        -row['issues_in_bucket'],
+        row['issue_id'],
+    ))
+    return {
+        'processing': processing,
+        'issues_found': len(issues),
+        'buckets_found': len(entries),
+        'entries': entries[:limit],
+    }

@@ -44,6 +44,24 @@ def _run(coroutine: Any) -> Any:
         loop.close()
 
 
+def test_rank_accounting_issues(monkeypatch: pytest.MonkeyPatch) -> None:
+    def query(endpoint: str, **kwargs: Any) -> BackendOutcome:
+        assert endpoint == 'data_issues/diagnostics/impact'
+        assert kwargs['json_data'] == {'limit': 1, 'states': ['unresolved']}
+        return BackendOutcome(
+            ok=True, status_code=HTTPStatus.OK, message='',
+            result={'entries': [{'issue_id': 7, 'bucket': DIAGNOSIS['bucket']}]},
+        )
+
+    monkeypatch.setattr(accounting, '_privacy_mode', lambda: 'strict')
+    monkeypatch.setattr(accounting, 'query_backend', query)
+    result = accounting.rank_accounting_issues(['unresolved'], 1)
+    assert TEST_ADDR1 not in str(result)
+    entry, = result['result']['entries']
+    assert entry['issue_ui_route'].endswith('?issue=7')
+    assert get_reference_registry().resolve_bucket(entry['bucket']['bucket_ref']) == DIAGNOSIS['bucket']  # noqa: E501
+
+
 def test_sanitize_hides_identifiers_and_hands_out_references() -> None:
     sanitized = sanitize(DIAGNOSIS, privacy_mode='balanced')
     assert TEST_ADDR1 not in str(sanitized) and TX_HASH[2:] not in str(sanitized)
