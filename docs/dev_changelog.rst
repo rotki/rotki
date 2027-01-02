@@ -12,6 +12,11 @@ Incomplete EVM transaction syncs
 
 ``POST /api/1/blockchains/transactions`` now preserves the failure cause for incomplete EVM queries. The HTTP 503 status and result shape are unchanged. Clients can use ``network`` and ``rate_limited`` to schedule retries.
 
+Ethereum withdrawal reconciliation
+----------------------------------
+
+The premium endpoint ``POST /api/1/data_issues/diagnostics/eth_staking`` and the MCP tool ``reconcile_eth_staking`` compare execution payload withdrawals to history by recipient without advancing synchronization cursors.
+
 NFT prices and token detection
 ------------------------------
 
