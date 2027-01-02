@@ -2,6 +2,7 @@
 Changelog
 =========
 
+* :bug:`-` The Data Issues inbox now hides missing prices for Circles ERC-20 wrappers on Gnosis, including s-gCRC. You can still review them by filtering for the asset or opening an affected Realized PnL report.
 * :bug:`-` Newly Detected Tokens no longer asks you to review ERC-20 tokens that only moved between other addresses in a transaction, including Circles wrappers on Gnosis.
 * :bug:`-` Gnosis POAPs and Circles Hub tokens no longer prompt you for review or missing prices. They remain in your history and count as zero unless you enter a price. After upgrading, rotki also skips notifications for older NFT transfers on accounts you already tracked.
 * :bug:`-` Adding a transaction by hash now runs in the background. If rotki saved an EVM transaction but couldn't decode it, you can retry it from the same dialog.

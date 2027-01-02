@@ -4275,7 +4275,7 @@ class RestAPI:
                 )
                 result['num_unpriced_events'] = len(dependencies.unpriced_event_ids)
             else:
-                effective_query = filter_query
+                effective_query = manager.inbox_query(cursor, filter_query)
                 entries = manager.list_issues(effective_query, cursor=cursor)
                 entries_found = manager.count_issues(effective_query, cursor=cursor)
 

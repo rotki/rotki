@@ -10,6 +10,8 @@ import requests
 
 from rotkehlchen.accounting.cost_basis import report as cost_basis_report
 from rotkehlchen.assets.asset import Asset
+from rotkehlchen.assets.utils import get_or_create_evm_token
+from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.concurrency import spawn
 from rotkehlchen.constants import ONE
 from rotkehlchen.constants.assets import A_BCH, A_BTC, A_DAI, A_ETH, A_ETH2, A_GLM
@@ -26,6 +28,7 @@ from rotkehlchen.history.data_issues.bucket_state import (
 )
 from rotkehlchen.history.data_issues.constants import IssueKind, IssueState
 from rotkehlchen.history.data_issues.cost_basis_context import get_missing_cost_basis_summary
+from rotkehlchen.history.data_issues.diagnostics import get_accounting_health
 from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.history.events.structures.base import HistoryEvent
 from rotkehlchen.history.events.structures.eth2 import EthWithdrawalEvent
@@ -50,7 +53,7 @@ from rotkehlchen.tests.utils.cost_basis_report import (
     run_cost_basis,
 )
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
-from rotkehlchen.types import CostBasisMethod, Price, Timestamp, TimestampMS
+from rotkehlchen.types import ChainID, CostBasisMethod, Price, Timestamp, TimestampMS
 from rotkehlchen.utils.misc import ts_now
 
 if TYPE_CHECKING:
@@ -948,6 +951,72 @@ def _manual_price(from_asset: Asset, to_asset: Asset, timestamp: Timestamp) -> P
     )) is None:
         raise NoPriceForGivenTimestamp(from_asset=from_asset, to_asset=to_asset, time=timestamp)
     return stored.price
+
+
+def test_circles_price_inbox(rotkehlchen_api_server: APIServer) -> None:
+    """An unpriced wrapper receipt stays discoverable when a sale depends on its basis."""
+    database = rotkehlchen_api_server.rest_api.rotkehlchen.data.db
+    wrapper, lookalike = (
+        get_or_create_evm_token(
+            userdb=database, chain_id=ChainID.GNOSIS, evm_address=address,
+            name='Gnosis-ERC20s', symbol='s-gCRC', decimals=18,
+        ) for address in (
+            string_to_evm_address('0xeeF7B1f06B092625228C835Dd5D5B14641D1e54A'), TEST_ADDR1,
+        )
+    )
+    add_nontaxable_receive_rule(database)
+    add_accounting_rule(database, HistoryEventType.SPEND)
+    other, receipt, sale = run_cost_basis(
+        database=database,
+        events=[
+            make_evm_event(
+                Timestamp(1700000000), HistoryEventType.RECEIVE,
+                asset=lookalike, location=LOCATION_GNOSIS,
+            ),
+            make_evm_event(
+                Timestamp(1700000100), HistoryEventType.RECEIVE,
+                asset=wrapper, location=LOCATION_GNOSIS,
+            ),
+            make_evm_event(
+                Timestamp(1700000200), HistoryEventType.SPEND,
+                asset=wrapper, location=LOCATION_GNOSIS,
+            ),
+        ],
+        price_map={(wrapper, Timestamp(1700000200)): 2},
+    )
+    url = api_url_for(rotkehlchen_api_server, 'dataissuesresource')
+    for resource in ('dataissuesresource', 'dataissuesdiagnosisresource'):
+        inbox = assert_proper_sync_response_with_result(requests.get(
+            api_url_for(rotkehlchen_api_server, resource), params={'limit': 1, 'offset': 0},
+        ))
+        assert inbox['entries_found'] == 1
+        assert inbox['entries'][0]['event_identifier'] == other
+    assert get_accounting_health(database)['issues']['open_total'] == 1
+    baseline = assert_proper_sync_response_with_result(requests.get(
+        url, params={'state': ','.join(IssueState)},
+    ))
+    assert {row['event_identifier'] for row in baseline['entries']} == {receipt, other}
+    for params in (
+        {'asset': wrapper.identifier},
+        {'event_identifiers': str(receipt)},
+    ):
+        result = assert_proper_sync_response_with_result(requests.get(url, params=params))
+        assert result['entries_found'] == 1
+        assert result['entries'][0]['event_identifier'] == receipt
+
+    report = assert_proper_sync_response_with_result(requests.get(
+        url, params={'pnl_report_scope': 'true', 'pnl_from_timestamp': '1700000200'},
+    ))
+    assert report['entries_found'] == 1
+    assert report['entries'][0]['event_identifier'] == receipt
+    assert report['entries'][0]['missing_price_impact']['affected_event_ids'] == [sale]
+
+    negative_balance = _write_issue(
+        rotkehlchen_api_server, location=LOCATION_GNOSIS, asset=wrapper.identifier,
+    )
+    result = assert_proper_sync_response_with_result(requests.get(url))
+    assert result['entries_found'] == 2
+    assert {row['id'] for row in result['entries']} == {inbox['entries'][0]['id'], negative_balance}  # noqa: E501
 
 
 def test_price_review_reconciles_direct_and_related_fixes(
