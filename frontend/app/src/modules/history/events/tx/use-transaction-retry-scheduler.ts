@@ -9,6 +9,8 @@ import { useRefreshTransactions } from '@/modules/history/events/tx/use-refresh-
 import { type TransactionRetry, useTransactionRetries } from '@/modules/history/events/tx/use-transaction-retries';
 import { Purgeable } from '@/modules/session/purge';
 import { purgeActivity } from '@/modules/session/session.activity';
+import { BackgroundTaskKind } from '@/modules/task-center/background/background-task-types';
+import { backgroundTaskActivity } from '@/modules/task-center/background/background-task.activity';
 import { type ActivityId, ActivityStatus } from '@/modules/task-center/core/types';
 import { useTaskOrchestrator } from '@/modules/task-center/use-task-orchestrator';
 
@@ -24,6 +26,8 @@ export function useTransactionRetryScheduler(): { start: () => void; stop: () =>
   const syncing = useIsActive(accountSyncActivity.kind);
   const decoding = useIsActive(decodeActivity.kind);
   const purging = useIsActivePrefix(purgeActivity.kind, Purgeable.TRANSACTIONS);
+  const backgroundSync = useIsActivePrefix(backgroundTaskActivity.kind, BackgroundTaskKind.EVM_TRANSACTIONS);
+  const backgroundDecode = useIsActivePrefix(backgroundTaskActivity.kind, BackgroundTaskKind.TRANSACTION_DECODING);
 
   const enabled = computed<Set<ActivityId>>(() => new Set(getEvmAccounts().map(account => accountSyncActivity.id(account))));
 
@@ -54,7 +58,8 @@ export function useTransactionRetryScheduler(): { start: () => void; stop: () =>
       cancel(id);
   });
 
-  const busy = computed<boolean>(() => get(refreshing) || get(syncing) || get(decoding) || get(purging));
+  const busy = computed<boolean>(() => get(refreshing) || get(syncing) || get(decoding) || get(purging)
+    || get(backgroundSync) || get(backgroundDecode));
 
   const next = computed<TransactionRetry | undefined>(() => {
     if (!get(running) || pending.size === 0 || get(busy) || !get(ready))
