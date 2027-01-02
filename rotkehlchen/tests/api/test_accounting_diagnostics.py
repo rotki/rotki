@@ -4,9 +4,12 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import requests
 
+from rotkehlchen.chain.ethereum.modules.eth2.structures import ValidatorDetails, ValidatorType
 from rotkehlchen.constants.assets import A_ETH
+from rotkehlchen.db.eth2 import DBEth2
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.fval import FVal
+from rotkehlchen.history.data_issues.remediation import plans
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.eth2 import EthWithdrawalEvent
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
@@ -25,7 +28,7 @@ from rotkehlchen.tests.utils.api import (
 )
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
-from rotkehlchen.types import TimestampMS
+from rotkehlchen.types import Eth2PubKey, Timestamp, TimestampMS
 from rotkehlchen.utils.misc import ts_now
 
 if TYPE_CHECKING:
@@ -50,6 +53,137 @@ def test_accounting_health_processing_task(
         api_url_for(rotkehlchen_api_server, 'accountinghealthresource'),
     ))
     assert health['processing']['active'] is active
+
+
+@pytest.mark.parametrize('ethereum_accounts', [[TEST_ADDR1]])
+@pytest.mark.parametrize('ethereum_manager_connect_at_start', [()])
+def test_withdrawal_plan(
+        rotkehlchen_api_server: APIServer,
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    database = rotki.data.db
+    node = rotki.chains_aggregator.ethereum.node_inquirer
+    rows = [{
+        'address': TEST_ADDR1, 'validatorIndex': index, 'index': index, 'amount': 10**9,
+    } for index in (1, 2)]
+    monkeypatch.setattr(node, 'get_block_by_number', lambda num, full_transactions: {
+        'number': num, 'hash': f'0x{num:064x}', 'timestamp': 120, 'withdrawals': rows,
+    })
+    plans_url = api_url_for(rotkehlchen_api_server, 'remediationplansresource')
+    payload = {'kind': 'sync_missing_withdrawals', 'address': TEST_ADDR1, 'block_number': 10}
+    for invalid in ({'block_number': 0}, {'address': None}, {'replace_customized': True}):
+        response = requests.post(plans_url, json=payload | invalid)
+        assert response.status_code == HTTPStatus.BAD_REQUEST
+    assert_error_response(
+        requests.post(plans_url, json=payload),
+        contained_in_msg='fully owned tracked validators',
+        status_code=HTTPStatus.CONFLICT,
+        result_exists=True,
+    )
+
+    with database.user_write() as cursor:
+        DBEth2(database).add_or_update_validators(cursor, [ValidatorDetails(
+            validator_index=index,
+            public_key=Eth2PubKey('0x' + f'{index:096x}'),
+            validator_type=ValidatorType.DISTRIBUTING,
+            withdrawal_address=TEST_ADDR1,
+            activation_timestamp=Timestamp(1),
+            ownership_proportion=FVal('0.5' if index == 3 else '1'),
+            withdrawable_timestamp=Timestamp(120) if index == 4 else None,
+        ) for index in (1, 2, 3, 4)])
+
+    for ineligible in (3, 4):
+        rows[0]['validatorIndex'] = ineligible
+        assert_error_response(
+            requests.post(plans_url, json=payload),
+            contained_in_msg='fully owned tracked validators',
+            status_code=HTTPStatus.CONFLICT,
+            result_exists=True,
+        )
+    rows[0]['validatorIndex'] = 1
+
+    def preview() -> tuple[str, str]:
+        result = assert_proper_sync_response_with_result(requests.post(plans_url, json=payload))
+        assert result['state'] == 'pending'
+        item, = result['plan']['items']
+        assert len(item['withdrawals']) == 2
+        effect, = item['bucket_effect_diff']
+        assert effect['difference'] == '2'
+        return result['plan_id'], api_url_for(
+            rotkehlchen_api_server, 'remediationplanapplyresource', plan_id=result['plan_id'],
+        )
+
+    def count() -> int:
+        with database.conn.read_ctx() as cursor:
+            return cursor.execute('SELECT COUNT(*) FROM eth_staking_events_info').fetchone()[0]
+
+    approval = {'approval_method': 'mcp_elicitation', 'approved_at': ts_now()}
+    _, apply_url = preview()
+    assert requests.post(apply_url, json={}).status_code == HTTPStatus.BAD_REQUEST
+    with monkeypatch.context() as patch:
+        patch.setattr(node, 'get_block_by_number', lambda **_kwargs: {})
+        assert_error_response(
+            requests.post(apply_url, json=approval),
+            contained_in_msg='Could not verify',
+            status_code=HTTPStatus.CONFLICT,
+            result_exists=True,
+        )
+    rows[0]['amount'] = 1
+    assert_error_response(
+        requests.post(apply_url, json=approval),
+        contained_in_msg='changed',
+        status_code=HTTPStatus.CONFLICT,
+        result_exists=True,
+    )
+    assert count() == 0
+    rows[0]['amount'] = 10**9
+    _, apply_url = preview()
+    with monkeypatch.context() as patch:
+        def slow_block(num: int, full_transactions: bool) -> dict[str, Any]:
+            patch.setattr(plans, 'ts_now', lambda: ts_now() + plans.PLAN_TTL_SECONDS + 1)
+            return {
+                'number': num, 'hash': f'0x{num:064x}', 'timestamp': 120, 'withdrawals': rows,
+            }
+
+        patch.setattr(node, 'get_block_by_number', slow_block)
+        assert_error_response(
+            requests.post(apply_url, json=approval),
+            contained_in_msg='expired',
+            status_code=HTTPStatus.CONFLICT,
+            result_exists=True,
+        )
+    assert count() == 0
+    _, apply_url = preview()
+    original = DBHistoryEvents.add_history_event
+
+    def fail_second(self: DBHistoryEvents, cursor: Any, event: EthWithdrawalEvent) -> int | None:
+        return None if event.validator_index == 2 else original(self, cursor, event)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(DBHistoryEvents, 'add_history_event', fail_second)
+        result = assert_proper_sync_response_with_result(requests.post(apply_url, json=approval))
+        assert result['state'] == 'failed'
+        assert count() == 0
+
+    plan_id, apply_url = preview()
+    _, competing_url = preview()
+    result = assert_proper_sync_response_with_result(requests.post(apply_url, json=approval))
+    assert result['state'] == 'applied'
+    assert result['verification']['withdrawals_match'] is True
+    assert result['verification']['reevaluated'] is True
+    assert requests.post(apply_url, json=approval).status_code == HTTPStatus.CONFLICT
+    assert requests.post(competing_url, json=approval).status_code == HTTPStatus.CONFLICT
+    assert requests.post(plans_url, json=payload).status_code == HTTPStatus.CONFLICT
+    assert count() == 2
+
+    identifiers = result['result']['items'][0]['event_identifiers']
+    assert DBHistoryEvents(database).delete_history_events_by_identifier(identifiers[:1]) is None
+    verification = assert_proper_sync_response_with_result(requests.get(api_url_for(
+        rotkehlchen_api_server, 'remediationplanverificationresource', plan_id=plan_id,
+    )))['verification']
+    assert verification['withdrawals_match'] is False
+    assert verification['verdict'] == 'not_repaired'
 
 
 @pytest.mark.parametrize('start_with_valid_premium', [True])

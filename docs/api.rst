@@ -17422,15 +17422,23 @@ Remediation Plans
 A remediation plan is a previewed, bounded repair of the history. Creating it writes nothing
 but the plan. Applying it is refused unless the plan is pending, unexpired (plans expire 30
 minutes after creation) and its events unchanged since the preview, and only after an approval
-whose method is recorded in the plan's audit trail. Two kinds exist: ``redecode`` (redecode
-EVM transactions with the current decoders) and ``bridge_link`` (link a bridge leg with an
-eligible counterpart).
+whose method is recorded in the plan's audit trail. A plan can redecode EVM transactions,
+link two legs of a bridge transfer or restore missing Ethereum withdrawals.
 
   .. http:post:: /api/(version)/data_issues/remediation_plans
 
     Previews a repair and saves it as a pending plan.
 
-    :reqjson string kind: ``redecode`` or ``bridge_link``.
+    For ``sync_missing_withdrawals``, the preview reads one execution block. All withdrawals
+    for the recipient (at most 16) must be absent that UTC day and belong to fully owned,
+    tracked validators with matching recipients and no known exit at the block timestamp.
+    Refresh validator data and check other dates for incorrect timestamps before approving.
+    Apply reads the block again, rechecks eligibility and inserts the batch atomically.
+    It does not update validator records, replace events or advance sync cursors.
+
+    :reqjson string kind: ``redecode``, ``bridge_link`` or ``sync_missing_withdrawals``.
+    :reqjson string address: Tracked Ethereum recipient for ``sync_missing_withdrawals``.
+    :reqjson int block_number: Positive execution block number for ``sync_missing_withdrawals``.
     :reqjson list group_identifiers: For ``redecode``, the transactions to redecode, 1 to 20.
     :reqjson bool replace_customized: For ``redecode``, whether transactions with customized events are replaced. Otherwise they are previewed but marked ``blocked_by_customization``. Defaults to false.
     :reqjson int bridge_event_identifier: For ``bridge_link``, the bridge leg.
@@ -17475,7 +17483,7 @@ eligible counterpart).
     :statuscode 200: The plan was created.
     :statuscode 400: Invalid arguments.
     :statuscode 401: No user is currently logged in.
-    :statuscode 409: The plan cannot be created. ``result.code`` says why: ``invalid_scope``, ``unknown_group``, ``unknown_event``, ``not_a_bridge_leg``, ``already_linked`` or ``candidate_rejected``.
+    :statuscode 409: The plan cannot be created. ``result.code`` says why: ``invalid_scope``, ``unknown_group``, ``unknown_event``, ``not_a_bridge_leg``, ``already_linked``, ``candidate_rejected``, ``ineligible_withdrawals`` or ``withdrawal_data_unavailable``.
 
   .. http:get:: /api/(version)/data_issues/remediation_plans/(plan_id)
 
@@ -17505,7 +17513,7 @@ eligible counterpart).
     :statuscode 400: Invalid arguments, including an unknown approval method.
     :statuscode 401: No user is currently logged in.
     :statuscode 404: No such plan.
-    :statuscode 409: The plan cannot be applied. ``result.code`` is ``approval_required``, ``plan_expired``, ``plan_not_pending``, ``plan_stale`` or ``nothing_to_apply``.
+    :statuscode 409: The plan cannot be applied. ``result.code`` is ``approval_required``, ``plan_expired``, ``plan_not_pending``, ``plan_stale``, ``withdrawal_data_unavailable`` or ``nothing_to_apply``.
 
   .. http:patch:: /api/(version)/data_issues/remediation_plans/(plan_id)/reject
 
@@ -17525,6 +17533,10 @@ eligible counterpart).
     ``not_reevaluated`` (no processing pass has covered the change yet) or ``not_applied``.
     ``verification.buckets`` holds each affected bucket's outcome: ``stop_cleared``,
     ``stop_persisted``, ``stop_moved``, ``new_stop``, ``no_stop`` or ``not_reevaluated``.
+
+    For applied withdrawal plans, ``verification.withdrawals_match`` reports whether the
+    inserted rows still match the approved withdrawal details. Missing or changed rows
+    yield ``not_repaired`` even if processing has cleared a stop.
 
     :statuscode 200: The plan with its verification.
     :statuscode 401: No user is currently logged in.

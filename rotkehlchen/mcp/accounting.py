@@ -414,36 +414,48 @@ def inspect_transaction(group_identifier: str) -> dict[str, Any]:
     ))
 
 
+def _staking_scope(
+        mode: PrivacyMode,
+        bucket_ref: str,
+        **blocks: int | str,
+) -> dict[str, Any]:
+    registry = get_reference_registry()
+    bucket = registry.resolve_bucket(bucket_ref)
+    if (
+        bucket['location'] != 'ethereum' or bucket['asset'] != 'ETH' or
+        bucket['protocol'] or not bucket['location_label']
+    ):
+        return error_result('unsupported_bucket', 'Select an Ethereum ETH wallet')
+    body = {'address': bucket['location_label']}
+    for key, block in blocks.items():
+        if mode == 'strict' and isinstance(block, str):
+            body[key] = registry.resolve_block(block, bucket['location'])
+        elif mode != 'strict' and isinstance(block, int):
+            body[key] = block
+        else:
+            return error_result('invalid_input', 'Use block references only in strict mode')
+    return body
+
+
 def reconcile_eth_staking(
         bucket_ref: str,
         from_block: int | str,
         to_block: int | str,
 ) -> dict[str, Any]:
     def run(mode: PrivacyMode) -> BackendOutcome | dict[str, Any]:
-        registry = get_reference_registry()
-        bucket = registry.resolve_bucket(bucket_ref)
-        if (
-            bucket['location'] != 'ethereum' or bucket['asset'] != 'ETH' or
-            bucket['protocol'] or not bucket['location_label']
-        ):
-            return error_result('unsupported_bucket', 'Select an Ethereum ETH wallet')
-        if mode == 'strict' and isinstance(from_block, str) and isinstance(to_block, str):
-            first = registry.resolve_block(from_block, bucket['location'])
-            last = registry.resolve_block(to_block, bucket['location'])
-        elif mode != 'strict' and isinstance(from_block, int) and isinstance(to_block, int):
-            first, last = from_block, to_block
-        else:
-            return error_result('invalid_input', 'Use block references only in strict mode')
-
+        body = _staking_scope(mode, bucket_ref, from_block=from_block, to_block=to_block)
+        if 'error' in body:
+            return body
         outcome = query_backend(
             endpoint='data_issues/diagnostics/eth_staking',
             method='POST',
-            json_data={'address': bucket['location_label'], 'from_block': first, 'to_block': last},
+            json_data=body,
             timeout=DIAGNOSIS_TIMEOUT_SECONDS,
         )
         if mode != 'strict' or not outcome.ok:
             return outcome
 
+        first, last = body['from_block'], body['to_block']
         # Let _call register the references only after it has rechecked the session.
         return replace(outcome, result=outcome.result | {
             'previous_block': {'block_number': first - 1} if first > 1 else None,
@@ -472,14 +484,25 @@ def explain_exchange_transfer_match(event_identifier: int) -> dict[str, Any]:
 
 
 def preview_remediation(
-        kind: Literal['redecode', 'bridge_link'],
+        kind: Literal['redecode', 'bridge_link', 'sync_missing_withdrawals'],
         group_identifiers: list[str] | None,
         replace_customized: bool,
         bridge_event_identifier: int | None,
         matched_event_identifier: int | None,
+        bucket_ref: str | None = None,
+        block_number: int | str | None = None,
 ) -> dict[str, Any]:
-    def run(privacy_mode: PrivacyMode) -> BackendOutcome:
+    def run(privacy_mode: PrivacyMode) -> BackendOutcome | dict[str, Any]:
         body: dict[str, Any] = {'kind': kind, 'replace_customized': replace_customized}
+        if kind == 'sync_missing_withdrawals':
+            if bucket_ref is None or block_number is None:
+                return error_result('invalid_input', 'Provide bucket_ref and block_number')
+            scope = _staking_scope(privacy_mode, bucket_ref, block_number=block_number)
+            if 'error' in scope:
+                return scope
+            body.update(scope)
+        elif bucket_ref is not None or block_number is not None:
+            return error_result('invalid_input', 'Only withdrawal plans take a bucket and block')
         if group_identifiers is not None:
             registry = get_reference_registry()
             body['group_identifiers'] = [
@@ -606,6 +629,13 @@ def describe_plan_for_approval(plan: dict[str, Any]) -> str:
                 item.get('proposed_events', []),
                 strict=False,
             ))
+        elif plan['kind'] == 'sync_missing_withdrawals':
+            count = len(item['withdrawals'])
+            lines.append(
+                f'- Adds {count} Ethereum staking withdrawal{"s" if count != 1 else ""} '
+                'from one block. Confirm validator exit data is current and check for '
+                'withdrawals recorded on other days before approving.',
+            )
         elif (diff := item.get('event_diff')) is not None:
             lines.append(
                 f'- Redecodes one {item.get("location")} transaction: '

@@ -222,6 +222,7 @@ from rotkehlchen.history.data_issues.remediation.plans import (
     apply_plan as apply_remediation_plan,
     get_plan as get_remediation_plan,
     preview_bridge_link,
+    preview_missing_withdrawals,
     preview_redecode,
     reject_plan as reject_remediation_plan,
     verify_plan as verify_remediation_plan,
@@ -4555,6 +4556,8 @@ class RestAPI:
             replace_customized: bool,
             bridge_event_identifier: int | None,
             matched_event_identifier: int | None,
+            address: ChecksumEvmAddress | None,
+            block_number: int | None,
     ) -> ApiResult:
         try:
             if kind == PlanKind.REDECODE:
@@ -4564,6 +4567,14 @@ class RestAPI:
                     chains_aggregator=self.rotkehlchen.chains_aggregator,
                     group_identifiers=group_identifiers,
                     replace_customized=replace_customized,
+                )
+            elif kind == PlanKind.SYNC_MISSING_WITHDRAWALS:
+                assert address is not None and block_number is not None
+                plan = preview_missing_withdrawals(
+                    database=self.rotkehlchen.data.db,
+                    chains_aggregator=self.rotkehlchen.chains_aggregator,
+                    address=address,
+                    block_number=block_number,
                 )
             else:
                 assert bridge_event_identifier is not None  # checked by the schema

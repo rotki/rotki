@@ -1,7 +1,7 @@
 import asyncio
 import selectors
 from http import HTTPStatus
-from typing import Any, get_args
+from typing import Any, Final, get_args
 
 import pytest
 import requests
@@ -669,6 +669,39 @@ def test_explain_exchange_transfer_match_sanitizes_metadata_and_candidates(
     assert result['candidates'][0]['asset'] == USDC
     assert result['candidates'][0]['tx_ref'].startswith('anon_')
     assert get_reference_registry().resolve(result['metadata']['tx_ref'], 'balanced') == TX_HASH
+
+
+def test_withdrawal_preview_privacy(monkeypatch: pytest.MonkeyPatch) -> None:
+    registry = get_reference_registry()
+    bucket = registry.bucket_reference(DIAGNOSIS['bucket'] | {'asset': 'ETH'})
+    block = registry.block_reference('ethereum', 42)
+    kind: Final = 'sync_missing_withdrawals'
+
+    def preview(endpoint: str, **kwargs: Any) -> BackendOutcome:
+        assert endpoint == 'data_issues/remediation_plans'
+        assert kwargs['json_data'] == {
+            'kind': kind, 'replace_customized': False, 'block_number': 42, 'address': TEST_ADDR1,
+        }
+        return BackendOutcome(
+            ok=True, status_code=HTTPStatus.OK, message='',
+            result={'kind': kind, 'plan': {'items': [{
+                'status': 'ready', 'location': 'ethereum', 'block_number': 42,
+                'withdrawals': [{'validator_index': 7, 'address': TEST_ADDR1}],
+            }]}},
+        )
+
+    monkeypatch.setattr(accounting, '_privacy_mode', lambda: 'strict')
+    monkeypatch.setattr(accounting, 'run_backend_task', preview)
+    check = accounting.preview_remediation
+    assert check(kind, None, False, None, None, bucket, 42)['error']['type'] == 'invalid_input'
+    plan = check(kind, None, False, None, None, bucket, block)['result']
+    assert TEST_ADDR1 not in str(plan)
+    item, = plan['plan']['items']
+    assert item['block_ref'] == block and 'block_number' not in item
+    assert item['withdrawals'][0]['validator_index'].startswith('anon_')
+    prompt = accounting.describe_plan_for_approval(plan)
+    assert 'Adds 1 Ethereum staking withdrawal' in prompt
+    assert block not in prompt and TEST_ADDR1 not in prompt
 
 
 @pytest.mark.parametrize('mode', ['balanced', 'strict', 'raw'])
