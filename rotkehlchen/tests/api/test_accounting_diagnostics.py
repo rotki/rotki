@@ -8,6 +8,7 @@ from rotkehlchen.constants.assets import A_ETH
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
+from rotkehlchen.history.events.structures.eth2 import EthWithdrawalEvent
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import LOCATION_ETHEREUM, LOCATION_KRAKEN, LOCATION_OPTIMISM
@@ -22,7 +23,7 @@ from rotkehlchen.tests.utils.api import (
     assert_proper_response_with_result,
     assert_proper_sync_response_with_result,
 )
-from rotkehlchen.tests.utils.ethereum import TEST_ADDR1
+from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
 from rotkehlchen.types import TimestampMS
 from rotkehlchen.utils.misc import ts_now
@@ -49,6 +50,96 @@ def test_accounting_health_processing_task(
         api_url_for(rotkehlchen_api_server, 'accountinghealthresource'),
     ))
     assert health['processing']['active'] is active
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('ethereum_manager_connect_at_start', [()])
+def test_staking_reconciliation(
+        rotkehlchen_api_server: APIServer,
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    url = api_url_for(rotkehlchen_api_server, 'stakingreconciliationresource')
+    payload = {'address': TEST_ADDR1, 'from_block': 10, 'to_block': 11}
+    for invalid in ({'from_block': 12}, {'to_block': 42}, {'from_block': -1}):
+        assert requests.post(url, json=payload | invalid).status_code == HTTPStatus.BAD_REQUEST
+
+    def block(num: int, full_transactions: bool) -> dict[str, Any]:
+        assert full_transactions is False
+        return {
+            'number': hex(num),
+            'hash': f'0x{num:064x}',
+            'parentHash': (num - 1).to_bytes(32),
+            'miner': TEST_ADDR1 if num == 10 else TEST_ADDR2,
+            'timestamp': hex(num * 12),
+            'withdrawals': [] if num == 11 else [{
+                'address': TEST_ADDR2 if index == 5 else TEST_ADDR1,
+                'index': index,
+                'validatorIndex': hex(index),
+                'amount': '0x3b9aca00',
+            } for index in range(1, 6)],
+        }
+
+    node = rotki.chains_aggregator.ethereum.node_inquirer
+    monkeypatch.setattr(node, 'get_block_by_number', block)
+    with rotki.data.db.user_write() as cursor:
+        DBHistoryEvents(rotki.data.db).add_history_events(write_cursor=cursor, history=[
+            EthWithdrawalEvent(
+                validator_index=index,
+                timestamp=TimestampMS(132000 if index == 3 else 120000),
+                amount=FVal(2 if index == 2 else 1),
+                withdrawal_address=TEST_ADDR1,
+                is_exit=False,
+            )
+            for index in (1, 2, 3, 6)
+        ])
+
+    def query(count: int = 2) -> list[dict[str, Any]]:
+        result = assert_proper_sync_response_with_result(requests.post(url, json=payload))
+        assert result['blocks_checked'] == count
+        assert result['reward_checks'] == [{
+            'block_number': 10, 'fee_recipient': True, 'event_identifiers': [],
+            'status': 'fee_recipient_without_local_group',
+        }]
+        return result['entries']
+
+    entries = query()
+    assert [entry['status'] for entry in entries] == [
+        'matched', 'wrong_amount', 'wrong_timestamp', 'missing_in_window', 'local_only',
+    ]
+    assert entries[1]['local_amount'] == '2'
+    assert entries[2]['local_timestamp_ms'] == 132000
+    assert entries[3]['tracked'] is False
+    assert entries[3]['amount'] == '1'
+    assert query() == entries
+    blocks = {num: block(num, False) for num in (10, 11, 12)}
+    monkeypatch.setattr(node, 'get_block_by_number', lambda num, **kwargs: blocks[num])
+    payload['to_block'] = 12
+
+    def assert_unavailable() -> None:
+        response = requests.post(url, json=payload)
+        assert response.status_code == HTTPStatus.BAD_GATEWAY
+        assert response.json()['result']['code'] == 'withdrawal_data_unavailable'
+
+    row = blocks[10]['withdrawals'][-1]
+    blocks[12]['withdrawals'] = [row | {'index': 6}]
+    assert query(3) == entries
+    for field, value in (
+        ('index', 5), ('index', 7), ('amount', 0), ('amount', 2**64),
+        ('validatorIndex', 2**64), ('validatorIndex', True),
+    ):
+        blocks[12]['withdrawals'] = [row | {'index': 6, field: value}]
+        assert_unavailable()
+
+    blocks[12]['withdrawals'] = []
+    blocks[11]['parentHash'] = '0x' + 'ab' * 32
+    assert_unavailable()
+    blocks[11] = block(11, False)
+    del blocks[10]['withdrawals'][1]
+    assert_unavailable()
+    blocks[10] = block(10, False)
+    del blocks[10]['withdrawals']
+    assert_unavailable()
 
 
 def test_diagnosis_endpoints(rotkehlchen_api_server: APIServer) -> None:

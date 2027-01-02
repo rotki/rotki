@@ -8,6 +8,8 @@ import requests
 from mcp import types
 from mcp.shared.memory import create_connected_server_and_client_session
 
+from rotkehlchen.fval import FVal
+from rotkehlchen.history.events.structures.eth2 import EthWithdrawalEvent
 from rotkehlchen.mcp import accounting, analytics, backend, server
 from rotkehlchen.mcp.backend import BackendOutcome, BackendQueryError
 from rotkehlchen.mcp.constants import PrivacyMode
@@ -17,6 +19,7 @@ from rotkehlchen.mcp.references import (
     sanitize,
 )
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1
+from rotkehlchen.types import TimestampMS
 
 USDC = 'eip155:1/erc20:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
 TX_HASH = '0x' + 'ab' * 32
@@ -669,6 +672,59 @@ def test_explain_exchange_transfer_match_sanitizes_metadata_and_candidates(
 
 
 @pytest.mark.parametrize('mode', ['balanced', 'strict', 'raw'])
+def test_staking_privacy(monkeypatch: pytest.MonkeyPatch, mode: PrivacyMode) -> None:
+    registry = get_reference_registry()
+    bucket = registry.bucket_reference(DIAGNOSIS['bucket'] | {'asset': 'ETH'})
+    block = registry.block_reference('ethereum', 42)
+
+    def query(endpoint: str, **kwargs: Any) -> BackendOutcome:
+        assert endpoint == 'data_issues/diagnostics/eth_staking'
+        assert kwargs['json_data'] == {'from_block': 42, 'to_block': 42, 'address': TEST_ADDR1}
+        return BackendOutcome(
+            ok=True, status_code=HTTPStatus.OK, message='',
+            result={
+                'location': 'ethereum', 'entries': [{
+                    'validator_index': 7, 'block_number': 42, 'event_identifier': 13,
+                }],
+            },
+        )
+
+    monkeypatch.setattr(accounting, '_privacy_mode', lambda: mode)
+    monkeypatch.setattr(accounting, 'query_backend', query)
+    check = accounting.reconcile_eth_staking
+    boundary = block if mode == 'strict' else 42
+    entry, = check(bucket, boundary, boundary)['result']['entries']
+    if mode == 'strict':
+        assert entry['block_ref'] == block and 'block_number' not in entry
+        assert check(bucket, 42, 42)['error']['type'] == 'invalid_input'
+    else:
+        assert entry['block_number'] == 42
+    backend.set_privacy_mode(mode)
+    event = EthWithdrawalEvent(
+        validator_index=7, timestamp=TimestampMS(1614556800000), amount=FVal(1),
+        withdrawal_address=TEST_ADDR1, is_exit=False, identifier=13,
+    )
+    monkeypatch.setattr(analytics, 'query_history_events_page', lambda **kwargs: {
+        'entries': [{'entry': event.serialize()}], 'entries_found': 1,
+    })
+    session = analytics.AnalyticsSession()
+    session.refresh(tables=None, from_timestamp=0, to_timestamp=0, include_ignored_assets=False)
+    row, = session.query_sql('select * from history_events', max_rows=1)['rows']
+    assert row['identifier'] == entry['event_identifier']
+    if mode == 'raw':
+        assert row['validator_index'] == entry['validator_index'] == 7
+        assert 'validator 7' in row['auto_notes']
+    else:
+        assert entry['validator_index'].startswith('anon_')
+        assert row['validator_index_hash'] == entry['validator_index']
+        assert 'validator_index' not in row
+        assert 'validator 7' not in row['auto_notes']
+    assert check(registry.bucket_reference(DIAGNOSIS['bucket']), 42, 42)['error']['type'] == (
+        'unsupported_bucket'
+    )
+
+
+@pytest.mark.parametrize('mode', ['balanced', 'strict', 'raw'])
 def test_onchain_investigation(monkeypatch: pytest.MonkeyPatch, mode: PrivacyMode) -> None:
     calls: list[dict[str, Any]] = []
     bucket = DIAGNOSIS['bucket'] | {'location': 'arbitrum one', 'asset': 'ETH'}
@@ -999,6 +1055,34 @@ def test_nft_checks_require_token_specific_balances(monkeypatch: pytest.MonkeyPa
     result = accounting.find_balance_divergence(bucket_ref=multi)['result']
     assert result['first_diverged']['block_number'] == 42
     assert 'next_actions' not in result
+
+
+def test_staking_adjacent_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
+    registry = get_reference_registry()
+    bucket = registry.bucket_reference(DIAGNOSIS['bucket'] | {'asset': 'ETH'})
+    block = registry.block_reference('ethereum', 42)
+    calls = []
+
+    def query(**kwargs: Any) -> BackendOutcome:
+        calls.append(kwargs['json_data'])
+        return BackendOutcome(
+            ok=True, status_code=HTTPStatus.OK, message='',
+            result={'location': 'ethereum', 'entries': [], 'reward_checks': []},
+        )
+
+    monkeypatch.setattr(accounting, '_privacy_mode', lambda: 'strict')
+    monkeypatch.setattr(accounting, 'query_backend', query)
+    check = accounting.reconcile_eth_staking
+    result = check(bucket, block, block)['result']
+    assert 'block_number' not in str(result)
+    check(bucket, result['previous_block']['block_ref'], result['next_block']['block_ref'])
+    assert calls == [
+        {'address': TEST_ADDR1, 'from_block': 42, 'to_block': 42},
+        {'address': TEST_ADDR1, 'from_block': 41, 'to_block': 43},
+    ]
+    assert check(bucket, registry.block_reference('base', 41), block)['error']['type'] == (
+        'unknown_reference'
+    )
 
 
 def test_interval_references(monkeypatch: pytest.MonkeyPatch) -> None:

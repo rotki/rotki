@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from rotkehlchen.locations.chains import EVM_CHAIN_ID_TO_LOCATION
@@ -441,6 +441,45 @@ def inspect_transaction(group_identifier: str) -> dict[str, Any]:
         )},
         timeout=DIAGNOSIS_TIMEOUT_SECONDS,
     ))
+
+
+def reconcile_eth_staking(
+        bucket_ref: str,
+        from_block: int | str,
+        to_block: int | str,
+) -> dict[str, Any]:
+    def run(mode: PrivacyMode) -> BackendOutcome | dict[str, Any]:
+        registry = get_reference_registry()
+        bucket = registry.resolve_bucket(bucket_ref)
+        if (
+            bucket['location'] != 'ethereum' or bucket['asset'] != 'ETH' or
+            bucket['protocol'] or not bucket['location_label']
+        ):
+            return error_result('unsupported_bucket', 'Select an Ethereum ETH wallet')
+        if mode == 'strict' and isinstance(from_block, str) and isinstance(to_block, str):
+            first = registry.resolve_block(from_block, bucket['location'])
+            last = registry.resolve_block(to_block, bucket['location'])
+        elif mode != 'strict' and isinstance(from_block, int) and isinstance(to_block, int):
+            first, last = from_block, to_block
+        else:
+            return error_result('invalid_input', 'Use block references only in strict mode')
+
+        outcome = query_backend(
+            endpoint='data_issues/diagnostics/eth_staking',
+            method='POST',
+            json_data={'address': bucket['location_label'], 'from_block': first, 'to_block': last},
+            timeout=DIAGNOSIS_TIMEOUT_SECONDS,
+        )
+        if mode != 'strict' or not outcome.ok:
+            return outcome
+
+        # Let _call register the references only after it has rechecked the session.
+        return replace(outcome, result=outcome.result | {
+            'previous_block': {'block_number': first - 1} if first > 1 else None,
+            'next_block': {'block_number': last + 1} if last < 2**63 - 1 else None,
+        })
+
+    return _call(run)
 
 
 def explain_bridge_match(event_identifier: int) -> dict[str, Any]:

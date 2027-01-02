@@ -218,6 +218,7 @@ from rotkehlchen.api.v1.schemas import (
     SolanaTokenMigrationSchema,
     SpamTokenListSchema,
     StakingQuerySchema,
+    StakingReconciliationSchema,
     StatisticsAssetBalanceSchema,
     StatisticsNetValueSchema,
     StatisticsValueDistributionSchema,
@@ -4552,6 +4553,15 @@ class OnchainBalanceChangesResource(BaseMethodView):
             asset=asset,
             block_number=block_number,
         )
+
+
+class StakingReconciliationResource(BaseMethodView):
+    post_schema = StakingReconciliationSchema()
+
+    @require_premium_user(active_check=False)
+    @use_kwargs(post_schema, location='json')
+    def post(self, **kwargs: Any) -> Response:
+        return self.rest_api.reconcile_eth_staking(**kwargs)
 
 
 class OnchainHistoricalBalanceDivergenceResource(BaseMethodView):

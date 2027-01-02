@@ -227,6 +227,7 @@ from rotkehlchen.history.data_issues.remediation.plans import (
     reject_plan as reject_remediation_plan,
     verify_plan as verify_remediation_plan,
 )
+from rotkehlchen.history.data_issues.staking import reconcile_eth_staking
 from rotkehlchen.history.data_issues.transaction_diagnostics import (
     compare_onchain_balance_changes,
     explain_bridge_match,
@@ -5152,6 +5153,27 @@ class RestAPI:
                 HTTPStatus.CONFLICT,
                 e.cause,
                 result={'code': 'archive_data_unavailable'},
+            )
+
+    @async_api_call()
+    def reconcile_eth_staking(
+            self,
+            address: ChecksumEvmAddress,
+            from_block: int,
+            to_block: int,
+    ) -> ApiResult:
+        try:
+            return OkResult(reconcile_eth_staking(
+                database=self.rotkehlchen.data.db,
+                node=self.rotkehlchen.chains_aggregator.ethereum.node_inquirer,
+                address=address,
+                from_block=from_block,
+                to_block=to_block,
+            ))
+        except RemoteError as e:
+            return FailResult(
+                'Unable to verify execution block withdrawals', HTTPStatus.BAD_GATEWAY, e.cause,
+                result={'code': 'withdrawal_data_unavailable'},
             )
 
     @async_api_call()
