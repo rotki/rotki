@@ -10,6 +10,8 @@ import { IncompleteQueryError } from '@/modules/core/api/types/errors';
 import { type ChainAddress, TransactionChainType } from '@/modules/history/events/event-payloads';
 import { Purgeable } from '@/modules/session/purge';
 import { purgeActivity } from '@/modules/session/session.activity';
+import { BackgroundTaskKind, BackgroundTaskStatus } from '@/modules/task-center/background/background-task-types';
+import { useBackgroundTasks } from '@/modules/task-center/background/use-background-tasks';
 import { ActivityStatus } from '@/modules/task-center/core/types';
 import { useTaskController } from '@/modules/task-center/use-task-controller';
 import { useTaskOrchestrator } from '@/modules/task-center/use-task-orchestrator';
@@ -67,6 +69,7 @@ const opId = accountSyncActivity.id(op);
 
 type RetryContext = ReturnType<typeof useRefreshTransactions> & ReturnType<typeof useTransactionRetries> & {
   orchestrator: ReturnType<typeof useTaskOrchestrator>;
+  onStatus: ReturnType<typeof useBackgroundTasks>['onStatus'];
   scheduler: ReturnType<typeof useTransactionRetryScheduler>;
   rerun: ReturnType<typeof useTaskController>['rerun'];
 };
@@ -95,6 +98,7 @@ function setup(): ReturnType<typeof withSetup<RetryContext>> {
     return {
       ...useRefreshTransactions(),
       ...useTransactionRetries(),
+      onStatus: useBackgroundTasks().onStatus,
       orchestrator: useTaskOrchestrator(),
       rerun: useTaskController().rerun,
       scheduler,
@@ -234,6 +238,23 @@ describe('transaction sync retries', () => {
     }));
     expect(pending.size).toBe(0);
   });
+
+  it.each([BackgroundTaskKind.EVM_TRANSACTIONS, BackgroundTaskKind.TRANSACTION_DECODING])(
+    'should wait for a backend %s task before starting a due retry',
+    async (kind) => {
+      const { result: { onStatus, refreshTransactions } } = setup();
+      await refreshTransactions({ payload: { accounts: get(accounts) } });
+      const task = { id: 21, kind, name: 'Ethereum history', startedAt: 123, subject: eth };
+      onStatus({ ...task, status: BackgroundTaskStatus.STARTED });
+      failures.clear();
+      await vi.advanceTimersByTimeAsync(11 * 60_000);
+      expect(fetchTransactionsTask).toHaveBeenCalledTimes(2);
+
+      onStatus({ ...task, status: BackgroundTaskStatus.FINISHED });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetchTransactionsTask).toHaveBeenCalledTimes(4);
+    },
+  );
 
   it('should pause retries with monitoring and resume overdue work on restart', async () => {
     const { result: { pending, refreshTransactions, scheduler } } = setup();
