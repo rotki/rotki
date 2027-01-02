@@ -1013,7 +1013,12 @@ def test_interval_references(monkeypatch: pytest.MonkeyPatch) -> None:
             'from_block': 10, 'to_block': 20, 'segments': 2,
         }
         return BackendOutcome(
-            ok=True, result={'intervals': [{'opening': {'block_number': 10}}]},
+            ok=True, result={
+                'bucket': DIAGNOSIS['bucket'],
+                'intervals': [{
+                    'opening': {'block_number': 10}, 'closing': {'block_number': 20},
+                }],
+            },
             message='', status_code=HTTPStatus.OK,
         )
 
@@ -1022,8 +1027,14 @@ def test_interval_references(monkeypatch: pytest.MonkeyPatch) -> None:
     compare = accounting.reconcile_balance_interval
     assert compare(bucket, 10, 20)['error']['type'] == 'invalid_input'
     assert compare(bucket, left, 'unknown')['error']['type'] == 'unknown_reference'
+    wrong_chain = registry.block_reference('optimism', 20)
+    assert compare(bucket, left, wrong_chain)['error']['type'] == 'unknown_reference'
     result = compare(bucket, left, right, 2)['result']
-    assert result['intervals'] == [{'opening': {'block_ref': left}}]
+    assert result['intervals'] == [{
+        'opening': {'block_ref': left}, 'closing': {'block_ref': right},
+    }]
+    assert TEST_ADDR1 not in str(result)
     assert result['bucket_ref'] == bucket
     monkeypatch.setattr(accounting, '_privacy_mode', lambda: 'balanced')
+    assert compare(bucket, left, right, 2)['error']['type'] == 'invalid_input'
     assert compare(bucket, 10, 20, 2)['result']['intervals'][0]['opening'] == {'block_number': 10}

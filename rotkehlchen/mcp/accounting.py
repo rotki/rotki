@@ -422,7 +422,10 @@ def reconcile_balance_interval(
             elif mode != 'strict' and isinstance(block, int):
                 interval[key] = block
             else:
-                return error_result('invalid_input', 'Use block references only in strict mode')
+                return error_result(
+                    'invalid_input',
+                    'Use block references in strict mode and block numbers in other modes',
+                )
         return _query_wallet(bucket, interval=interval)
 
     return _call(run)
