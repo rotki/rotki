@@ -230,7 +230,7 @@ vi.mock('@/modules/history/data-issues/use-data-issues-summary', () => ({
       actionableCount: ref(0),
       baselineTotal: ref(state.baselineTotal),
       confirmedCount: ref(0),
-      counts: ref({ open: state.profileOpen }),
+      counts: ref({ open: 0 }),
       dismissInlinePanels: table.dismissInlinePanels,
       refreshSummary: vi.fn().mockResolvedValue(undefined),
       summaryFailed: ref(state.summaryFailed),
@@ -246,6 +246,7 @@ vi.mock('@/modules/history/data-issues/use-data-issues-health', () => ({
     isWaitingForProcessing: ref(state.isWaitingForProcessing),
     processingStatus: ref(state.processingStatus),
     processNow: spies.processNow,
+    profileOpen: ref(state.profileOpen),
     refreshHealth: spies.refreshHealth,
   }),
 }));

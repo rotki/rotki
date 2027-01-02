@@ -985,13 +985,17 @@ def test_circles_price_inbox(rotkehlchen_api_server: APIServer) -> None:
         price_map={(wrapper, Timestamp(1700000200)): 2},
     )
     url = api_url_for(rotkehlchen_api_server, 'dataissuesresource')
-    for resource in ('dataissuesresource', 'dataissuesdiagnosisresource'):
-        inbox = assert_proper_sync_response_with_result(requests.get(
-            api_url_for(rotkehlchen_api_server, resource), params={'limit': 1, 'offset': 0},
-        ))
-        assert inbox['entries_found'] == 1
-        assert inbox['entries'][0]['event_identifier'] == other
-    assert get_accounting_health(database)['issues']['open_total'] == 1
+    inbox = assert_proper_sync_response_with_result(requests.get(
+        url, params={'limit': 1, 'offset': 0},
+    ))
+    assert inbox['entries_found'] == 1
+    assert inbox['entries'][0]['event_identifier'] == other
+    diagnostics = assert_proper_sync_response_with_result(requests.get(
+        api_url_for(rotkehlchen_api_server, 'dataissuesdiagnosisresource'),
+    ))
+    assert diagnostics['entries_found'] == 2
+    assert {row['event_identifier'] for row in diagnostics['entries']} == {receipt, other}
+    assert get_accounting_health(database)['issues']['open_total'] == 2
     baseline = assert_proper_sync_response_with_result(requests.get(
         url, params={'state': ','.join(IssueState)},
     ))
