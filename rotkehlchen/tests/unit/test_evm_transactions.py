@@ -9,10 +9,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from rotkehlchen.api.result import FailResult
 from rotkehlchen.api.services.transactions import TransactionsService
 from rotkehlchen.api.websockets.typedefs import TransactionStatusStep, WSMessageType
 from rotkehlchen.assets.asset import Asset
-from rotkehlchen.chain.accounts import BlockchainAccountData
+from rotkehlchen.chain.accounts import BlockchainAccountData, OptionalBlockchainAccount
 from rotkehlchen.chain.ethereum.constants import EVM_INDEXERS_NODE
 from rotkehlchen.chain.evm.node_inquirer import DEGRADED_INDEXERS, QueryEnd
 from rotkehlchen.chain.evm.transactions import (
@@ -2584,6 +2585,34 @@ def test_sync_resolves_its_end_once(
                     cursor=cursor,
                     name=f'{inquirer.blockchain.to_range_prefix(prefix)}_{address}',
                 ) == (start_ts, end_ts)
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_multichain_sync_requires_every_chain_to_recover(reverse: bool) -> None:
+    rotki = MagicMock()
+    managers = {}
+    accounts = []
+    for chain, cause in (
+            (SupportedBlockchain.ETHEREUM, FailureCause.NETWORK),
+            (SupportedBlockchain.OPTIMISM, FailureCause.AUTH),
+    ):
+        managers[chain] = MagicMock()
+        managers[chain].query_transactions.side_effect = IncompleteTransactionsQuery(
+            f'Incomplete {chain} history.', cause=cause,
+        )
+        accounts.append(OptionalBlockchainAccount(chain, make_evm_address()))
+
+    rotki.chains_aggregator.get_chain_manager.side_effect = lambda blockchain: managers[blockchain]
+    result = TransactionsService(rotki).refresh_transactions(
+        from_timestamp=Timestamp(0),
+        to_timestamp=Timestamp(100),
+        accounts=accounts[::-1] if reverse else accounts,
+    )
+    assert isinstance(result, FailResult)
+    assert result.status == 503
+    assert result.cause == FailureCause.AUTH
+    for chain in managers:
+        assert f'Incomplete {chain} history.' in result.message
 
 
 @pytest.mark.parametrize(('internal_cause', 'expected'), [

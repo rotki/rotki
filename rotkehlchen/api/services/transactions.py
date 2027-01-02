@@ -47,6 +47,7 @@ from rotkehlchen.errors.misc import (
     InputError,
     RemoteError,
     cause_of,
+    required_cause,
 )
 from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.externalapis.gnosispay import GnosisPay
@@ -618,6 +619,7 @@ class TransactionsService:
         }
         wait(list(tasks.values()))
 
+        incomplete: list[IncompleteTransactionsQuery] = []
         for blockchain, task in tasks.items():
             if (chain_exception := exception_of(task)) is None:
                 continue
@@ -629,13 +631,8 @@ class TransactionsService:
                     result=False,
                 )
             if isinstance(chain_exception, IncompleteTransactionsQuery):
-                # a status of its own, so the frontend can tell it from an unreachable backend
-                return FailResult(
-                    str(chain_exception),
-                    HTTPStatus.SERVICE_UNAVAILABLE,
-                    chain_exception.cause,
-                    result=False,
-                )
+                incomplete.append(chain_exception)
+                continue
             if isinstance(chain_exception, RemoteError):
                 return FailResult(
                     str(chain_exception),
@@ -651,6 +648,14 @@ class TransactionsService:
                     result=False,
                 )
             raise chain_exception
+
+        if incomplete:
+            return FailResult(
+                ' '.join(map(str, incomplete)),
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                required_cause({error.cause for error in incomplete}),
+                result=False,
+            )
 
         return OkResult(True)
 
