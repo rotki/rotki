@@ -17201,8 +17201,9 @@ vouched for.
       An apparent omission can be an event outside the window. A possible duplicate
       needs manual review. The reward_checks list flags fee recipients missing a local
       block group and lists recorded reward events for follow-up balance checks.
+      A null fee_recipient means the provider omitted recipient evidence.
     :statuscode 400: Invalid range or address
-    :statuscode 502: Block or withdrawal data unavailable
+    :statuscode 502: Block or withdrawal data unavailable or inconsistent
 
   .. http:get:: /api/(version)/data_issues/diagnostics/health
 

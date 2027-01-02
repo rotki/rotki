@@ -12,7 +12,7 @@ from rotkehlchen.errors.serialization import DeserializationError
 from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.diagnostics import get_processing_state
 from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
-from rotkehlchen.history.events.structures.eth2 import EthBlockEvent
+from rotkehlchen.history.events.structures.types import HistoryEventSubType
 from rotkehlchen.serialization.deserialize import deserialize_evm_address
 from rotkehlchen.types import TimestampMS
 from rotkehlchen.utils.misc import from_gwei
@@ -35,50 +35,68 @@ class Withdrawal(NamedTuple):
 def _quantity(value: object) -> int:
     if isinstance(value, str) and value.startswith('0x'):
         value = int(value, 16)
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise ValueError('Expected unsigned RPC quantity')
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < 2**64:
+        raise ValueError('Expected uint64 RPC quantity')
     return value
 
 
-def read_withdrawals(
+def _block_hash(value: object) -> bytes:
+    """Web3 returns parentHash as bytes, while indexers return hex strings."""
+    if isinstance(value, str) and value.startswith('0x'):
+        value = bytes.fromhex(value[2:])
+    if not isinstance(value, bytes) or len(value) != 32:
+        raise ValueError('Invalid block hash')
+    return value
+
+
+def _read_blocks(
         node: EvmNodeInquirer,
         address: ChecksumEvmAddress,
-        block_number: int,
-) -> tuple[TimestampMS, list[Withdrawal], bool | None]:
-    """Only request the block by number. An omitted withdrawal list is missing evidence."""
-    try:
-        block = node.get_block_by_number(num=block_number, full_transactions=False)
-        if (
-            _quantity(block['number']) != block_number or
-            not isinstance(block['withdrawals'], list)
-        ):
-            raise ValueError('Missing withdrawal evidence')
-        timestamp = TimestampMS(_quantity(block['timestamp']) * 1000)
-        if not 0 < timestamp < 2**63:
-            raise ValueError('Invalid block time')
-        miner = block.get('miner')
-        fee_recipient = (
-            deserialize_evm_address(miner) == address if isinstance(miner, str) else None
-        )
-        entries = []
-        seen: set[int] = set()
-        for row in block['withdrawals']:
-            if not isinstance(row, Mapping) or not isinstance(row['address'], str):
-                raise ValueError('Malformed withdrawal')
-            index = _quantity(row['index'])
-            if index in seen:
-                raise ValueError('Duplicate withdrawal index')
-            seen.add(index)
-            if deserialize_evm_address(row['address']) == address:
-                entries.append(Withdrawal(
-                    block_number, timestamp, _quantity(row['validatorIndex']),
-                    from_gwei(_quantity(row['amount'])),
-                ))
-    except (KeyError, ValueError, TypeError, DeserializationError, BlockNotFound) as e:
-        raise RemoteError(
-            'Incomplete execution block withdrawal data', cause=FailureCause.BAD_DATA,
-        ) from e
-    return timestamp, entries, fee_recipient
+        from_block: int,
+        to_block: int,
+) -> tuple[dict[int, TimestampMS], list[Withdrawal], dict[int, bool | None]]:
+    """Check the whole withdrawal sequence before filtering by recipient."""
+    times: dict[int, TimestampMS] = {}
+    withdrawals: list[Withdrawal] = []
+    fee_recipients: dict[int, bool | None] = {}
+    previous_hash = previous_index = None
+    for number in range(from_block, to_block + 1):
+        checkpoint()
+        try:
+            block = node.get_block_by_number(num=number, full_transactions=False)
+            if _quantity(block['number']) != number or not isinstance(block['withdrawals'], list):
+                raise ValueError('Missing withdrawal evidence')
+            timestamp = TimestampMS(_quantity(block['timestamp']) * 1000)
+            if not 0 < timestamp < 2**63:
+                raise ValueError('Invalid block time')
+            if previous_hash is not None and (
+                _block_hash(block['parentHash']) != previous_hash or timestamp <= times[number - 1]
+            ):
+                raise ValueError('Inconsistent execution blocks')
+            previous_hash = _block_hash(block['hash'])
+            times[number] = timestamp
+            miner = block.get('miner')
+            fee_recipients[number] = (
+                deserialize_evm_address(miner) == address if isinstance(miner, str) else None
+            )
+            for row in block['withdrawals']:
+                if not isinstance(row, Mapping) or not isinstance(row['address'], str):
+                    raise ValueError('Malformed withdrawal')
+                index = _quantity(row['index'])
+                if previous_index is not None and index != previous_index + 1:
+                    raise ValueError('Discontinuous withdrawal indices')
+                previous_index = index
+                validator = _quantity(row['validatorIndex'])
+                if (amount := _quantity(row['amount'])) == 0:
+                    raise ValueError('Zero withdrawal amount')
+                if deserialize_evm_address(row['address']) == address:
+                    withdrawals.append(Withdrawal(number, timestamp, validator, from_gwei(amount)))
+        except (KeyError, ValueError, TypeError, DeserializationError, BlockNotFound) as e:
+            raise RemoteError(
+                f'Incomplete withdrawal data for block {number}: {e}', cause=FailureCause.BAD_DATA,
+            ) from e
+
+    return times, withdrawals, fee_recipients
 
 
 def reconcile_eth_staking(
@@ -92,30 +110,26 @@ def reconcile_eth_staking(
     if not 1 <= from_block <= to_block < from_block + MAX_STAKING_BLOCKS:
         raise InputError('Invalid staking scan range')
 
-    times: dict[int, TimestampMS] = {}
-    withdrawals: list[Withdrawal] = []
-    fee_recipients: dict[int, bool | None] = {}
-    for number in range(from_block, to_block + 1):
-        checkpoint()
-        timestamp, entries, fee_recipients[number] = read_withdrawals(node, address, number)
-        if number > from_block and timestamp <= times[number - 1]:
-            raise RemoteError('Inconsistent block timestamps', cause=FailureCause.BAD_DATA)
-        times[number] = timestamp
-        withdrawals.extend(entries)
-
+    times, withdrawals, fee_recipients = _read_blocks(node, address, from_block, to_block)
     local: dict[int, list[tuple[int, int, FVal]]] = defaultdict(list)
     with database.conn.read_snapshot_ctx() as cursor:
         processing = get_processing_state(cursor, database)
-        reward_groups = {
-            EthBlockEvent.form_group_identifier(number): number for number in times
-        }
+        # Group names can be customized. Use the recorded proposal block to find
+        # both the block events and any MEV payments grouped with them.
         local_rewards: dict[int, list[int]] = defaultdict(list)
-        for group, identifier in cursor.execute(
-            f'SELECT group_identifier, identifier FROM history_events WHERE location_label=? '
-            f'AND group_identifier IN ({",".join("?" * len(reward_groups))})',
-            (address, *reward_groups),
+        for number, identifier in cursor.execute(
+            """SELECT DISTINCT s.is_exit_or_blocknumber, r.identifier FROM history_events h
+            JOIN eth_staking_events_info s ON s.identifier=h.identifier
+            JOIN history_events r ON r.group_identifier=h.group_identifier
+            WHERE h.entry_type=? AND s.is_exit_or_blocknumber BETWEEN ? AND ?
+            AND r.location_label=? AND (r.identifier=h.identifier OR
+                (r.entry_type=? AND r.subtype=?))
+            ORDER BY s.is_exit_or_blocknumber, r.identifier""",
+            (HistoryBaseEntryType.ETH_BLOCK_EVENT.serialize_for_db(), from_block, to_block,
+             address, HistoryBaseEntryType.EVM_EVENT.serialize_for_db(),
+             HistoryEventSubType.MEV_REWARD.serialize()),
         ):
-            local_rewards[reward_groups[group]].append(identifier)
+            local_rewards[number].append(identifier)
         tracked = {idx for idx, in cursor.execute(
             'SELECT validator_index FROM eth2_validators WHERE validator_index IS NOT NULL',
         )}
@@ -166,8 +180,11 @@ def reconcile_eth_staking(
                 local_amount=str(amount),
                 local_timestamp_ms=local_ts,
             )
-        else:
-            result['status'] = 'ambiguous' if candidates else 'missing_in_window'
+
+    # A later unique match may consume the last row for this validator.
+    for entry, result in unmatched:
+        if 'status' not in result:
+            result['status'] = 'ambiguous' if local[entry.validator_index] else 'missing_in_window'
 
     for validator, rows in local.items():
         for event_id, ts, amount in rows:
@@ -196,6 +213,6 @@ def reconcile_eth_staking(
                 else 'unverified'
             ),
         } for number, recipient in fee_recipients.items()
-            if recipient or number in local_rewards],
+            if recipient is not False or number in local_rewards],
         'entries': results,
     }
