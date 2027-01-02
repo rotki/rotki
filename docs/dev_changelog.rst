@@ -7,6 +7,11 @@ This changelog documents API changes, schema modifications, and other developer-
 Unreleased
 ==========
 
+Historical balance interval checks
+----------------------------------
+
+The new premium endpoint ``POST /api/1/balances/historical/onchain/interval`` and MCP tool ``reconcile_balance_interval`` compare archive changes with a single local replay across bounded checkpoints.
+
 Incomplete EVM transaction syncs
 ---------------------------------
 

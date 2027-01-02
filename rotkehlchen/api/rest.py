@@ -207,6 +207,7 @@ from rotkehlchen.history.data_issues.diagnostics import (
     make_bucket,
     trace_bucket,
 )
+from rotkehlchen.history.data_issues.interval import reconcile_balance_interval
 from rotkehlchen.history.data_issues.manager import (
     DataIssuesManager,
     make_auto_remediation_attempt,
@@ -5097,6 +5098,32 @@ class RestAPI:
             FailureCause.UNSUPPORTED,
             result={'code': 'archive_node_required'},
         )
+
+    @async_api_call()
+    def reconcile_balance_interval(
+            self,
+            evm_chain: EVM_CHAIN_IDS_WITH_TRANSACTIONS_TYPE,
+            address: ChecksumEvmAddress,
+            asset: Asset,
+            from_block: int,
+            to_block: int,
+            segments: int,
+    ) -> ApiResult:
+        manager = self.rotkehlchen.chains_aggregator.get_evm_manager(chain_id=evm_chain)
+        if not manager.node_inquirer.has_archive_node():
+            return self._archive_node_required(evm_chain)
+
+        try:
+            return OkResult(reconcile_balance_interval(
+                self.rotkehlchen.data.db, manager, address, asset, from_block, to_block, segments,
+            ))
+        except RemoteError as e:
+            return FailResult(
+                'Unable to read archive checkpoints', HTTPStatus.CONFLICT, e.cause,
+                result={'code': 'archive_data_unavailable'},
+            )
+        except InputError as e:
+            return FailResult(str(e), HTTPStatus.CONFLICT, FailureCause.INVALID_INPUT)
 
     @async_api_call()
     def compare_onchain_balance_changes(

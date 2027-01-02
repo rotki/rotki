@@ -999,3 +999,31 @@ def test_nft_checks_require_token_specific_balances(monkeypatch: pytest.MonkeyPa
     result = accounting.find_balance_divergence(bucket_ref=multi)['result']
     assert result['first_diverged']['block_number'] == 42
     assert 'next_actions' not in result
+
+
+def test_interval_references(monkeypatch: pytest.MonkeyPatch) -> None:
+    registry = get_reference_registry()
+    bucket = registry.bucket_reference(DIAGNOSIS['bucket'])
+    left, right = (registry.block_reference('ethereum', n) for n in (10, 20))
+
+    def query(endpoint: str, **kwargs: Any) -> BackendOutcome:
+        assert endpoint == 'balances/historical/onchain/interval'
+        assert kwargs['json_data'] == {
+            'address': TEST_ADDR1, 'asset': USDC, 'evm_chain': 'ethereum',
+            'from_block': 10, 'to_block': 20, 'segments': 2,
+        }
+        return BackendOutcome(
+            ok=True, result={'intervals': [{'opening': {'block_number': 10}}]},
+            message='', status_code=HTTPStatus.OK,
+        )
+
+    monkeypatch.setattr(accounting, '_privacy_mode', lambda: 'strict')
+    monkeypatch.setattr(accounting, 'query_backend', query)
+    compare = accounting.reconcile_balance_interval
+    assert compare(bucket, 10, 20)['error']['type'] == 'invalid_input'
+    assert compare(bucket, left, 'unknown')['error']['type'] == 'unknown_reference'
+    result = compare(bucket, left, right, 2)['result']
+    assert result['intervals'] == [{'opening': {'block_ref': left}}]
+    assert result['bucket_ref'] == bucket
+    monkeypatch.setattr(accounting, '_privacy_mode', lambda: 'balanced')
+    assert compare(bucket, 10, 20, 2)['result']['intervals'][0]['opening'] == {'block_number': 10}

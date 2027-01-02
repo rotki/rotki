@@ -69,7 +69,7 @@ from rotkehlchen.tasks.historical_balances import (
     is_harvest_exit,
     staking_reward,
 )
-from rotkehlchen.types import SPAM_PROTOCOL, EventMetricKey, TimestampMS
+from rotkehlchen.types import SPAM_PROTOCOL, EventMetricKey, Timestamp, TimestampMS
 from rotkehlchen.utils.misc import ts_now
 
 if TYPE_CHECKING:
@@ -536,10 +536,11 @@ def _order_trace_events(
         ))
 
 
-def _trace_rows(
+def replay_bucket(
         database: DBHandler,
         bucket: Bucket,
         from_ts: TimestampMS | None = None,
+        to_ts: Timestamp | None = None,
 ) -> tuple[list[dict[str, Any]], BucketStop | None, dict[str, Any]]:
     """Replay the events of one bucket the way the processor applies them, without writing.
 
@@ -573,6 +574,7 @@ def _trace_rows(
         ],
         location=location,
         assets=assets,
+        to_ts=to_ts,
         exclude_ignored_assets=True,
     )
     with database.conn.read_ctx() as cursor:
@@ -706,7 +708,7 @@ def trace_bucket(
     Without an explicit offset the page starts a few rows before the stop, when there is one,
     so the event that stopped the bucket and what led to it come first.
     """
-    rows, stop, summary = _trace_rows(database=database, bucket=bucket, from_ts=from_ts)
+    rows, stop, summary = replay_bucket(database=database, bucket=bucket, from_ts=from_ts)
     limit = min(max(limit, 1), MAX_TRACE_PAGE_SIZE)
     stop_index = next((idx for idx, row in enumerate(rows) if row['status'] == 'stop'), None)
     if offset is None:
@@ -963,7 +965,7 @@ def _explain_bucket_stop_issue(
         if effect_bucket == bucket
     ]
 
-    rows, stop, summary = _trace_rows(database=database, bucket=bucket)
+    rows, stop, summary = replay_bucket(database=database, bucket=bucket)
     stop_matches_issue = (
         stop is not None and
         stop.event_identifier == event_identifier and
