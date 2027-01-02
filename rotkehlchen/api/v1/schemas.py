@@ -143,6 +143,7 @@ from rotkehlchen.history.data_issues.reconciliation import (
     MAX_PAGE_SIZE as MAX_RECONCILIATION_PAGE_SIZE,
 )
 from rotkehlchen.history.data_issues.remediation.plans import APPROVAL_METHODS, PlanKind
+from rotkehlchen.history.data_issues.staking import MAX_STAKING_BLOCKS
 from rotkehlchen.history.events.structures.asset_movement import (
     AssetMovement,
     AssetMovementExtraData,
@@ -5655,6 +5656,19 @@ class OnchainWalletSchema(AsyncQueryArgumentSchema):
             )
         if 'block_number' in data and token.token_kind != TokenKind.ERC20:
             raise ValidationError('Expected an ERC20 or native asset', field_name='asset')
+
+
+class StakingReconciliationSchema(AsyncQueryArgumentSchema):
+    address = EvmAddressField(required=True)
+    from_block = fields.Integer(required=True, strict=True, validate=validate.Range(min=1))
+    to_block = fields.Integer(
+        required=True, strict=True, validate=validate.Range(min=1, max=2**63 - 1),
+    )
+
+    @validates_schema
+    def validate_range(self, data: dict[str, Any], **_kwargs: Any) -> None:
+        if not 0 <= data['to_block'] - data['from_block'] < MAX_STAKING_BLOCKS:
+            raise ValidationError(f'Provide one to {MAX_STAKING_BLOCKS} consecutive blocks')
 
 
 class OnchainHistoricalBalanceDivergenceSchema(OnchainWalletSchema):

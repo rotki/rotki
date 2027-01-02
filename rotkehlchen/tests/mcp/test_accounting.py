@@ -669,6 +669,41 @@ def test_explain_exchange_transfer_match_sanitizes_metadata_and_candidates(
 
 
 @pytest.mark.parametrize('mode', ['balanced', 'strict', 'raw'])
+def test_staking_privacy(monkeypatch: pytest.MonkeyPatch, mode: PrivacyMode) -> None:
+    registry = get_reference_registry()
+    bucket = registry.bucket_reference(DIAGNOSIS['bucket'] | {'asset': 'ETH'})
+    block = registry.block_reference('ethereum', 42)
+
+    def query(endpoint: str, **kwargs: Any) -> BackendOutcome:
+        assert endpoint == 'data_issues/diagnostics/eth_staking'
+        assert kwargs['json_data'] == {'from_block': 42, 'to_block': 42, 'address': TEST_ADDR1}
+        return BackendOutcome(
+            ok=True, status_code=HTTPStatus.OK, message='',
+            result={
+                'location': 'ethereum', 'entries': [{'validator_index': 7, 'block_number': 42}],
+            },
+        )
+
+    monkeypatch.setattr(accounting, '_privacy_mode', lambda: mode)
+    monkeypatch.setattr(accounting, 'query_backend', query)
+    check = accounting.reconcile_eth_staking
+    boundary = block if mode == 'strict' else 42
+    entry, = check(bucket, boundary, boundary)['result']['entries']
+    if mode == 'strict':
+        assert entry['block_ref'] == block and 'block_number' not in entry
+        assert check(bucket, 42, 42)['error']['type'] == 'invalid_input'
+    else:
+        assert entry['block_number'] == 42
+    if mode == 'raw':
+        assert entry['validator_index'] == 7
+    else:
+        assert entry['validator_index'].startswith('anon_')
+    assert check(registry.bucket_reference(DIAGNOSIS['bucket']), 42, 42)['error']['type'] == (
+        'unsupported_bucket'
+    )
+
+
+@pytest.mark.parametrize('mode', ['balanced', 'strict', 'raw'])
 def test_onchain_investigation(monkeypatch: pytest.MonkeyPatch, mode: PrivacyMode) -> None:
     calls: list[dict[str, Any]] = []
     bucket = DIAGNOSIS['bucket'] | {'location': 'arbitrum one', 'asset': 'ETH'}

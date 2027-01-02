@@ -414,6 +414,37 @@ def inspect_transaction(group_identifier: str) -> dict[str, Any]:
     ))
 
 
+def reconcile_eth_staking(
+        bucket_ref: str,
+        from_block: int | str,
+        to_block: int | str,
+) -> dict[str, Any]:
+    def run(mode: PrivacyMode) -> BackendOutcome | dict[str, Any]:
+        registry = get_reference_registry()
+        bucket = registry.resolve_bucket(bucket_ref)
+        if (
+            bucket['location'] != 'ethereum' or bucket['asset'] != 'ETH' or
+            bucket['protocol'] or not bucket['location_label']
+        ):
+            return error_result('unsupported_bucket', 'Select an Ethereum ETH wallet')
+        body = {'address': bucket['location_label']}
+        for key, block in (('from_block', from_block), ('to_block', to_block)):
+            if mode == 'strict' and isinstance(block, str):
+                body[key] = registry.resolve_block(block, bucket['location'])
+            elif mode != 'strict' and isinstance(block, int):
+                body[key] = block
+            else:
+                return error_result('invalid_input', 'Use block references only in strict mode')
+        return query_backend(
+            endpoint='data_issues/diagnostics/eth_staking',
+            method='POST',
+            json_data=body,
+            timeout=DIAGNOSIS_TIMEOUT_SECONDS,
+        )
+
+    return _call(run)
+
+
 def explain_bridge_match(event_identifier: int) -> dict[str, Any]:
     return _call(lambda _: query_backend(
         endpoint='data_issues/diagnostics/bridge_match',

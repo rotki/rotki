@@ -193,6 +193,8 @@ def sanitize(
     ``issue_ui_route`` that opens it in rotki, in every privacy mode. In raw mode everything
     naming a transaction also gets the ``ui_route`` that opens it in rotki.
     """
+    if key == 'validator_index' and privacy_mode != 'raw' and isinstance(value, int):
+        return _registry.reference(f'validator:{value}')
     if isinstance(value, dict):
         location = value.get('location', location)
         is_ignore_action = value.get('action') in ('ignore_action', 'ignore_group')

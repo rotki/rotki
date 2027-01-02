@@ -1,0 +1,201 @@
+"""Compare recipient withdrawals with execution payloads without running the sync machinery."""
+from collections import defaultdict
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, Final, NamedTuple
+
+from web3.exceptions import BlockNotFound
+
+from rotkehlchen.concurrency import checkpoint
+from rotkehlchen.errors.cause import FailureCause
+from rotkehlchen.errors.misc import InputError, RemoteError
+from rotkehlchen.errors.serialization import DeserializationError
+from rotkehlchen.fval import FVal
+from rotkehlchen.history.data_issues.diagnostics import get_processing_state
+from rotkehlchen.history.events.structures.base import HistoryBaseEntryType
+from rotkehlchen.history.events.structures.eth2 import EthBlockEvent
+from rotkehlchen.serialization.deserialize import deserialize_evm_address
+from rotkehlchen.types import TimestampMS
+from rotkehlchen.utils.misc import from_gwei
+
+if TYPE_CHECKING:
+    from rotkehlchen.chain.evm.node_inquirer import EvmNodeInquirer
+    from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.types import ChecksumEvmAddress
+
+MAX_STAKING_BLOCKS: Final = 32
+
+
+class Withdrawal(NamedTuple):
+    block_number: int
+    timestamp_ms: TimestampMS
+    validator_index: int
+    amount: FVal
+
+
+def _quantity(value: object) -> int:
+    if isinstance(value, str) and value.startswith('0x'):
+        value = int(value, 16)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError('Expected unsigned RPC quantity')
+    return value
+
+
+def read_withdrawals(
+        node: EvmNodeInquirer,
+        address: ChecksumEvmAddress,
+        block_number: int,
+) -> tuple[TimestampMS, list[Withdrawal], bool | None]:
+    """Only request the block by number. An omitted withdrawal list is missing evidence."""
+    try:
+        block = node.get_block_by_number(num=block_number, full_transactions=False)
+        if (
+            _quantity(block['number']) != block_number or
+            not isinstance(block['withdrawals'], list)
+        ):
+            raise ValueError('Missing withdrawal evidence')
+        timestamp = TimestampMS(_quantity(block['timestamp']) * 1000)
+        if not 0 < timestamp < 2**63:
+            raise ValueError('Invalid block time')
+        miner = block.get('miner')
+        fee_recipient = (
+            deserialize_evm_address(miner) == address if isinstance(miner, str) else None
+        )
+        entries = []
+        seen: set[int] = set()
+        for row in block['withdrawals']:
+            if not isinstance(row, Mapping) or not isinstance(row['address'], str):
+                raise ValueError('Malformed withdrawal')
+            index = _quantity(row['index'])
+            if index in seen:
+                raise ValueError('Duplicate withdrawal index')
+            seen.add(index)
+            if deserialize_evm_address(row['address']) == address:
+                entries.append(Withdrawal(
+                    block_number, timestamp, _quantity(row['validatorIndex']),
+                    from_gwei(_quantity(row['amount'])),
+                ))
+    except (KeyError, ValueError, TypeError, DeserializationError, BlockNotFound) as e:
+        raise RemoteError(
+            'Incomplete execution block withdrawal data', cause=FailureCause.BAD_DATA,
+        ) from e
+    return timestamp, entries, fee_recipient
+
+
+def reconcile_eth_staking(
+        database: DBHandler,
+        node: EvmNodeInquirer,
+        address: ChecksumEvmAddress,
+        from_block: int,
+        to_block: int,
+) -> dict[str, Any]:
+    """Scan an inclusive range. Match exact rows first and preserve multiplicity."""
+    if not 1 <= from_block <= to_block < from_block + MAX_STAKING_BLOCKS:
+        raise InputError('Invalid staking scan range')
+
+    times: dict[int, TimestampMS] = {}
+    withdrawals: list[Withdrawal] = []
+    fee_recipients: dict[int, bool | None] = {}
+    for number in range(from_block, to_block + 1):
+        checkpoint()
+        timestamp, entries, fee_recipients[number] = read_withdrawals(node, address, number)
+        if number > from_block and timestamp <= times[number - 1]:
+            raise RemoteError('Inconsistent block timestamps', cause=FailureCause.BAD_DATA)
+        times[number] = timestamp
+        withdrawals.extend(entries)
+
+    local: dict[int, list[tuple[int, int, FVal]]] = defaultdict(list)
+    with database.conn.read_snapshot_ctx() as cursor:
+        processing = get_processing_state(cursor, database)
+        reward_groups = {
+            EthBlockEvent.form_group_identifier(number): number for number in times
+        }
+        local_rewards: dict[int, list[int]] = defaultdict(list)
+        for group, identifier in cursor.execute(
+            f'SELECT group_identifier, identifier FROM history_events WHERE location_label=? '
+            f'AND group_identifier IN ({",".join("?" * len(reward_groups))})',
+            (address, *reward_groups),
+        ):
+            local_rewards[reward_groups[group]].append(identifier)
+        tracked = {idx for idx, in cursor.execute(
+            'SELECT validator_index FROM eth2_validators WHERE validator_index IS NOT NULL',
+        )}
+        for event_id, ts, amount, validator in cursor.execute(
+            'SELECT h.identifier, h.timestamp, h.amount, s.validator_index FROM history_events h '
+            'JOIN eth_staking_events_info s ON s.identifier=h.identifier '
+            'WHERE h.entry_type=? AND h.location_label=? AND h.timestamp BETWEEN ? AND ? '
+            'ORDER BY h.timestamp, h.identifier',
+            (HistoryBaseEntryType.ETH_WITHDRAWAL_EVENT.serialize_for_db(), address,
+             times[from_block], times[to_block]),
+        ):
+            local[validator].append((event_id, ts, FVal(amount)))
+
+    results: list[dict[str, Any]] = []
+    unmatched = []
+    for entry in withdrawals:
+        candidates = local[entry.validator_index]
+        match = next((row for row in candidates if row[1:] == (entry.timestamp_ms, entry.amount)), None)  # noqa: E501
+        result = {
+            'validator_index': entry.validator_index,
+            'tracked': entry.validator_index in tracked,
+            'block_number': entry.block_number,
+            'amount': str(entry.amount),
+            'timestamp_ms': entry.timestamp_ms,
+        }
+        results.append(result)
+        if match is None:
+            unmatched.append((entry, result))
+        else:
+            candidates.remove(match)
+            result.update(status='matched', event_identifier=match[0])
+
+    for entry, result in unmatched:
+        candidates = local[entry.validator_index]
+        possible = [
+            row for row in candidates if row[1] == entry.timestamp_ms or row[2] == entry.amount
+        ]
+        if len(possible) == 1 and sum(
+            other.validator_index == entry.validator_index and
+            (other.timestamp_ms == possible[0][1] or other.amount == possible[0][2])
+            for other, _ in unmatched
+        ) == 1:
+            event_id, local_ts, amount = possible[0]
+            candidates.remove(possible[0])
+            result.update(
+                status='wrong_amount' if local_ts == entry.timestamp_ms else 'wrong_timestamp',
+                event_identifier=event_id,
+                local_amount=str(amount),
+                local_timestamp_ms=local_ts,
+            )
+        else:
+            result['status'] = 'ambiguous' if candidates else 'missing_in_window'
+
+    for validator, rows in local.items():
+        for event_id, ts, amount in rows:
+            results.append({
+                'status': 'possible_duplicate' if any(
+                    e.validator_index == validator and e.timestamp_ms == ts and e.amount == amount
+                    for e in withdrawals
+                ) else 'local_only',
+                'validator_index': validator,
+                'event_identifier': event_id,
+                'local_timestamp_ms': ts,
+                'local_amount': str(amount),
+            })
+
+    return {
+        'location': 'ethereum',
+        'processing': processing,
+        'blocks_checked': len(times),
+        'coverage': 'withdrawals_only',
+        'reward_checks': [{
+            'block_number': number,
+            'fee_recipient': recipient,
+            'event_identifiers': local_rewards.get(number, []),
+            'status': (
+                'fee_recipient_without_local_group' if recipient and number not in local_rewards
+                else 'unverified'
+            ),
+        } for number, recipient in fee_recipients.items()
+            if recipient or number in local_rewards],
+        'entries': results,
+    }

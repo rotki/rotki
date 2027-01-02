@@ -17186,6 +17186,24 @@ themselves are not returned. A flag is evidence, not a verdict, and an asset wit
 vouched for.
 
 
+  .. http:post:: /api/(version)/data_issues/diagnostics/eth_staking
+
+    Read-only premium comparison of execution block withdrawals with local Ethereum
+    withdrawal events. Checks the recipient even for untracked validators. This does
+    not verify block fees or MEV payments. No sync cursor or event is updated.
+
+    :reqjson string address: Withdrawal recipient
+    :reqjson integer from_block: First execution block, inclusive
+    :reqjson integer to_block: Last execution block, inclusive (at most 32 per call)
+    :reqjson boolean async_query: Optional asynchronous execution
+    :resjson object result: Processing revision, coverage, blocks checked and entries.
+      Matches use validator, time and amount. Ambiguous and local-only rows are retained.
+      An apparent omission can be an event outside the window. A possible duplicate
+      needs manual review. The reward_checks list flags fee recipients missing a local
+      block group and lists recorded reward events for follow-up balance checks.
+    :statuscode 400: Invalid range or address
+    :statuscode 502: Block or withdrawal data unavailable
+
   .. http:get:: /api/(version)/data_issues/diagnostics/health
 
     Whether the derived balances can be trusted. ``status`` is the first that applies of
