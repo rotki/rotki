@@ -22,6 +22,8 @@ Ethereum withdrawal reconciliation
 
 The premium endpoint ``POST /api/1/data_issues/diagnostics/eth_staking`` and the MCP tool ``reconcile_eth_staking`` compare execution payload withdrawals to history by recipient without advancing synchronization cursors. Strict mode returns adjacent block references for follow-up scans. In balanced and strict MCP analytics, use ``validator_index_hash`` to join a withdrawal to its opaque validator reference. Raw mode keeps the numeric index.
 
+The ``sync_missing_withdrawals`` remediation plan previews missing withdrawals from a single block. Applying the plan rechecks the approved withdrawals and adds them in one transaction. Verification reports whether the inserted events still match.
+
 NFT prices and token detection
 ------------------------------
 

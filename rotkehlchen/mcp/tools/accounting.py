@@ -294,11 +294,13 @@ async def explain_exchange_transfer_match(event_identifier: int) -> dict[str, An
 
 @register_tool(name='preview_remediation')
 async def preview_remediation(
-        kind: Literal['redecode', 'bridge_link'],
+        kind: Literal['redecode', 'bridge_link', 'sync_missing_withdrawals'],
         group_identifiers: list[str] | None = None,
         replace_customized: bool = False,
         bridge_event_identifier: int | None = None,
         matched_event_identifier: int | None = None,
+        bucket_ref: str | None = None,
+        block_number: int | str | None = None,
 ) -> dict[str, Any]:
     """Preview a bounded repair and save it as a plan. Nothing in the history changes.
 
@@ -308,6 +310,9 @@ async def preview_remediation(
       ``replace_customized`` is true; otherwise it is shown as ``blocked_by_customization``.
     - ``bridge_link``: link ``bridge_event_identifier`` with ``matched_event_identifier``. The
       candidate must be one ``explain_bridge_match`` reports as eligible.
+    - ``sync_missing_withdrawals`` adds missing non-exit withdrawals for a tracked Ethereum
+      ETH wallet. Supply bucket_ref and block_number from reconcile_eth_staking, using the
+      block reference in strict mode. Check other days for timestamp errors first.
 
     Returns the plan: per item the event-level diff, the exact ``bucket_effect_diff``, the
     affected buckets with their current stops and open issues, the remaining uncertainty and
@@ -320,6 +325,8 @@ async def preview_remediation(
         replace_customized=replace_customized,
         bridge_event_identifier=bridge_event_identifier,
         matched_event_identifier=matched_event_identifier,
+        bucket_ref=bucket_ref,
+        block_number=block_number,
     )
 
 
@@ -378,6 +385,7 @@ async def verify_remediation(plan_id: str) -> dict[str, Any]:
     ``not_reevaluated`` (no processing pass has covered the change yet: call again later) or
     ``not_applied``. It is read from the buckets' processing stops, never from issue states
     or job completion: a resolved or dismissed issue does not mean repaired data.
+    For withdrawals, a missing or changed event also yields ``not_repaired``.
     """
     return await asyncio.to_thread(accounting.verify_remediation_plan, plan_id=plan_id)
 

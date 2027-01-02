@@ -54,7 +54,7 @@ def _block_hash(value: object) -> bytes:
     return value
 
 
-def _read_blocks(
+def read_staking_blocks(
         node: EvmNodeInquirer,
         address: ChecksumEvmAddress,
         from_block: int,
@@ -152,7 +152,7 @@ def reconcile_eth_staking(
     if not 1 <= from_block <= to_block < from_block + MAX_STAKING_BLOCKS:
         raise InputError('Invalid staking scan range')
 
-    times, withdrawals, fee_recipients = _read_blocks(node, address, from_block, to_block)
+    times, withdrawals, fee_recipients = read_staking_blocks(node, address, from_block, to_block)
     local: dict[int, list[tuple[int, int, FVal]]] = defaultdict(list)
     with database.conn.read_snapshot_ctx() as cursor:
         processing = get_processing_state(cursor, database)

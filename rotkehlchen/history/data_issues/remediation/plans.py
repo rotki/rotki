@@ -16,9 +16,8 @@ Approval is not established here. The caller (the MCP server, through an elicita
 answers in their client) states how the plan was approved, and that statement is recorded in
 the audit trail with every transition of the plan.
 
-Two kinds of repair exist: redecoding transactions with the current decoders, and linking two
-legs of one bridge transfer. Nothing else can be written through a plan: no SQL, no synthetic
-opening balances, no tolerance changes and no issue dismissals.
+Plans can redecode transactions, link two legs of a bridge transfer or restore missing
+withdrawals from one execution block. They cannot set opening balances or dismiss issues.
 """
 import copy
 import hashlib
@@ -29,6 +28,8 @@ from collections import defaultdict
 from enum import StrEnum
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Final, cast
+
+from sqlcipher3 import dbapi2 as sqlcipher
 
 from rotkehlchen.concurrency import TaskCancelledError, checkpoint
 from rotkehlchen.constants import ZERO
@@ -48,6 +49,12 @@ from rotkehlchen.history.data_issues.diagnostics import (
     serialize_bucket,
     serialize_effects,
     serialize_event_summary,
+)
+from rotkehlchen.history.data_issues.remediation.withdrawals import (
+    check_withdrawals,
+    withdrawal_details,
+    withdrawal_events,
+    withdrawals_match,
 )
 from rotkehlchen.history.data_issues.transaction_diagnostics import (
     get_bridge_match_scope,
@@ -81,6 +88,8 @@ if TYPE_CHECKING:
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.fval import FVal
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
+    from rotkehlchen.history.events.structures.eth2 import EthWithdrawalEvent
+    from rotkehlchen.types import ChecksumEvmAddress
 
 logger = logging.getLogger(__name__)
 log = RotkehlchenLogsAdapter(logger)
@@ -93,6 +102,7 @@ APPROVAL_METHODS: Final = frozenset({'mcp_elicitation'})
 class PlanKind(StrEnum):
     REDECODE = 'redecode'
     BRIDGE_LINK = 'bridge_link'
+    SYNC_MISSING_WITHDRAWALS = 'sync_missing_withdrawals'
 
 
 class PlanState(StrEnum):
@@ -498,6 +508,66 @@ def _load_events(database: DBHandler, identifiers: list[int]) -> dict[int, Histo
         }
 
 
+def _withdrawal_item(
+        address: ChecksumEvmAddress,
+        block_number: int,
+        events: list[EthWithdrawalEvent],
+) -> dict[str, Any]:
+    withdrawals = [withdrawal_details(event) for event in events]
+    return {
+        'status': 'ready',
+        'location': 'ethereum',
+        'address': address,
+        'block_number': block_number,
+        'timestamp_ms': events[0].timestamp,
+        'withdrawals': withdrawals,
+        'saved_digest': _digest([block_number, withdrawals]),
+        'bucket_effect_diff': _effect_diff(
+            [], events, treat_eth2_as_eth=CachedSettings().get_entry('treat_eth2_as_eth') is True,
+        ),
+    }
+
+
+def _fetch_withdrawals(
+        chains_aggregator: ChainsAggregator,
+        address: ChecksumEvmAddress,
+        block_number: int,
+) -> list[EthWithdrawalEvent]:
+    try:
+        return withdrawal_events(chains_aggregator.ethereum.node_inquirer, address, block_number)
+    except RemoteError as e:
+        raise RemediationError(
+            'withdrawal_data_unavailable', 'Could not verify execution block withdrawals',
+        ) from e
+
+
+def preview_missing_withdrawals(
+        database: DBHandler,
+        chains_aggregator: ChainsAggregator,
+        address: ChecksumEvmAddress,
+        block_number: int,
+) -> dict[str, Any]:
+    try:
+        events = _fetch_withdrawals(chains_aggregator, address, block_number)
+        with database.conn.read_snapshot_ctx() as cursor:
+            check_withdrawals(database, cursor, address, events)
+    except InputError as e:
+        raise RemediationError('ineligible_withdrawals', str(e)) from e
+
+    item = _withdrawal_item(address, block_number, events)
+    return _finish_preview(
+        database=database,
+        kind=PlanKind.SYNC_MISSING_WITHDRAWALS,
+        items=[item],
+        affected=[effect['bucket'] for effect in item['bucket_effect_diff']],
+        uncertainty=[{
+            'code': 'check_other_days',
+            'detail': 'Refresh validator exit data and check other dates for withdrawals '
+                      'recorded on the wrong day before approving',
+        }],
+    )
+
+
 def preview_bridge_link(
         database: DBHandler,
         bridge_event_identifier: int,
@@ -672,6 +742,17 @@ def _check_evidence(database: DBHandler, plan: dict[str, Any]) -> str | None:
     return None
 
 
+def _check_expiry(database: DBHandler, plan: dict[str, Any]) -> None:
+    if plan['state'] == PlanState.EXPIRED or (
+        plan['state'] == PlanState.PENDING and plan['expires_at_ts_s'] < ts_now()
+    ):
+        _set_state(
+            database, plan['plan_id'], PlanState.EXPIRED, 'expired', {},
+            expected_state=PlanState.PENDING,
+        )
+        raise RemediationError('plan_expired', 'The plan expired. Preview it again')
+
+
 def apply_plan(
         database: DBHandler,
         chains_aggregator: ChainsAggregator,
@@ -687,14 +768,29 @@ def apply_plan(
         raise RemediationError('approval_required', 'The plan has not been approved')
 
     plan = get_plan(database, plan_id)
-    if plan['state'] == PlanState.EXPIRED:
-        _set_state(database, plan_id, PlanState.EXPIRED, 'expired', {}, expected_state=PlanState.PENDING)  # noqa: E501
-        raise RemediationError('plan_expired', 'The plan expired. Preview it again')
+    _check_expiry(database, plan)
     if plan['state'] != PlanState.PENDING:
         raise RemediationError('plan_not_pending', f'The plan is {plan["state"]}')
     if plan['plan']['applicable_items'] == 0:
         raise RemediationError('nothing_to_apply', 'No item of the plan can be applied')
-    if (stale_reason := _check_evidence(database, plan)) is not None:
+    withdrawals: list[EthWithdrawalEvent] = []
+    if plan['kind'] == PlanKind.SYNC_MISSING_WITHDRAWALS:
+        item = plan['plan']['items'][0]
+        address, number = item['address'], item['block_number']
+        try:
+            withdrawals = _fetch_withdrawals(chains_aggregator, address, number)
+            with database.conn.read_snapshot_ctx() as cursor:
+                check_withdrawals(database, cursor, address, withdrawals)
+            stale_reason = (
+                None if _withdrawal_item(address, number, withdrawals) == item
+                else 'The block withdrawals or their effects changed'
+            )
+        except InputError as e:
+            stale_reason = str(e)
+        _check_expiry(database, plan)
+    else:
+        stale_reason = _check_evidence(database, plan)
+    if stale_reason is not None:
         _set_state(database, plan_id, PlanState.STALE, 'stale', {'reason': stale_reason}, expected_state=PlanState.PENDING)  # noqa: E501
         raise RemediationError('plan_stale', f'{stale_reason}. Preview it again')
     if not _set_state(  # the state check makes a concurrent or repeated apply a no-op
@@ -712,6 +808,10 @@ def apply_plan(
     try:
         if plan['kind'] == PlanKind.REDECODE:
             _apply_redecode(database, chains_aggregator, plan, outcomes)
+        elif plan['kind'] == PlanKind.SYNC_MISSING_WITHDRAWALS:
+            outcomes.append(_apply_withdrawals(database, plan, withdrawals))
+            if _applied(outcomes) and (eth2 := chains_aggregator.get_module('eth2')) is not None:
+                eth2.performance_cache.clear()
         else:
             _apply_bridge_link(database, plan, outcomes)
         if (from_ts := _earliest_applied_ts(outcomes)) is not None:
@@ -822,6 +922,45 @@ def _apply_redecode(
         })
 
 
+def _apply_withdrawals(
+        database: DBHandler,
+        plan: dict[str, Any],
+        events: list[EthWithdrawalEvent],
+) -> dict[str, Any]:
+    events_db = DBHistoryEvents(database)
+    identifiers: list[int] = []
+    try:
+        with database.user_write() as cursor:
+            item = plan['plan']['items'][0]
+            accumulating = check_withdrawals(database, cursor, item['address'], events)
+            if plan['expires_at_ts_s'] < ts_now() or _withdrawal_item(
+                item['address'], item['block_number'], events,
+            ) != item:
+                raise InputError('The approved withdrawal plan is no longer valid')
+            for event in events:
+                if (identifier := events_db.add_history_event(cursor, event)) is None:
+                    raise InputError('A withdrawal already exists')
+                identifiers.append(identifier)
+            if not withdrawals_match(cursor, identifiers, item['withdrawals']):
+                raise InputError('Incomplete withdrawal batch')
+            if accumulating:
+                # The weekly PnL reader resumes after the newest cached week across all
+                # selected validators. A later row for any one of them can skip the repair.
+                cursor.execute(
+                    'DELETE FROM eth_validators_data_cache WHERE timestamp>=?',
+                    (events[0].timestamp,),
+                )
+    except (InputError, DeserializationError, sqlcipher.DatabaseError) as e:  # pylint: disable=no-member
+        log.error('Could not insert withdrawals', plan_id=plan['plan_id'], error=str(e))
+        return {'outcome': 'failed', 'reason': 'Could not add all withdrawals safely'}
+
+    return {
+        'outcome': 'applied',
+        'timestamp_ms': events[0].timestamp,
+        'event_identifiers': identifiers,
+    }
+
+
 def _apply_bridge_link(
         database: DBHandler,
         plan: dict[str, Any],
@@ -862,7 +1001,16 @@ def verify_plan(database: DBHandler, plan_id: str) -> dict[str, Any]:
     is ``not_reevaluated``, whatever the issues say. May raise NotFoundError.
     """
     plan = get_plan(database, plan_id)
-    with database.conn.read_ctx() as cursor:
+    if plan['state'] not in (PlanState.APPLIED, PlanState.PARTIALLY_APPLIED):
+        return plan | {'verification': {'verdict': 'not_applied'}}
+
+    with database.conn.read_snapshot_ctx() as cursor:
+        matches = None
+        if plan['kind'] == PlanKind.SYNC_MISSING_WITHDRAWALS:
+            matches = withdrawals_match(
+                cursor, plan['result']['items'][0]['event_identifiers'],
+                plan['plan']['items'][0]['withdrawals'],
+            )
         stops = get_bucket_stops(cursor)
         processing_state = get_processing_state(cursor=cursor, database=database)
         issue_states: dict[int, str] = {}
@@ -883,9 +1031,6 @@ def verify_plan(database: DBHandler, plan_id: str) -> dict[str, Any]:
         ) if row[0] not in ids and make_bucket_key(*row[1:5]) in {
             _bucket_key(bucket) for bucket in plan['plan']['affected_buckets']
         }}
-
-    if plan['state'] not in (PlanState.APPLIED, PlanState.PARTIALLY_APPLIED):
-        return plan | {'verification': {'verdict': 'not_applied'}}
 
     baseline_stops = {
         _bucket_key(entry['bucket']): entry for entry in plan['plan']['baseline']['stops']
@@ -959,6 +1104,10 @@ def verify_plan(database: DBHandler, plan_id: str) -> dict[str, Any]:
         'interpretation': 'The verdict comes from the bucket processing stops, not from issue '
                           'states: a dismissed or resolved issue does not mean repaired data',
     }
+    if matches is not None:
+        verification['withdrawals_match'] = matches
+        if not matches:
+            verification['verdict'] = verdict = 'not_repaired'
     if verdict != next((  # a caller polling for re-evaluation doesn't repeat the entry
         entry['details'].get('verdict') for entry in reversed(plan['audit'])
         if entry['action'] == 'verified'

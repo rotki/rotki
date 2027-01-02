@@ -4285,6 +4285,8 @@ class RemediationPlansResource(BaseMethodView):
             replace_customized: bool,
             bridge_event_identifier: int | None,
             matched_event_identifier: int | None,
+            address: ChecksumEvmAddress | None,
+            block_number: int | None,
     ) -> Response:
         return self.rest_api.create_remediation_plan(
             async_query=async_query,
@@ -4293,6 +4295,8 @@ class RemediationPlansResource(BaseMethodView):
             replace_customized=replace_customized,
             bridge_event_identifier=bridge_event_identifier,
             matched_event_identifier=matched_event_identifier,
+            address=address,
+            block_number=block_number,
         )
 
 

@@ -5292,9 +5292,24 @@ class RemediationPlanCreateSchema(AsyncQueryArgumentSchema):
     replace_customized = fields.Boolean(load_default=False)
     bridge_event_identifier = fields.Integer(load_default=None, validate=validate.Range(min=1))
     matched_event_identifier = fields.Integer(load_default=None, validate=validate.Range(min=1))
+    address = EvmAddressField(load_default=None)
+    block_number = fields.Integer(
+        load_default=None, strict=True, validate=validate.Range(min=1, max=2**63 - 1),
+    )
 
     @validates_schema
     def validate_kind_arguments(self, data: dict[str, Any], **_kwargs: Any) -> None:
+        if data['kind'] == PlanKind.SYNC_MISSING_WITHDRAWALS:
+            if data['address'] is None or data['block_number'] is None:
+                raise ValidationError('A withdrawal plan needs address and block_number')
+            if (
+                data['group_identifiers'] is not None or data['replace_customized'] or
+                data['bridge_event_identifier'] is not None or
+                data['matched_event_identifier'] is not None
+            ):
+                raise ValidationError('Only address and block_number select withdrawals')
+        elif data['address'] is not None or data['block_number'] is not None:
+            raise ValidationError('Only a withdrawal plan takes address and block_number')
         if data['kind'] == PlanKind.REDECODE and not data['group_identifiers']:
             raise ValidationError(
                 message='A redecode plan needs group_identifiers',
