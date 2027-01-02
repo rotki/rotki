@@ -2588,7 +2588,8 @@ def test_sync_resolves_its_end_once(
 
 
 @pytest.mark.parametrize('reverse', [False, True])
-def test_multichain_sync_requires_every_chain_to_recover(reverse: bool) -> None:
+@pytest.mark.parametrize('plain_error', [False, True])
+def test_multichain_sync_requires_every_chain_to_recover(reverse: bool, plain_error: bool) -> None:
     rotki = MagicMock()
     managers = {}
     accounts = []
@@ -2597,8 +2598,10 @@ def test_multichain_sync_requires_every_chain_to_recover(reverse: bool) -> None:
             (SupportedBlockchain.OPTIMISM, FailureCause.AUTH),
     ):
         managers[chain] = MagicMock()
-        managers[chain].query_transactions.side_effect = IncompleteTransactionsQuery(
-            f'Incomplete {chain} history.', cause=cause,
+        managers[chain].query_transactions.side_effect = (
+            RemoteError('private URL', cause=cause)
+            if plain_error and chain == SupportedBlockchain.ETHEREUM else
+            IncompleteTransactionsQuery(f'Incomplete {chain} history.', cause=cause)
         )
         accounts.append(OptionalBlockchainAccount(chain, make_evm_address()))
 
@@ -2609,19 +2612,22 @@ def test_multichain_sync_requires_every_chain_to_recover(reverse: bool) -> None:
         accounts=accounts[::-1] if reverse else accounts,
     )
     assert isinstance(result, FailResult)
-    assert result.status == 503
+    assert result.status == (502 if plain_error and not reverse else 503)
     assert result.cause == FailureCause.AUTH
+    assert 'private URL' not in result.message
     for chain in managers:
-        assert f'Incomplete {chain} history.' in result.message
+        assert str(chain) in result.message
 
 
-@pytest.mark.parametrize(('internal_cause', 'expected'), [
-    (FailureCause.RATE_LIMITED, FailureCause.RATE_LIMITED),
-    (FailureCause.AUTH, FailureCause.AUTH),
+@pytest.mark.parametrize(('internal_cause', 'extra', 'expected'), [
+    (FailureCause.RATE_LIMITED, None, FailureCause.RATE_LIMITED),
+    (FailureCause.AUTH, None, FailureCause.AUTH),
+    (FailureCause.AUTH, RemoteError('private URL', cause=FailureCause.NETWORK), FailureCause.AUTH),
 ])
 def test_incomplete_sync_preserves_required_causes(
         ethereum_manager: EthereumManager,
         internal_cause: FailureCause,
+        extra: RemoteError | None,
         expected: FailureCause,
 ) -> None:
     """Optional NFT failures must not change whether the failed account can recover."""
@@ -2636,7 +2642,7 @@ def test_incomplete_sync_preserves_required_causes(
                 FailureCause.NETWORK, internal_cause, FailureCause.NETWORK, FailureCause.BAD_DATA,
             )
         ]),
-        patch.object(transactions, 'get_chain_specific_multiaddress_data'),
+        patch.object(transactions, 'get_chain_specific_multiaddress_data', side_effect=extra),
         pytest.raises(IncompleteTransactionsQuery) as error,
     ):
         transactions.query_chain(Timestamp(0), end_ts, [make_evm_address()])

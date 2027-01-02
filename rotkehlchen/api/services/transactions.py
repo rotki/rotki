@@ -619,7 +619,7 @@ class TransactionsService:
         }
         wait(list(tasks.values()))
 
-        incomplete: list[IncompleteTransactionsQuery] = []
+        failures: dict[CHAINS_WITH_TRANSACTIONS_TYPE, RemoteError] = {}
         for blockchain, task in tasks.items():
             if (chain_exception := exception_of(task)) is None:
                 continue
@@ -630,16 +630,9 @@ class TransactionsService:
                     FailureCause.UNSUPPORTED,
                     result=False,
                 )
-            if isinstance(chain_exception, IncompleteTransactionsQuery):
-                incomplete.append(chain_exception)
-                continue
             if isinstance(chain_exception, RemoteError):
-                return FailResult(
-                    str(chain_exception),
-                    HTTPStatus.BAD_GATEWAY,
-                    chain_exception.cause,
-                    result=False,
-                )
+                failures[blockchain] = chain_exception
+                continue
             if isinstance(chain_exception, sqlcipher.OperationalError):  # pylint: disable=no-member
                 return FailResult(
                     str(chain_exception),
@@ -649,11 +642,19 @@ class TransactionsService:
                 )
             raise chain_exception
 
-        if incomplete:
+        if failures:
+            # Keep the first failure's HTTP status. Only incomplete-query messages are
+            # safe to include from other chains, since provider errors can contain URLs.
+            first = next(iter(failures.values()))
             return FailResult(
-                ' '.join(map(str, incomplete)),
-                HTTPStatus.SERVICE_UNAVAILABLE,
-                required_cause({error.cause for error in incomplete}),
+                str(first) if len(failures) == 1 else ' '.join(
+                    str(error) if isinstance(error, IncompleteTransactionsQuery)
+                    else f'Could not query {chain} transactions.'
+                    for chain, error in failures.items()
+                ),
+                HTTPStatus.SERVICE_UNAVAILABLE if isinstance(first, IncompleteTransactionsQuery)
+                else HTTPStatus.BAD_GATEWAY,
+                required_cause({error.cause for error in failures.values()}),
                 result=False,
             )
 

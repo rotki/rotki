@@ -787,7 +787,16 @@ class EvmTransactions(ABC):  # noqa: B024
                     ) is False
                 ]
 
-            self.get_chain_specific_multiaddress_data(addresses, query_end=query_end)
+            try:
+                self.get_chain_specific_multiaddress_data(addresses, query_end=query_end)
+            except RemoteError as e:
+                if not failed_addresses:
+                    raise
+
+                log.error(
+                    'Additional %s transaction query failed: %s', self.evm_inquirer.chain_name, e,
+                )
+                failure_causes.add(e.cause)
         if len(failed_addresses) != 0:  # the indexer errors were logged, not passed on
             raise IncompleteTransactionsQuery(
                 f'Could not query all {self.evm_inquirer.chain_name} transactions of '
