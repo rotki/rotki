@@ -10,7 +10,7 @@ from rotkehlchen.chain.evm.decoding.constants import ERC20_OR_ERC721_TRANSFER
 from rotkehlchen.chain.evm.types import string_to_evm_address
 from rotkehlchen.concurrency import TaskCancelledError
 from rotkehlchen.constants import ZERO
-from rotkehlchen.constants.assets import A_ETH, A_EUR, A_USDC
+from rotkehlchen.constants.assets import A_AAVE, A_ETH, A_EUR, A_LEND, A_USDC
 from rotkehlchen.db.cache import DBCacheStatic
 from rotkehlchen.db.constants import (
     HISTORY_MAPPING_KEY_STATE,
@@ -33,6 +33,7 @@ from rotkehlchen.history.data_issues.diagnostics import (
     list_data_issues,
     trace_bucket,
 )
+from rotkehlchen.history.data_issues.interval import reconcile_balance_interval
 from rotkehlchen.history.data_issues.manager import DataIssuesManager
 from rotkehlchen.history.data_issues.reconciliation import (
     ReconciliationBucket,
@@ -81,6 +82,7 @@ from rotkehlchen.utils.misc import ts_now
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from rotkehlchen.assets.asset import Asset
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.history.events.structures.base import HistoryBaseEntry
     from rotkehlchen.locations.types import LocationIdentifier
@@ -103,6 +105,7 @@ def _event(
         event_subtype: HistoryEventSubType = HistoryEventSubType.NONE,
         sequence_index: int = 0,
         tx_hash: EVMTxHash | None = None,
+        asset: Asset = A_ETH,
         **kwargs: object,
 ) -> EvmEvent:
     return EvmEvent(
@@ -112,7 +115,7 @@ def _event(
         location=location,
         event_type=event_type,
         event_subtype=event_subtype,
-        asset=A_ETH,
+        asset=asset,
         amount=FVal(amount),
         location_label=TEST_ADDR1,
         **kwargs,  # type: ignore[arg-type]
@@ -1784,3 +1787,87 @@ def test_staking_mev_after_block_reset(database: DBHandler) -> None:
         'block_number': 10, 'fee_recipient': False, 'event_identifiers': [payment],
         'status': 'unverified',
     }]
+
+
+def _archive_manager(*balances: int) -> MagicMock:
+    manager = MagicMock()
+    node = manager.node_inquirer
+    node.chain_id = ChainID.ETHEREUM
+    node.native_token = A_ETH
+    node.get_block_timestamp.side_effect = lambda block_number, **_: block_number
+    node.query_archive_balance.side_effect = [FVal(value) for value in balances]
+    return manager
+
+
+def test_interval_self_transfer(database: DBHandler) -> None:
+    """The processor records one unchanged balance even if the transfer exceeds it."""
+    _add(database, [
+        _event(1000, HistoryEventType.RECEIVE, '5'),
+        _event(2000, HistoryEventType.TRANSFER, '9', address=TEST_ADDR1),
+    ])
+    process_historical_balances(database, database.msg_aggregator)
+    result = reconcile_balance_interval(
+        database, _archive_manager(5, 5), TEST_ADDR1, A_ETH, 1, 2, 1,
+    )
+    interval = result['intervals'][0]
+    assert interval['closing']['derived'] == '5'
+    assert interval['unexplained_change'] == '0'
+    assert interval['effects'] == {'none': 1}
+    assert interval['skipped'] == result['stored_balance_mismatches'] == 0
+
+
+def test_interval_invalid_amount(database: DBHandler) -> None:
+    """An invalid amount was never applied, so the prior balance cannot prove a match."""
+    _add(database, [
+        _event(1000, HistoryEventType.RECEIVE, '5'),
+        _event(2000, HistoryEventType.SPEND, '-1'),
+    ])
+    first, second = reconcile_balance_interval(
+        database, _archive_manager(5, 5, 5), TEST_ADDR1, A_ETH, 1, 3, 2,
+    )['intervals']
+    assert first['closing']['derived'] is second['closing']['derived'] is None
+    assert first['derived_change'] is first['unexplained_change'] is None
+    assert first['skipped'] == 1
+    assert second['effects'] == {}
+
+
+def test_interval_pending_rebase(database: DBHandler) -> None:
+    """A later receipt can bring the balance back above zero without reconciling yield."""
+    _add(database, [
+        _event(1000, HistoryEventType.RECEIVE, '5'),
+        _event(2000, HistoryEventType.SPEND, '6'),
+        _event(3000, HistoryEventType.RECEIVE, '2'),
+    ])
+    with patch.object(GlobalDBHandler, 'get_asset_ids_with_flag', return_value=frozenset({'ETH'})):
+        interval = reconcile_balance_interval(
+            database, _archive_manager(5, 1), TEST_ADDR1, A_ETH, 1, 3, 1,
+        )['intervals'][0]
+    assert interval['closing']['derived'] is interval['unexplained_change'] is None
+
+
+@pytest.mark.parametrize(('asset', 'before', 'after'), [(A_LEND, 100, 0), (A_AAVE, 2, 3)])
+def test_interval_token_upgrade(
+        database: DBHandler,
+        asset: Asset,
+        before: int,
+        after: int,
+) -> None:
+    """The two contracts measure different units even when the portfolio combines them."""
+    _add(database, [
+        _event(ts, kind, amount, asset=token)
+        for ts, kind, amount, token in (
+            (1000, HistoryEventType.RECEIVE, '100', A_LEND),
+            (1000, HistoryEventType.RECEIVE, '2', A_AAVE),
+            (2000, HistoryEventType.SPEND, '100', A_LEND),
+            (2000, HistoryEventType.RECEIVE, '1', A_AAVE),
+        )
+    ])
+    manager = _archive_manager(before, after)
+    result = reconcile_balance_interval(database, manager, TEST_ADDR1, asset, 1, 2, 1)
+    assert result['stored_balance_mismatches'] is None
+    interval = result['intervals'][0]
+    assert manager.node_inquirer.query_archive_balance.call_args.kwargs['token'] == asset
+    assert interval['opening']['derived'] == str(before)
+    assert interval['closing']['derived'] == str(after)
+    assert interval['effects'] == {'none': 1}
+    assert interval['unexplained_change'] == '0'

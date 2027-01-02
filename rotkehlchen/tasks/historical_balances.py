@@ -1786,6 +1786,16 @@ def staking_reward(
     return ZERO if is_dust_shortfall(reward, dust_threshold) else reward
 
 
+def is_self_transfer(bucket_directions: BucketEffects) -> bool:
+    # A self-transfer has one closing balance. Applying its debit independently can
+    # create a false negative stop before the matching credit reaches the same bucket.
+    return (
+        len(bucket_directions) == 2 and
+        bucket_directions[0][0] == bucket_directions[1][0] and
+        bucket_directions[0][1] != bucket_directions[1][1]
+    )
+
+
 def _apply_to_buckets(
         database: DBHandler,
         issues_manager: DataIssuesManager,
@@ -1804,13 +1814,7 @@ def _apply_to_buckets(
         harvest_principals: Mapping[int, FVal] | None = None,
 ) -> None:
     """Apply the given event to the buckets it affects."""
-    # A self-transfer has one closing balance. Applying its debit independently can
-    # create a false negative stop before the matching credit reaches the same bucket.
-    self_transfer = (
-        len(bucket_directions) == 2 and
-        bucket_directions[0][0] == bucket_directions[1][0] and
-        bucket_directions[0][1] != bucket_directions[1][1]
-    )
+    self_transfer = is_self_transfer(bucket_directions)
     if self_transfer:
         bucket_directions = bucket_directions[:1]
 

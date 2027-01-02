@@ -1083,3 +1083,42 @@ def test_staking_adjacent_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
     assert check(bucket, registry.block_reference('base', 41), block)['error']['type'] == (
         'unknown_reference'
     )
+
+
+def test_interval_references(monkeypatch: pytest.MonkeyPatch) -> None:
+    registry = get_reference_registry()
+    bucket = registry.bucket_reference(DIAGNOSIS['bucket'])
+    left, right = (registry.block_reference('ethereum', n) for n in (10, 20))
+
+    def query(endpoint: str, **kwargs: Any) -> BackendOutcome:
+        assert endpoint == 'balances/historical/onchain/interval'
+        assert kwargs['json_data'] == {
+            'address': TEST_ADDR1, 'asset': USDC, 'evm_chain': 'ethereum',
+            'from_block': 10, 'to_block': 20, 'segments': 2,
+        }
+        return BackendOutcome(
+            ok=True, result={
+                'bucket': DIAGNOSIS['bucket'],
+                'intervals': [{
+                    'opening': {'block_number': 10}, 'closing': {'block_number': 20},
+                }],
+            },
+            message='', status_code=HTTPStatus.OK,
+        )
+
+    monkeypatch.setattr(accounting, '_privacy_mode', lambda: 'strict')
+    monkeypatch.setattr(accounting, 'query_backend', query)
+    compare = accounting.reconcile_balance_interval
+    assert compare(bucket, 10, 20)['error']['type'] == 'invalid_input'
+    assert compare(bucket, left, 'unknown')['error']['type'] == 'unknown_reference'
+    wrong_chain = registry.block_reference('optimism', 20)
+    assert compare(bucket, left, wrong_chain)['error']['type'] == 'unknown_reference'
+    result = compare(bucket, left, right, 2)['result']
+    assert result['intervals'] == [{
+        'opening': {'block_ref': left}, 'closing': {'block_ref': right},
+    }]
+    assert TEST_ADDR1 not in str(result)
+    assert result['bucket_ref'] == bucket
+    monkeypatch.setattr(accounting, '_privacy_mode', lambda: 'balanced')
+    assert compare(bucket, left, right, 2)['error']['type'] == 'invalid_input'
+    assert compare(bucket, 10, 20, 2)['result']['intervals'][0]['opening'] == {'block_number': 10}

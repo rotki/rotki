@@ -45,6 +45,7 @@ from rotkehlchen.api.v1.schemas import (
     AsyncIgnoreCacheQueryArgumentSchema,
     AsyncQueryArgumentSchema,
     AsyncTaskSchema,
+    BalanceIntervalSchema,
     BankAuthenticationSchema,
     BankBalanceQuerySchema,
     BanksResourceAddSchema,
@@ -4520,6 +4521,15 @@ class OnchainHistoricalBalanceResource(BaseMethodView):
             asset=asset,
             timestamp=timestamp,
         )
+
+
+class BalanceIntervalResource(BaseMethodView):
+    post_schema = BalanceIntervalSchema()
+
+    @require_premium_user(active_check=False)
+    @use_kwargs(post_schema, location='json')
+    def post(self, **kwargs: Any) -> Response:
+        return self.rest_api.reconcile_balance_interval(**kwargs)
 
 
 class OnchainBalanceChangesResource(BaseMethodView):

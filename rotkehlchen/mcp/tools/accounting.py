@@ -405,3 +405,22 @@ async def cancel_remediation_task(task_id: int) -> dict[str, Any]:
     Only tasks these tools started can be cancelled.
     """
     return await asyncio.to_thread(accounting.cancel_remediation_task, task_id=task_id)
+
+
+@register_tool(name='reconcile_balance_interval')
+async def reconcile_balance_interval(
+        bucket_ref: str,
+        from_block: int | str,
+        to_block: int | str,
+        segments: int = 1,
+) -> dict[str, Any]:
+    """Compare wallet replay and archive changes between two end-of-block checkpoints.
+
+    Use a native or ERC20 wallet bucket and two increasing block numbers (block references in
+    strict mode). Request 1-8 segments to see a discrepancy grow or recover. Local cutoffs
+    use timestamps. Missing balances stay null. Matching samples can miss transient errors.
+    Narrow a suspect interval, then verify individual blocks.
+    """
+    return await asyncio.to_thread(
+        accounting.reconcile_balance_interval, bucket_ref, from_block, to_block, segments,
+    )

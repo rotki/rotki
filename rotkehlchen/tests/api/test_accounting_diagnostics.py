@@ -286,3 +286,101 @@ def test_remediation_plan_endpoints(rotkehlchen_api_server: APIServer) -> None:
         status_code=HTTPStatus.CONFLICT,
         result_exists=True,
     )
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('ethereum_manager_connect_at_start', [()])
+def test_balance_interval(
+        rotkehlchen_api_server: APIServer,
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rotki = rotkehlchen_api_server.rest_api.rotkehlchen
+    node = rotki.chains_aggregator.ethereum.node_inquirer
+    url = api_url_for(rotkehlchen_api_server, 'balanceintervalresource')
+    body = {
+        'evm_chain': 'ethereum', 'address': TEST_ADDR1, 'asset': 'ETH',
+        'from_block': 10, 'to_block': 12, 'segments': 2,
+    }
+    for invalid in (
+        {'segments': 3}, {'segments': 0}, {'segments': 9, 'to_block': 20},
+        {'from_block': 12}, {'to_block': -1}, {'segments': True}, {'to_block': 2**63},
+    ):
+        assert requests.post(url, json=body | invalid).status_code == HTTPStatus.BAD_REQUEST
+
+    monkeypatch.setattr(node, 'has_archive_node', lambda: False)
+    assert requests.post(url, json=body).json()['result']['code'] == 'archive_node_required'
+    monkeypatch.setattr(node, 'has_archive_node', lambda: True)
+    monkeypatch.setattr(node, 'get_block_timestamp', lambda block_number, **_: block_number)
+    reads = []
+
+    def balance(block_number: int, **_kwargs: object) -> FVal:
+        reads.append(block_number)
+        return FVal(7 if block_number == 11 else 5)
+
+    monkeypatch.setattr(node, 'query_archive_balance', balance)
+    with rotki.data.db.user_write() as cursor:
+        DBHistoryEvents(rotki.data.db).add_history_events(write_cursor=cursor, history=[
+            EvmEvent(
+                tx_ref=make_evm_tx_hash(),
+                sequence_index=0,
+                timestamp=TimestampMS(ts * 1000),
+                location=LOCATION_ETHEREUM,
+                event_type=kind,
+                event_subtype=HistoryEventSubType.NONE,
+                asset=A_ETH,
+                amount=FVal(amount),
+                location_label=TEST_ADDR1,
+            )
+            for ts, kind, amount in (
+                (10, HistoryEventType.RECEIVE, '5'),
+                (11, HistoryEventType.RECEIVE, '1.000000000000000001'),
+                (12, HistoryEventType.SPEND, '1.000000000000000001'),
+                (13, HistoryEventType.SPEND, '8'),
+                (14, HistoryEventType.RECEIVE, '4'),
+            )
+        ])
+
+    def query(**options: int) -> list[dict[str, Any]]:
+        return assert_proper_sync_response_with_result(
+            requests.post(url, json=body | options),
+        )['intervals']
+
+    first, second = query()
+    assert reads == [10, 11, 12]
+    assert first['opening']['derived'] == second['closing']['derived'] == '5'
+    assert first['unexplained_change'] == '0.999999999999999999'
+    assert second['unexplained_change'] == '-0.999999999999999999'
+    assert first['effects'] == {'none': 1}
+    stop, skipped = query(from_block=12, to_block=14)
+    assert stop['closing']['derived'] == '-3'
+    assert skipped['unexplained_change'] is None
+    assert skipped['skipped'] == 1
+    assert query(from_block=9, to_block=11)[0]['opening']['derived'] is None
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('ethereum_manager_connect_at_start', [()])
+def test_interval_archive_errors(
+        rotkehlchen_api_server: APIServer,
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    node = rotkehlchen_api_server.rest_api.rotkehlchen.chains_aggregator.ethereum.node_inquirer
+    url = api_url_for(rotkehlchen_api_server, 'balanceintervalresource')
+    body = {
+        'evm_chain': 'ethereum', 'address': TEST_ADDR1, 'asset': 'ETH',
+        'from_block': 10, 'to_block': 11,
+    }
+    monkeypatch.setattr(node, 'has_archive_node', lambda: True)
+    monkeypatch.setattr(node, 'query_archive_balance', lambda **_: FVal(1))
+    for timestamp in (-1, 2**63, True):
+        monkeypatch.setattr(node, 'get_block_timestamp', lambda ts=timestamp, **_: ts)
+        response = requests.post(url, json=body)
+        assert response.status_code == HTTPStatus.CONFLICT
+        assert response.json()['result']['code'] == 'archive_data_unavailable'
+
+    monkeypatch.setattr(node, 'get_block_timestamp', lambda **_: 42)
+    assert_error_response(
+        requests.post(url, json=body),
+        contained_in_msg='Block timestamps overlap',
+        status_code=HTTPStatus.CONFLICT,
+    )

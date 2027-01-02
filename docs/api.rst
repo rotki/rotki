@@ -18381,6 +18381,29 @@ restored. Retry after processing finishes.
     :statuscode 409: No archive node available for the specified chain
     :statuscode 502: Failed to query balance from archive node
 
+  .. http:post:: /api/(version)/balances/historical/onchain/interval
+
+    Requires premium and an archive node. Compares sampled end-of-block wallet balances
+    with local event replay through each block timestamp. The opening block is excluded
+    from movement counts and the closing block included. Equal sample values can hide
+    discrepancies between samples. Timestamp attribution can differ from actual block
+    membership. Check individual blocks before drawing conclusions.
+
+    :reqjson string evm_chain: EVM chain name
+    :reqjson string address: Wallet address
+    :reqjson string asset: Native asset or ERC20 on the selected chain
+    :reqjson integer from_block: Positive opening block
+    :reqjson integer to_block: Later closing block
+    :reqjson integer segments: Optional number of nonempty segments from 1 to 8, default 1
+    :reqjson boolean async_query: Optional asynchronous execution
+    :resjson object result: Processing revision, bucket and intervals with decimal changes,
+      subtype counts, skipped effects and on-chain minus derived change. Unavailable
+      derived values are null, including after an invalid amount, skipped events or
+      a pending rebase. A self-transfer counts once and leaves the balance unchanged.
+      ERC20 replay covers only the queried contract. For upgraded tokens whose portfolio
+      metrics combine contracts, ``stored_balance_mismatches`` is null.
+    :statuscode 409: Archive data unavailable or checkpoint timestamps overlap
+
   .. http:post:: /api/(version)/balances/historical/onchain/changes
 
     Compares the wallet balance change from the end of the preceding block to the end of the

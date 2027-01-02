@@ -283,6 +283,7 @@ def _query_wallet(
         bucket: dict[str, Any],
         block_number: int | None = None,
         to_timestamp: int | None = None,
+        interval: dict[str, int] | None = None,
 ) -> _WalletResult | dict[str, Any]:
     chain = next((
         chain_id.to_name() for chain_id, location in EVM_CHAIN_ID_TO_LOCATION.items()
@@ -292,7 +293,7 @@ def _query_wallet(
         return error_result('unsupported_bucket', 'Select an EVM wallet bucket outside a protocol')
 
     if '/erc721:' in bucket['asset'] or (
-        block_number is not None and '/erc1155:' in bucket['asset']
+        (block_number is not None or interval is not None) and '/erc1155:' in bucket['asset']
     ):
         return error_result('unsupported_bucket', 'This check cannot verify this NFT individually')
 
@@ -301,7 +302,10 @@ def _query_wallet(
         'address': bucket['location_label'],
         'asset': bucket['asset'],
     }
-    if block_number is not None:
+    if interval is not None:
+        body.update(interval)
+        endpoint = 'balances/historical/onchain/interval'
+    elif block_number is not None:
         body['block_number'] = block_number
         endpoint = 'balances/historical/onchain/changes'
     else:
@@ -398,6 +402,31 @@ def compare_onchain_balance_changes(
         else:
             number = block_number
         return _query_wallet(bucket, block_number=number)
+
+    return _call(run)
+
+
+def reconcile_balance_interval(
+        bucket_ref: str,
+        from_block: int | str,
+        to_block: int | str,
+        segments: int = 1,
+) -> dict[str, Any]:
+    def run(mode: PrivacyMode) -> _WalletResult | dict[str, Any]:
+        registry = get_reference_registry()
+        bucket = registry.resolve_bucket(bucket_ref)
+        interval = {'segments': segments}
+        for key, block in (('from_block', from_block), ('to_block', to_block)):
+            if mode == 'strict' and isinstance(block, str):
+                interval[key] = registry.resolve_block(block, bucket['location'])
+            elif mode != 'strict' and isinstance(block, int):
+                interval[key] = block
+            else:
+                return error_result(
+                    'invalid_input',
+                    'Use block references in strict mode and block numbers in other modes',
+                )
+        return _query_wallet(bucket, interval=interval)
 
     return _call(run)
 

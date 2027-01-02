@@ -5654,7 +5654,7 @@ class OnchainWalletSchema(AsyncQueryArgumentSchema):
                 'ERC721 balanceOf counts the collection, not an individual token',
                 field_name='asset',
             )
-        if 'block_number' in data and token.token_kind != TokenKind.ERC20:
+        if ('block_number' in data or 'segments' in data) and token.token_kind != TokenKind.ERC20:
             raise ValidationError('Expected an ERC20 or native asset', field_name='asset')
 
 
@@ -5693,6 +5693,19 @@ class OnchainHistoricalBalanceDivergenceSchema(OnchainWalletSchema):
                 message='from_timestamp must not be after to_timestamp',
                 field_name='from_timestamp',
             )
+
+
+class BalanceIntervalSchema(OnchainWalletSchema):
+    from_block = fields.Integer(required=True, strict=True, validate=validate.Range(min=1))
+    to_block = fields.Integer(
+        required=True, strict=True, validate=validate.Range(min=2, max=2**63 - 1),
+    )
+    segments = fields.Integer(load_default=1, strict=True, validate=validate.Range(min=1, max=8))
+
+    @validates_schema
+    def validate_interval(self, data: dict[str, Any], **_kwargs: Any) -> None:
+        if data['to_block'] - data['from_block'] < data['segments']:
+            raise ValidationError('Each segment must span at least one block')
 
 
 class OnchainBalanceChangesSchema(OnchainWalletSchema):
