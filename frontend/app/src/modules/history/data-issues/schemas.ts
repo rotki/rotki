@@ -365,6 +365,10 @@ const AccountingHealthPendingDecoding = z.object({
  */
 export const AccountingHealth = z.object({
   featureEnabled: z.boolean(),
+  issues: z.object({
+    counts: z.array(z.object({ count: z.number(), state: z.string() })),
+    openTotal: z.number(),
+  }).optional(),
   pendingDecoding: AccountingHealthPendingDecoding.optional(),
   processing: AccountingHealthProcessing.optional(),
   status: z.string().min(1),

@@ -348,13 +348,9 @@ def get_accounting_health(
             name=DBCacheStatic.COST_BASIS_STALLED_REASON,
         ) if cost_basis_pending else None
         pending_decoding = _count_pending_decoding(cursor)
-        inbox_filter, bindings = DataIssuesManager.inbox_query(
-            cursor, DataIssuesFilterQuery.make(),
-        ).prepare(with_order=False)
         issue_counts: Counter[tuple[str, str]] = Counter({
             (kind, state): count for kind, state, count in cursor.execute(
-                f'SELECT kind, state, COUNT(*) FROM data_issues {inbox_filter} GROUP BY kind, state',  # noqa: E501
-                bindings,
+                'SELECT kind, state, COUNT(*) FROM data_issues GROUP BY kind, state',
             )
         })
         last_remediation = database.get_static_cache(
@@ -794,7 +790,7 @@ def list_data_issues(
                 filter_query=pnl_report_filter,
                 cursor=cursor,
             ))
-            if pnl_report_filter is not None else manager.inbox_query(cursor, filter_query)
+            if pnl_report_filter is not None else filter_query
         )
         issues = manager.list_issues(effective_query, cursor=cursor)
         entries_found = manager.count_issues(effective_query, cursor=cursor)

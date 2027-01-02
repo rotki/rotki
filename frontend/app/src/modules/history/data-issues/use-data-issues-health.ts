@@ -11,6 +11,7 @@ import {
 } from '@/modules/history/balances/use-historical-balance-processing-store';
 import { useHistoricalBalances } from '@/modules/history/balances/use-historical-balances';
 import { useDataIssuesApi } from '@/modules/history/data-issues/api/use-data-issues-api';
+import { IssueState } from '@/modules/history/data-issues/constants';
 import { type AccountingHealth, AccountingHealthStatus } from '@/modules/history/data-issues/schemas';
 import { useDataIssuesHealthStore } from '@/modules/history/data-issues/use-data-issues-health-store';
 
@@ -33,7 +34,7 @@ export interface UseDataIssuesHealthReturn {
   health: Readonly<Ref<AccountingHealth | undefined>>;
   healthError: Readonly<Ref<DataIssueError | undefined>>;
   healthFailed: Readonly<Ref<boolean>>;
-  /** True only when history processing completed cleanly, is current, and no check or pass failed. */
+  /** Whether the inbox may affirm all clear after checking processing and profile-wide issues. */
   isHealthCurrent: ComputedRef<boolean>;
   isProcessingActive: ComputedRef<boolean>;
   /** True while history processing is unprocessed, stale/pending, running, or failed. */
@@ -46,6 +47,8 @@ export interface UseDataIssuesHealthReturn {
   processingProgress: Readonly<Ref<HistoricalBalanceProcessingProgress | undefined>>;
   processingStatus: ComputedRef<DataIssuesProcessingSnapshot>;
   processNow: () => Promise<void>;
+  /** Open issues across the profile, including prices omitted from the default inbox. */
+  profileOpen: ComputedRef<number | undefined>;
   refreshHealth: () => Promise<void>;
 }
 
@@ -140,8 +143,14 @@ export function useDataIssuesHealth(): UseDataIssuesHealthReturn {
     ),
   );
 
+  const profileOpen = computed<number | undefined>(() => get(health)?.issues?.counts.reduce(
+    (total, { count, state }) => state === IssueState.OPEN ? total + count : total,
+    0,
+  ));
+
   const isHealthCurrent = computed<boolean>(() =>
     get(health)?.status === AccountingHealthStatus.HEALTHY
+    && (get(health)?.issues?.openTotal ?? 0) === 0
     && !get(isFeatureDisabled) && !get(isWaitingForProcessing),
   );
 
@@ -263,6 +272,7 @@ export function useDataIssuesHealth(): UseDataIssuesHealthReturn {
     processingProgress: readonly(processingProgress),
     processingStatus,
     processNow,
+    profileOpen,
     refreshHealth,
   };
 }
