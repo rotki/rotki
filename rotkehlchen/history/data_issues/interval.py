@@ -1,11 +1,11 @@
 """Compare changes between archive snapshots and the historical balance replay."""
+from bisect import bisect_left
 from collections import Counter
 from typing import TYPE_CHECKING, Any
 
 from rotkehlchen.errors.cause import FailureCause
 from rotkehlchen.errors.misc import InputError, RemoteError
 from rotkehlchen.errors.serialization import DeserializationError
-from rotkehlchen.fval import FVal
 from rotkehlchen.history.data_issues.diagnostics import (
     get_processing_state,
     make_bucket,
@@ -13,13 +13,21 @@ from rotkehlchen.history.data_issues.diagnostics import (
     serialize_bucket,
 )
 from rotkehlchen.locations.chains import EVM_CHAIN_ID_TO_LOCATION
-from rotkehlchen.utils.misc import ts_ms_to_sec, ts_sec_to_ms
+from rotkehlchen.types import Timestamp, TimestampMS
 
 if TYPE_CHECKING:
     from rotkehlchen.assets.asset import Asset
     from rotkehlchen.chain.evm.manager import EvmManager
     from rotkehlchen.db.dbhandler import DBHandler
+    from rotkehlchen.fval import FVal
     from rotkehlchen.types import ChecksumEvmAddress
+
+
+def _checkpoint_ms(seconds: int) -> TimestampMS:
+    """Archive timestamps must fit a signed SQLite binding after scaling."""
+    if type(seconds) is not int or not 0 <= seconds <= (2**63 - 1) // 1000:
+        raise RemoteError('Invalid block timestamp', cause=FailureCause.BAD_DATA)
+    return TimestampMS(seconds * 1000)
 
 
 def reconcile_balance_interval(
@@ -46,43 +54,56 @@ def reconcile_balance_interval(
     for index in range(segments + 1):
         block = from_block + (to_block - from_block) * index // segments
         try:
-            timestamp = ts_sec_to_ms(node.get_block_timestamp(
+            timestamp = node.get_block_timestamp(
                 block_number=block, full_transactions=False, ignore_cache=True,
-            ))
+            )
         except (DeserializationError, KeyError) as e:
             raise RemoteError('Invalid block timestamp', cause=FailureCause.BAD_DATA) from e
-        if boundaries and boundaries[-1]['timestamp_ms'] >= timestamp:
+        cutoff = _checkpoint_ms(timestamp)
+        if boundaries and boundaries[-1]['timestamp_ms'] >= cutoff:
             raise InputError('Block timestamps overlap. Choose more widely spaced checkpoints')
 
         boundaries.append({
             'block_number': block,
-            'timestamp_ms': timestamp,
-            'onchain': str(node.query_archive_balance(
+            'timestamp_ms': cutoff,
+            'onchain': node.query_archive_balance(
                 address=address, block_number=block, token=token,
-            )),
+            ),
         })
+
+    cutoffs = [entry['timestamp_ms'] for entry in boundaries]
+    effects: list[Counter[str]] = [Counter() for _ in boundaries]
+    skipped = [0] * len(boundaries)
+
+    def record_effect(
+            ts: TimestampMS,
+            subtype: str,
+            balance: FVal | None,
+            unapplied: bool,
+    ) -> None:
+        index = bisect_left(cutoffs, ts)
+        boundaries[index]['derived'] = balance
+        if index != 0:
+            effects[index][subtype] += 1
+            skipped[index] += unapplied
 
     with database.conn.read_snapshot_ctx() as cursor:
         processing = get_processing_state(cursor, database)
-        rows, _, summary = replay_bucket(database, bucket, to_ts=ts_ms_to_sec(boundaries[-1]['timestamp_ms']))  # noqa: E501
+        _, _, summary = replay_bucket(
+            database, bucket, to_ts=Timestamp(cutoffs[-1] // 1000), contract=token,
+            on_effect=record_effect,
+        )
 
-    pos = 0
     intervals = []
-    for index, end in enumerate(boundaries):
-        start = pos
-        while pos < len(rows) and rows[pos]['timestamp_ms'] <= end['timestamp_ms']:
-            pos += 1
-        end['derived'] = None
-        if pos and rows[pos - 1]['status'] in ('applied', 'stop'):
-            end['derived'] = rows[pos - 1]['balance_after']
-        if index == 0:
-            continue
-
+    boundaries[0].setdefault('derived', None)
+    for index, end in enumerate(boundaries[1:], start=1):
         opening = boundaries[index - 1]
-        onchain = FVal(end['onchain']) - FVal(opening['onchain'])
+        # An empty segment carries forward its opening, including an unknown balance.
+        end.setdefault('derived', opening['derived'])
+        onchain = end['onchain'] - opening['onchain']
         derived = difference = None
         if opening['derived'] is not None and end['derived'] is not None:
-            derived = FVal(end['derived']) - FVal(opening['derived'])
+            derived = end['derived'] - opening['derived']
             difference = onchain - derived
         intervals.append({
             'opening': opening,
@@ -90,9 +111,14 @@ def reconcile_balance_interval(
             'onchain_change': str(onchain),
             'derived_change': None if derived is None else str(derived),
             'unexplained_change': None if difference is None else str(difference),
-            'effects': dict(Counter(row['event_subtype'] for row in rows[start:pos])),
-            'skipped': sum(row['status'] == 'skipped_after_stop' for row in rows[start:pos]),
+            'effects': dict(effects[index]),
+            'skipped': skipped[index],
         })
+
+    for boundary in boundaries:
+        boundary['onchain'] = str(boundary['onchain'])
+        if boundary['derived'] is not None:
+            boundary['derived'] = str(boundary['derived'])
 
     return {
         'bucket': serialize_bucket(bucket),

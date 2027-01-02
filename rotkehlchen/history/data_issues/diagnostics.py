@@ -67,15 +67,17 @@ from rotkehlchen.tasks.historical_balances import (
     BucketEffectRule,
     get_single_exchange_labels,
     is_harvest_exit,
+    is_self_transfer,
     staking_reward,
 )
 from rotkehlchen.types import SPAM_PROTOCOL, EventMetricKey, Timestamp, TimestampMS
 from rotkehlchen.utils.misc import ts_now
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
     from rotkehlchen.accounting.eigenlayer import EigenpodMove
+    from rotkehlchen.assets.asset import EvmToken
     from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.db.drivers.sqlite import DBCursor
     from rotkehlchen.history.data_issues.types import DataIssue
@@ -540,7 +542,10 @@ def replay_bucket(
         database: DBHandler,
         bucket: Bucket,
         from_ts: TimestampMS | None = None,
+        *,
         to_ts: Timestamp | None = None,
+        contract: EvmToken | None = None,
+        on_effect: Callable[[TimestampMS, str, FVal | None, bool], None] | None = None,
 ) -> tuple[list[dict[str, Any]], BucketStop | None, dict[str, Any]]:
     """Replay the events of one bucket the way the processor applies them, without writing.
 
@@ -550,13 +555,29 @@ def replay_bucket(
 
     Rebasing tokens are reconciled against on-chain balances during processing, which a read
     can't redo. The stored rebase yield is added back instead and the trace says so.
+
+    Archive comparisons can select a single contract and consume each effect's timestamp,
+    subtype, known closing balance and skipped flag without materializing a full trace.
     """
     settings = CachedSettings().get_settings()
     treat_eth2_as_eth = settings.treat_eth2_as_eth is True
     negative_balance_dust_threshold = settings.negative_balance_dust_threshold
     rebasing_assets = GlobalDBHandler.get_asset_ids_with_flag(AssetFlag.REBASING)
     rebasing = bucket.asset in rebasing_assets
-    assets = _bucket_event_assets(bucket=bucket, treat_eth2_as_eth=treat_eth2_as_eth)
+    # balanceOf measures a single contract. Portfolio metrics may combine an old token
+    # and its replacement even when their units differ.
+    swapped_asset_ids = None
+    comparable_metrics = True
+    assets: tuple[Asset, ...]
+    if contract is not None:
+        assets = (contract,)
+        swapped_asset_ids = {contract.identifier: contract.identifier}
+        replacements = GlobalDBHandler().get_asset_replacements()
+        comparable_metrics = (
+            bucket.asset not in replacements and bucket.asset not in replacements.values()
+        )
+    else:
+        assets = _bucket_event_assets(bucket=bucket, treat_eth2_as_eth=treat_eth2_as_eth)
     harvest_principals = harvest_exit_principals(database, (bucket.asset,))
     location: LocationIdentifier | None = LocationIdentifier(bucket.location)
     if (
@@ -583,14 +604,19 @@ def replay_bucket(
             cursor, DBHistoryEvents(database), event_filter,
             include_eigenpods=location == LOCATION_ETHEREUM and A_ETH in assets,
         )
-        stored, opening = _get_stored_metrics(cursor=cursor, bucket=bucket)
-        stop = get_bucket_stops(cursor).get(make_bucket_key(
-            location=bucket.location,
-            location_label=bucket.location_label,
-            protocol=bucket.protocol,
-            asset=bucket.asset,
-        ))
-        mapping_states = get_mapping_states(cursor=cursor, events=events)
+        stored, opening = (
+            _get_stored_metrics(cursor=cursor, bucket=bucket) if comparable_metrics else ({}, None)
+        )
+        mapping_states: dict[int, list[HistoryMappingState]] = {}
+        stop = None
+        if on_effect is None:
+            stop = get_bucket_stops(cursor).get(make_bucket_key(
+                location=bucket.location,
+                location_label=bucket.location_label,
+                protocol=bucket.protocol,
+                asset=bucket.asset,
+            ))
+            mapping_states = get_mapping_states(cursor=cursor, events=events)
         _order_trace_events(database, cursor, events)
 
     rows: list[dict[str, Any]] = []
@@ -608,7 +634,10 @@ def replay_bucket(
             treat_eth2_as_eth=treat_eth2_as_eth,
             single_exchange_labels=single_exchange_labels,
             eigenpod_moves=eigenpods.moves,
+            swapped_asset_ids=swapped_asset_ids,
         )
+        if (self_transfer := is_self_transfer(effects)):
+            effects = effects[:1]
         for effect_bucket, direction in effects:
             if effect_bucket != bucket or (
                 rule == BucketEffectRule.DELEGATION_MIGRATION and
@@ -616,7 +645,9 @@ def replay_bucket(
             ):
                 continue
 
-            signed = event.amount if direction == EventDirection.IN else -event.amount
+            signed = ZERO if self_transfer else (
+                event.amount if direction == EventDirection.IN else -event.amount
+            )
             before = balance
             status: TraceRowStatus
             rebase_yield = None
@@ -625,7 +656,7 @@ def replay_bucket(
             elif event.amount < ZERO:  # the processor stops the bucket without applying the amount
                 status, stopped, after, awaiting_rebase = 'stop', True, before, False
             else:
-                if direction == EventDirection.OUT and has_balance:
+                if not self_transfer and direction == EventDirection.OUT and has_balance:
                     if event.amount < before and is_harvest_exit(event, bucket):
                         signed = -before
                     elif event.amount > before:
@@ -666,6 +697,14 @@ def replay_bucket(
             if from_ts is not None and event.timestamp < from_ts:
                 continue
 
+            if on_effect is not None:
+                skipped = status == 'skipped_after_stop' or event.amount < ZERO
+                on_effect(
+                    event.timestamp, event.event_subtype.serialize(),
+                    None if skipped or awaiting_rebase else after, skipped,
+                )
+                continue
+
             rows.append({
                 'event_identifier': event.identifier,
                 'group_identifier': event.group_identifier,
@@ -692,7 +731,7 @@ def replay_bucket(
         'rebasing_asset': rebasing,
         'awaiting_rebase_reconciliation': awaiting_rebase,
         'final_balance': str(balance if opening is None else opening[1]),
-        'stored_balance_mismatches': stored_mismatches,
+        'stored_balance_mismatches': stored_mismatches if comparable_metrics else None,
     }
 
 

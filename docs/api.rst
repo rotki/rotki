@@ -18379,7 +18379,10 @@ restored. Retry after processing finishes.
     :reqjson boolean async_query: Optional asynchronous execution
     :resjson object result: Processing revision, bucket and intervals with decimal changes,
       subtype counts, skipped effects and on-chain minus derived change. Unavailable
-      derived values are null, including after skipped events.
+      derived values are null, including after an invalid amount, skipped events or
+      a pending rebase. A self-transfer counts once and leaves the balance unchanged.
+      ERC20 replay covers only the queried contract. For upgraded tokens whose portfolio
+      metrics combine contracts, ``stored_balance_mismatches`` is null.
     :statuscode 409: Archive data unavailable or checkpoint timestamps overlap
 
   .. http:post:: /api/(version)/balances/historical/onchain/changes

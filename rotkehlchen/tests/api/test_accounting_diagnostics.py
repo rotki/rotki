@@ -210,7 +210,10 @@ def test_balance_interval(
         'evm_chain': 'ethereum', 'address': TEST_ADDR1, 'asset': 'ETH',
         'from_block': 10, 'to_block': 12, 'segments': 2,
     }
-    for invalid in ({'segments': 3}, {'segments': 0}, {'from_block': 12}, {'to_block': -1}):
+    for invalid in (
+        {'segments': 3}, {'segments': 0}, {'segments': 9, 'to_block': 20},
+        {'from_block': 12}, {'to_block': -1}, {'segments': True}, {'to_block': 2**63},
+    ):
         assert requests.post(url, json=body | invalid).status_code == HTTPStatus.BAD_REQUEST
 
     monkeypatch.setattr(node, 'has_archive_node', lambda: False)
@@ -262,3 +265,31 @@ def test_balance_interval(
     assert skipped['unexplained_change'] is None
     assert skipped['skipped'] == 1
     assert query(from_block=9, to_block=11)[0]['opening']['derived'] is None
+
+
+@pytest.mark.parametrize('start_with_valid_premium', [True])
+@pytest.mark.parametrize('ethereum_manager_connect_at_start', [()])
+def test_interval_archive_errors(
+        rotkehlchen_api_server: APIServer,
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    node = rotkehlchen_api_server.rest_api.rotkehlchen.chains_aggregator.ethereum.node_inquirer
+    url = api_url_for(rotkehlchen_api_server, 'balanceintervalresource')
+    body = {
+        'evm_chain': 'ethereum', 'address': TEST_ADDR1, 'asset': 'ETH',
+        'from_block': 10, 'to_block': 11,
+    }
+    monkeypatch.setattr(node, 'has_archive_node', lambda: True)
+    monkeypatch.setattr(node, 'query_archive_balance', lambda **_: FVal(1))
+    for timestamp in (-1, 2**63, True):
+        monkeypatch.setattr(node, 'get_block_timestamp', lambda ts=timestamp, **_: ts)
+        response = requests.post(url, json=body)
+        assert response.status_code == HTTPStatus.CONFLICT
+        assert response.json()['result']['code'] == 'archive_data_unavailable'
+
+    monkeypatch.setattr(node, 'get_block_timestamp', lambda **_: 42)
+    assert_error_response(
+        requests.post(url, json=body),
+        contained_in_msg='Block timestamps overlap',
+        status_code=HTTPStatus.CONFLICT,
+    )
