@@ -68,6 +68,8 @@ def test_staking_reconciliation(
         assert full_transactions is False
         return {
             'number': hex(num),
+            'hash': f'0x{num:064x}',
+            'parentHash': (num - 1).to_bytes(32),
             'miner': TEST_ADDR1 if num == 10 else TEST_ADDR2,
             'timestamp': hex(num * 12),
             'withdrawals': [] if num == 11 else [{
@@ -92,9 +94,9 @@ def test_staking_reconciliation(
             for index in (1, 2, 3, 6)
         ])
 
-    def query() -> list[dict[str, Any]]:
+    def query(count: int = 2) -> list[dict[str, Any]]:
         result = assert_proper_sync_response_with_result(requests.post(url, json=payload))
-        assert result['blocks_checked'] == 2
+        assert result['blocks_checked'] == count
         assert result['reward_checks'] == [{
             'block_number': 10, 'fee_recipient': True, 'event_identifiers': [],
             'status': 'fee_recipient_without_local_group',
@@ -110,8 +112,34 @@ def test_staking_reconciliation(
     assert entries[3]['tracked'] is False
     assert entries[3]['amount'] == '1'
     assert query() == entries
-    monkeypatch.setattr(node, 'get_block_by_number', lambda **kwargs: {'number': kwargs['num']})
-    assert requests.post(url, json=payload).status_code == HTTPStatus.BAD_GATEWAY
+    blocks = {num: block(num, False) for num in (10, 11, 12)}
+    monkeypatch.setattr(node, 'get_block_by_number', lambda num, **kwargs: blocks[num])
+    payload['to_block'] = 12
+
+    def assert_unavailable() -> None:
+        response = requests.post(url, json=payload)
+        assert response.status_code == HTTPStatus.BAD_GATEWAY
+        assert response.json()['result']['code'] == 'withdrawal_data_unavailable'
+
+    row = blocks[10]['withdrawals'][-1]
+    blocks[12]['withdrawals'] = [row | {'index': 6}]
+    assert query(3) == entries
+    for field, value in (
+        ('index', 5), ('index', 7), ('amount', 0), ('amount', 2**64),
+        ('validatorIndex', 2**64), ('validatorIndex', True),
+    ):
+        blocks[12]['withdrawals'] = [row | {'index': 6, field: value}]
+        assert_unavailable()
+
+    blocks[12]['withdrawals'] = []
+    blocks[11]['parentHash'] = '0x' + 'ab' * 32
+    assert_unavailable()
+    blocks[11] = block(11, False)
+    del blocks[10]['withdrawals'][1]
+    assert_unavailable()
+    blocks[10] = block(10, False)
+    del blocks[10]['withdrawals']
+    assert_unavailable()
 
 
 def test_diagnosis_endpoints(rotkehlchen_api_server: APIServer) -> None:

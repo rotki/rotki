@@ -49,6 +49,7 @@ from rotkehlchen.history.data_issues.remediation.plans import (
     reject_plan,
     verify_plan,
 )
+from rotkehlchen.history.data_issues.staking import reconcile_eth_staking
 from rotkehlchen.history.data_issues.transaction_diagnostics import (
     explain_bridge_match,
     explain_exchange_transfer_match,
@@ -57,6 +58,7 @@ from rotkehlchen.history.data_issues.transaction_diagnostics import (
 from rotkehlchen.history.data_issues.types import UnmatchedExchangeTransferIssuePayload
 from rotkehlchen.history.events.structures.asset_movement import AssetMovement
 from rotkehlchen.history.events.structures.base import HistoryEvent
+from rotkehlchen.history.events.structures.eth2 import EthBlockEvent, EthWithdrawalEvent
 from rotkehlchen.history.events.structures.evm_event import EvmEvent
 from rotkehlchen.history.events.structures.types import HistoryEventSubType, HistoryEventType
 from rotkehlchen.locations.constants import (
@@ -1706,3 +1708,54 @@ def test_accounting_health_reports_active_processing(database: DBHandler) -> Non
     assert during_refresh['processing']['active'] is True
     assert during_refresh['processing']['has_unprocessed_events'] is True
     assert during_refresh['processing']['last_processing_ts_s'] is not None
+
+
+@pytest.mark.parametrize('amounts', [(4, 2), (2, 4)])
+def test_staking_partial_matches(database: DBHandler, amounts: tuple[int, int]) -> None:
+    """Only the 2 ETH withdrawal can explain the event recorded one block late."""
+    event_id, = _add(database, [EthWithdrawalEvent(
+        validator_index=7, timestamp=TimestampMS(132000), amount=FVal(2),
+        withdrawal_address=TEST_ADDR1, is_exit=False,
+    )])
+    node = MagicMock()
+    node.get_block_by_number.side_effect = [{
+        'number': number, 'timestamp': number * 12, 'miner': TEST_ADDR2,
+        'hash': f'0x{number:064x}', 'parentHash': f'0x{number - 1:064x}',
+        'withdrawals': [] if number == 11 else [
+            {'index': index, 'validatorIndex': 7, 'amount': amount * 10**9, 'address': TEST_ADDR1}
+            for index, amount in enumerate(amounts)
+        ],
+    } for number in (10, 11)]
+    entries = reconcile_eth_staking(database, node, TEST_ADDR1, 10, 11)['entries']
+    assert [entry['amount'] for entry in entries] == list(map(str, amounts))
+    assert {e['amount']: (e['status'], e.get('event_identifier')) for e in entries} == {
+        '4': ('missing_in_window', None), '2': ('wrong_timestamp', event_id),
+    }
+
+
+def test_staking_reward_evidence(database: DBHandler) -> None:
+    """A customized group still belongs to the stored proposal block."""
+    reward, payment, _ = _add(database, [
+        EthBlockEvent(
+            validator_index=7, timestamp=TimestampMS(120000), amount=FVal(1),
+            fee_recipient=TEST_ADDR1, fee_recipient_tracked=True, block_number=10,
+            is_mev_reward=False, group_identifier='custom',
+        ),
+        _event(120000, HistoryEventType.STAKING, '2', event_subtype=HistoryEventSubType.MEV_REWARD,
+               sequence_index=2, group_identifier='custom'),
+        _event(132000, HistoryEventType.RECEIVE, '1', group_identifier='BP1_11'),
+    ], customized=True)
+    node = MagicMock()
+    node.get_block_by_number.side_effect = [{
+        'number': number, 'timestamp': number * 12, 'withdrawals': [],
+        'hash': f'0x{number:064x}', 'parentHash': f'0x{number - 1:064x}',
+        'miner': TEST_ADDR1 if number != 12 else None,
+    } for number in (10, 11, 12)]
+    assert reconcile_eth_staking(database, node, TEST_ADDR1, 10, 12)['reward_checks'] == [
+        {'block_number': 10, 'fee_recipient': True, 'event_identifiers': [reward, payment],
+         'status': 'unverified'},
+        {'block_number': 11, 'fee_recipient': True, 'event_identifiers': [],
+         'status': 'fee_recipient_without_local_group'},
+        {'block_number': 12, 'fee_recipient': None, 'event_identifiers': [],
+         'status': 'unverified'},
+    ]
